@@ -251,8 +251,19 @@ pub fn record_skill_activation(
     repo: &std::path::Path,
     loaded: &SkillLoadResult,
     surface: SkillLoadSurface,
+    env: crate::commands::ctx::config::EnvLookup<'_>,
 ) -> CtxResult<()> {
     let mut event = TelemetryEvent::new(TelemetryKind::SkillActivated);
+    // The session id joins an activation to outcome rows, spend and papercuts; the bound workflow is one file read.
+    event.session_id = env(crate::commands::ctx::adapters::SESSION_ENV)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    event.workflow_id = event.session_id.as_deref().and_then(|session| {
+        crate::commands::ctx::sessions::workflow_id_for(
+            state,
+            &crate::commands::ctx::sessions::short_id(session),
+        )
+    });
     event.skill_id = Some(loaded.id.clone());
     event.skill_version = Some(loaded.version);
     event.skill_content_hash = Some(loaded.content_hash.clone());
@@ -361,6 +372,68 @@ mod tests {
         let loaded = skill_load(&registry, "fixture-repo-skill", &report).expect("load");
         assert!(loaded.trust.contains("untrusted"), "{}", loaded.trust);
         assert!(loaded.trust.contains("cannot grant permissions"));
+    }
+
+    #[test]
+    fn activation_carries_the_session_id_and_its_bound_workflow_on_every_surface() {
+        use crate::commands::ctx::adapters::SESSION_ENV;
+        use crate::commands::ctx::sessions::{
+            Record, SessionGuard, Verb, bind_workflow_id, short_id,
+        };
+
+        let repo = tempfile::tempdir().expect("repo");
+        let root = tempfile::tempdir().expect("state");
+        let state = StateDir::from_root(root.path().to_path_buf());
+        let registry = builtin_registry();
+        let report = CapabilityReport::for_adapter("native");
+        let loaded = skill_load(&registry, "incident-investigation", &report).expect("load");
+        let session = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let _guard = SessionGuard::register(
+            &state,
+            Record::new(session, "claude", repo.path(), Verb::Chat),
+        );
+        bind_workflow_id(&state, &short_id(session), "wf-bound");
+
+        for surface in [
+            SkillLoadSurface::Cli,
+            SkillLoadSurface::Mcp,
+            SkillLoadSurface::NativeTool,
+        ] {
+            record_skill_activation(&state, repo.path(), &loaded, surface, &|key| {
+                (key == SESSION_ENV).then(|| session.to_string())
+            })
+            .expect("record");
+        }
+        record_skill_activation(&state, repo.path(), &loaded, SkillLoadSurface::Cli, &|_| {
+            None
+        })
+        .expect("record without a session");
+
+        let activations =
+            super::super::telemetry::skill_activations(&state, repo.path()).expect("activations");
+        let attributed: Vec<_> = activations
+            .iter()
+            .filter(|event| event.session_id.as_deref() == Some(session))
+            .collect();
+        let surfaces: std::collections::BTreeSet<_> = attributed
+            .iter()
+            .filter_map(|event| event.skill_surface.as_deref())
+            .collect();
+        assert_eq!(
+            surfaces.into_iter().collect::<Vec<_>>(),
+            ["cli", "mcp", "native-tool"]
+        );
+        assert!(
+            attributed
+                .iter()
+                .all(|event| event.workflow_id.as_deref() == Some("wf-bound"))
+        );
+        let unattributed: Vec<_> = activations
+            .iter()
+            .filter(|event| event.session_id.is_none())
+            .collect();
+        assert_eq!(unattributed.len(), 1);
+        assert_eq!(unattributed[0].workflow_id, None);
     }
 
     #[test]

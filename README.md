@@ -2312,6 +2312,8 @@ zirv skill show systematic-debugging --agent codex
 zirv skill load incident-investigation
 zirv skill export systematic-debugging --dir ./bundles
 zirv skill read frontend-craft references/typography.md   # a bundle resource, incl. a built-in's compiled-in references
+zirv skill lint                                            # every skill; exits 1 only on a fail-level finding
+zirv skill stats review --since 14                         # usage, outcomes and papercuts for one skill
 zirv workflow classify --task "fix authentication race"
 zirv workflow start bugfix --task "fix authentication race" --agent codex
 zirv workflow start feature --task "use only shipped methodology" --built-in-only
@@ -3289,7 +3291,52 @@ sha256 over its canonical manifest JSON plus every resource's kind/path/hash
 `skill_load` -- native tool, MCP bridge, or `zirv skill load <id>` from a
 shell -- records one `SkillActivated` event: `skill_id`, `skill_version`,
 `skill_content_hash`, `skill_source`, and `skill_surface` (`native-tool`,
-`mcp`, or `cli`). A refusal records nothing.
+`mcp`, or `cli`), plus `session_id` (from `ZIRV_CTX_SESSION`) and the
+`workflow_id` that session is bound to, when there is one. A refusal records
+nothing.
+
+**Linting (`zirv skill lint [<id>] [--json]`).** Checks every skill in the
+resolved registry (all three layers; `--built-in-only` narrows it), or just
+the one named. It exits 1 only when a fail-level finding exists; warnings
+never change the exit code. The rules are a pure function over the bundle's
+SKILL.md text and file list, so candidate text can be linted before it is
+written. Every built-in passes the fail-level rules, and a test keeps it so.
+
+| Rule | Level | Finding |
+| --- | --- | --- |
+| `SKL000` | fail | SKILL.md has no parsable frontmatter; no other rule runs. |
+| `SKL001` | fail | `description` is empty or over 1,024 chars. |
+| `SKL002` | fail | The body is over 500 lines, or over its `x-zirv-context-budget-bytes` (at most 8 KiB). |
+| `SKL003` | warn | No numbered or ordered steps. |
+| `SKL004` | warn | No concrete check: no code span and no fenced block. |
+| `SKL005` | warn | No failure or recovery guidance. |
+| `SKL005b` | fail | An error-recovery instruction that is only a retry ("if it fails, try again"). A clause that says more ("retry once with `--verbose`") or forbids the retry passes. |
+| `SKL006` | fail | The bundle contains a `.mcp.json`. |
+| `SKL007` | fail | The body cites a bundle file (`references/x.md`, `scripts/y.sh`, `assets/z.png`) that is in neither the bundle nor a dependency's bundle. Only a path that starts at a resource directory and names a file with an extension counts; a path read from another skill (`zirv skill read <other-id> ...`) and a placeholder (`references/<file>`) are skipped. |
+| `SKL008` | warn | The description is a near-duplicate of another skill's (token Jaccard at or above 0.6). |
+| `SKL009` | warn | The description has no "Not for" boundary. |
+
+**Measuring (`zirv skill stats [<id>] [--since <days>] [--json]`).** Reports,
+per skill, over a window ending now (default 30 days):
+
+- usage (activations) and reach (distinct sessions), plus how many
+  activations carry no session id and therefore join to nothing;
+- source and surface breakdown, and the three skills most often loaded in
+  the same session;
+- papercuts filed against `skill:<id>`, read from
+  `<state>/improve/<repo-slug>/papercuts.jsonl` (a missing file is none);
+- outcomes over the workflow outcome rows joined by session id or workflow
+  id: verification first-attempt rate, completed rate, mean review rounds;
+- mean session cost, summed from the priced workflow telemetry events that
+  name the session. It covers workflow phases only, not a whole transcript;
+- the same measures per content hash, oldest first, which is the before/after
+  split of an edit;
+- registry skills with no activation in the window (`unused`).
+
+Every rate and mean prints its sample size, and prints `insufficient data`
+below 5 samples (JSON: `rate`/`mean` is `null`, `hits`/`total` and `n` stay).
+The measures are correlational: they describe the sessions a skill was loaded
+in, not what the skill caused.
 
 **Catalogue.** 31 professional-domain skills ship as portable bundles under
 `src/commands/workflow/skills/`, parsed through the identical loader a
