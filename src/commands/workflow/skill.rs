@@ -1273,49 +1273,33 @@ fn bundle_compatibility(manifest: &SkillManifest) -> Option<String> {
     Some(line)
 }
 
-/// Export only Agent Skills frontmatter keys; keep zirv fields under `metadata.x-zirv-*` and omit defaults. (#539)
-pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathBuf> {
-    ensure_bundle_description_len(&skill.manifest.description, &skill.manifest.id)?;
-    let bundle_dir = out_dir.join(&skill.manifest.id);
-    if bundle_dir.is_dir() && std::fs::read_dir(&bundle_dir)?.next().is_some() {
-        return Err(format!(
-            "refusing to export over non-empty directory '{}'",
-            bundle_dir.display()
-        )
-        .into());
-    }
-    std::fs::create_dir_all(&bundle_dir)?;
-
+/// The portable `SKILL.md` text for `manifest`: only Agent Skills frontmatter keys, zirv fields
+/// under `metadata.x-zirv-*`, defaults omitted. (#539)
+pub fn render_skill_md(manifest: &SkillManifest) -> CtxResult<String> {
+    ensure_bundle_description_len(&manifest.description, &manifest.id)?;
     let mut metadata = BTreeMap::new();
     metadata.insert(
         "x-zirv-schema-version".to_string(),
-        skill.manifest.schema_version.to_string(),
+        manifest.schema_version.to_string(),
     );
-    metadata.insert("x-zirv-id".to_string(), skill.manifest.id.clone());
+    metadata.insert("x-zirv-id".to_string(), manifest.id.clone());
     metadata.insert(
         "x-zirv-context-budget-bytes".to_string(),
-        skill.manifest.context_budget_bytes.to_string(),
+        manifest.context_budget_bytes.to_string(),
     );
-    if skill.manifest.version != 1 {
-        metadata.insert(
-            "x-zirv-version".to_string(),
-            skill.manifest.version.to_string(),
-        );
+    if manifest.version != 1 {
+        metadata.insert("x-zirv-version".to_string(), manifest.version.to_string());
     }
-    if skill.manifest.name != skill.manifest.id {
-        metadata.insert("x-zirv-name".to_string(), skill.manifest.name.clone());
+    if manifest.name != manifest.id {
+        metadata.insert("x-zirv-name".to_string(), manifest.name.clone());
     }
-    if !skill.manifest.triggers.is_empty() {
-        metadata.insert(
-            "x-zirv-triggers".to_string(),
-            skill.manifest.triggers.join(","),
-        );
+    if !manifest.triggers.is_empty() {
+        metadata.insert("x-zirv-triggers".to_string(), manifest.triggers.join(","));
     }
-    if !skill.manifest.phases.is_empty() {
+    if !manifest.phases.is_empty() {
         metadata.insert(
             "x-zirv-phases".to_string(),
-            skill
-                .manifest
+            manifest
                 .phases
                 .iter()
                 .map(|phase| phase.to_string())
@@ -1323,11 +1307,10 @@ pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathB
                 .join(","),
         );
     }
-    if !skill.manifest.required_capabilities.is_empty() {
+    if !manifest.required_capabilities.is_empty() {
         metadata.insert(
             "x-zirv-required-capabilities".to_string(),
-            skill
-                .manifest
+            manifest
                 .required_capabilities
                 .iter()
                 .map(|capability| capability.to_string())
@@ -1335,11 +1318,10 @@ pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathB
                 .join(","),
         );
     }
-    if !skill.manifest.optional_capabilities.is_empty() {
+    if !manifest.optional_capabilities.is_empty() {
         metadata.insert(
             "x-zirv-optional-capabilities".to_string(),
-            skill
-                .manifest
+            manifest
                 .optional_capabilities
                 .iter()
                 .map(|capability| capability.to_string())
@@ -1347,11 +1329,10 @@ pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathB
                 .join(","),
         );
     }
-    if !skill.manifest.required_integrations.is_empty() {
+    if !manifest.required_integrations.is_empty() {
         metadata.insert(
             "x-zirv-required-integrations".to_string(),
-            skill
-                .manifest
+            manifest
                 .required_integrations
                 .iter()
                 .map(|integration| integration.to_string())
@@ -1359,26 +1340,26 @@ pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathB
                 .join(","),
         );
     }
-    if skill.manifest.external_writes {
+    if manifest.external_writes {
         metadata.insert("x-zirv-external-writes".to_string(), "true".to_string());
     }
-    if !skill.manifest.implicit_activation {
+    if !manifest.implicit_activation {
         metadata.insert(
             "x-zirv-implicit-activation".to_string(),
             "false".to_string(),
         );
     }
-    if !skill.manifest.dependencies.is_empty() {
+    if !manifest.dependencies.is_empty() {
         metadata.insert(
             "x-zirv-dependencies".to_string(),
-            skill.manifest.dependencies.join(","),
+            manifest.dependencies.join(","),
         );
     }
 
     let frontmatter = BundleFrontmatter {
-        name: skill.manifest.id.clone(),
-        description: skill.manifest.description.clone(),
-        compatibility: bundle_compatibility(&skill.manifest),
+        name: manifest.id.clone(),
+        description: manifest.description.clone(),
+        compatibility: bundle_compatibility(manifest),
         metadata,
     };
     let frontmatter_yaml = serde_yaml_ng::to_string(&frontmatter)
@@ -1389,8 +1370,24 @@ pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathB
         document.push('\n');
     }
     document.push_str("---\n\n");
-    document.push_str(skill.manifest.instructions.trim());
+    document.push_str(manifest.instructions.trim());
     document.push('\n');
+    Ok(document)
+}
+
+/// Write `skill` as a portable bundle directory under `out_dir`. (#539)
+pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathBuf> {
+    let document = render_skill_md(&skill.manifest)?;
+    let bundle_dir = out_dir.join(&skill.manifest.id);
+    if bundle_dir.is_dir() && std::fs::read_dir(&bundle_dir)?.next().is_some() {
+        return Err(format!(
+            "refusing to export over non-empty directory '{}'",
+            bundle_dir.display()
+        )
+        .into());
+    }
+    std::fs::create_dir_all(&bundle_dir)?;
+
     std::fs::write(bundle_dir.join("SKILL.md"), document)?;
 
     for resource in &skill.resources {

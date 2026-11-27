@@ -175,6 +175,13 @@ means it runs on any supported OS with no provider configured at all.
 | `frontend render` | `workflow::frontend_render` + a configured browser capability | same zirv code | a configured browser integration (not a coding harness) | `frontend_render::tests::server_discovery_is_bounded_and_uses_argv_not_a_shell`, `workflow::capability::tests::workflow_admission_refuses_an_unavailable_integration_and_names_the_missing_piece` | `unit` |
 | `frontend review` | `review::reviewer_args(Native, ..)` for the visual reviewer | `launch_visual_reviewer` + vendor CLI | a route for the reviewer role; a configured browser capability for the render half | `review::tests::a_native_reviewer_request_pins_private_inline_read_only_without_harness_flags` | `unit` |
 | `help` | `commands::help` | same zirv code | none | `help::tests::help_always_shows_usage_and_the_builtins` | `unit` |
+| `improve` | `commands::improve` | same zirv code | none | `improve::tests::a_bare_improve_shows_help_until_the_run_phase_lands` | `unit` |
+| `improve apply` | `commands::improve` | same zirv code | none | `improve::tests::apply_refuses_a_target_that_changed_since_the_proposal` | `unit` |
+| `improve list` | `commands::improve` | same zirv code | none | `improve::tests::list_defaults_to_open_and_recent_auto_applies` | `unit` |
+| `improve papercut` | `commands::improve::papercut` | same zirv code | none | `improve::tests::the_papercut_command_prints_the_id_and_records_the_session` | `unit` |
+| `improve reject` | `commands::improve` | same zirv code | none | `improve::tests::a_rejected_fingerprint_is_never_proposed_again` | `unit` |
+| `improve rollback` | `commands::improve` | same zirv code | none | `improve::tests::rollback_refuses_a_changed_file_unless_forced` | `unit` |
+| `improve show` | `commands::improve` | same zirv code | none | `improve::tests::show_prints_the_rationale_evidence_diff_and_baseline_metrics` | `unit` |
 | `init` | `commands::init` | same zirv code | none | `init::tests::init_is_non_interactive_when_answers_are_supplied` | `unit` |
 | `memory` | `ctx::memory_cli` | same zirv code | none | `memory_cli::tests::parses_every_verb` | `unit` |
 | `memory forget` | `ctx::memory` + native `memory_forget` tool | same zirv code | none | `memory_cli::tests::forget_and_verify_work_in_all_three_scopes_even_when_disabled` | `unit` |

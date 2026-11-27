@@ -260,6 +260,13 @@ fn write_builtins<W: Write>(
                 ],
             },
             Row {
+                name: "improve <command>",
+                desc: &[
+                    "Proposed improvements to skills, instructions, context and memory: list,",
+                    "show, apply, reject, rollback; `papercut` reports an entry that misled an agent",
+                ],
+            },
+            Row {
                 name: "skill [--json]",
                 desc: &[
                     "Print the bundled operator orientation skill for this binary (also `zirv",
@@ -515,6 +522,7 @@ mod tests {
             "report",
             "update",
             "benchmark",
+            "improve",
             "ctx",
             "--dry-run",
             "--name",

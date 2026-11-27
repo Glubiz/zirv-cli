@@ -136,6 +136,13 @@ criterion).
 | `frontend render` | shared |  |
 | `frontend review` | shared | CRUD/capture is runtime-neutral; its model-assisted visual review step is tracked as an entry point below |
 | `help` | shared |  |
+| `improve` | shared |  |
+| `improve apply` | shared | writes one proposal's stored after-content to its target; makes no model call |
+| `improve list` | shared | read-only; makes no model call |
+| `improve papercut` | shared | appends one row to the machine-local papercut store; makes no model call |
+| `improve reject` | shared | makes no model call |
+| `improve rollback` | shared | restores a proposal's stored before-content; makes no model call |
+| `improve show` | shared | read-only; makes no model call |
 | `init` | shared |  |
 | `memory` | shared |  |
 | `memory forget` | shared |  |

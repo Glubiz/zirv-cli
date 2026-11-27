@@ -185,6 +185,17 @@ model = "claude-opus-5-5"
 # recommend_corrections = 3          # correction count that triggers a recommendation
 # recommend_cooldown_secs = 86_400   # minimum time between optimize recommendations
 
+# [improve]
+# auto_apply_private = true          # REPO-FORBIDDEN (ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE): apply guard-passing proposals for machine-local surfaces without asking. Default: true.
+# auto_run = "free"                  # REPO-FORBIDDEN (ZIRV_CTX_IMPROVE_AUTO_RUN): off | free | model -- whether the Stop hook may start an unattended run, and whether it may call a model. Default: "free".
+# auto_run_every_sessions = 5        # sessions between unattended runs
+# auto_run_cooldown_secs = 86_400    # minimum time between unattended runs
+# papercut_threshold = 2             # new papercuts that trigger an unattended run early
+# max_model_targets = 3              # surfaces one run may ask a model to rewrite
+# max_auto_apply_per_run = 3         # auto-applies one run may make
+# window_days = 30                   # evidence window for stats and papercuts
+# upstream_reports = false           # REPO-FORBIDDEN (ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS): file an applied built-in skill override upstream. Default: false.
+
 # [prompt]                           # every key below is REPO-FORBIDDEN except skill_index and intake_discipline -- repo may only narrow them to false.
 # enabled = true                     # REPO-FORBIDDEN (ZIRV_CTX_PROMPT): whether the composed system prompt is injected at all. Default: true.
 # repo_layer = true                  # REPO-FORBIDDEN (ZIRV_CTX_PROMPT_REPO): whether <repo>/.zirv/system-prompt.md is read. Default: true.

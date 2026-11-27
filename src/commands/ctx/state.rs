@@ -231,6 +231,15 @@ const LEGACY_SLUG_LAYOUTS: &[(&str, SlugEntry, &[&str])] = &[
     ),
     ("outputs", SlugEntry::Directory, &["commands/ctx/output.rs"]),
     (
+        "improve",
+        SlugEntry::Directory,
+        &[
+            "commands/improve/store.rs",
+            "commands/improve/target.rs",
+            "commands/improve/mod.rs",
+        ],
+    ),
+    (
         "tasks",
         SlugEntry::Directory,
         &[
@@ -1141,6 +1150,13 @@ impl StateDir {
     /// `super::mail` for the storage layout and message format.
     pub fn mail(&self) -> PathBuf {
         self.0.join("mail")
+    }
+
+    /// Self-improving loop: `<state>/improve/<repo_slug>/` holds papercuts, proposals, the
+    /// lifecycle ledger and run state. Not workload-writable: proposals carry content that
+    /// `zirv improve apply` writes into instruction surfaces.
+    pub fn improve(&self) -> PathBuf {
+        self.0.join("improve")
     }
 
     /// PR/MR watches: `<state>/pr-watch/<session short>/<hash(url)>.json`.

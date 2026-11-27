@@ -51,6 +51,18 @@ pub(super) const POSTURE_EXCLUSIONS: &[(&str, &str)] = &[
         "stores a provider secret on the machine",
     ),
     ("update", "replaces the running zirv binary with a download"),
+    (
+        "improve apply",
+        "rewrites a skill, instruction, context or memory surface; the operator's decision",
+    ),
+    (
+        "improve rollback",
+        "rewrites a skill, instruction, context or memory surface; the operator's decision",
+    ),
+    (
+        "improve reject",
+        "permanently suppresses a proposal; the operator's decision",
+    ),
 ];
 
 /// Further built-in paths kept out of the native allow list and the sandbox

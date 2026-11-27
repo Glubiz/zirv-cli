@@ -5165,7 +5165,7 @@ mod tests {
             .as_array()
             .expect("reserved built-in permission rules");
         for name in crate::utils::RESERVED_COMMANDS {
-            if matches!(*name, "ctx" | "setup" | "benchmark" | "update") {
+            if matches!(*name, "ctx" | "setup" | "benchmark" | "update" | "improve") {
                 continue;
             }
             let expected = serde_json::json!(format!("Bash(zirv {name} *)"));
@@ -5176,6 +5176,22 @@ mod tests {
         }
         // The self-replacing `update` is a posture command.
         assert!(!permission_allow.contains(&serde_json::json!("Bash(zirv update *)")));
+        // `improve` is verb-scoped: an agent may file and read, never decide.
+        for verb in ["papercut", "list", "show"] {
+            let rule = serde_json::json!(format!("Bash(zirv improve {verb} *)"));
+            assert!(permission_allow.contains(&rule), "{rule} missing");
+        }
+        for rule in [
+            "Bash(zirv improve *)",
+            "Bash(zirv improve apply *)",
+            "Bash(zirv improve rollback *)",
+            "Bash(zirv improve reject *)",
+        ] {
+            assert!(
+                !permission_allow.contains(&serde_json::json!(rule)),
+                "{rule} must keep asking"
+            );
+        }
         assert!(!permission_allow.contains(&serde_json::json!("Bash(zirv *)")));
         assert!(!permission_allow.contains(&serde_json::json!("Bash(zirv ctx *)")));
         for family in PROMPT_FREE_COMMAND_FAMILIES {
@@ -5214,7 +5230,14 @@ mod tests {
             for name in crate::utils::RESERVED_COMMANDS {
                 if matches!(
                     *name,
-                    "ctx" | "setup" | "benchmark" | "test" | "verify" | "frontend" | "update"
+                    "ctx"
+                        | "setup"
+                        | "benchmark"
+                        | "test"
+                        | "verify"
+                        | "frontend"
+                        | "update"
+                        | "improve"
                 ) {
                     continue;
                 }
@@ -5225,6 +5248,9 @@ mod tests {
                 );
             }
             assert!(!exclusions.contains(&serde_json::json!("zirv update *")));
+            assert!(exclusions.contains(&serde_json::json!("zirv improve papercut *")));
+            assert!(!exclusions.contains(&serde_json::json!("zirv improve *")));
+            assert!(!exclusions.contains(&serde_json::json!("zirv improve apply *")));
             assert!(!exclusions.contains(&serde_json::json!("zirv *")));
             assert!(!exclusions.contains(&serde_json::json!("zirv ctx *")));
             for family in PROMPT_FREE_COMMAND_FAMILIES {
@@ -6097,7 +6123,7 @@ mod tests {
             .find(|a| a.starts_with("--allowedTools="))
             .expect("an --allowedTools= token");
         for name in crate::utils::RESERVED_COMMANDS {
-            if matches!(*name, "ctx" | "setup" | "benchmark" | "update") {
+            if matches!(*name, "ctx" | "setup" | "benchmark" | "update" | "improve") {
                 continue;
             }
             let rule = format!("Bash(zirv {name} *)");
@@ -6118,6 +6144,12 @@ mod tests {
         assert!(!allow_arg.contains("Bash(zirv benchmark *)"));
         assert!(allow_arg.contains("Bash(zirv benchmark plan *)"));
         assert!(allow_arg.contains("Bash(zirv benchmark report *)"));
+        assert!(allow_arg.contains("Bash(zirv improve papercut *)"));
+        assert!(allow_arg.contains("Bash(zirv improve list *)"));
+        assert!(!allow_arg.contains("Bash(zirv improve *)"));
+        assert!(!allow_arg.contains("Bash(zirv improve apply"));
+        assert!(!allow_arg.contains("Bash(zirv improve rollback"));
+        assert!(!allow_arg.contains("Bash(zirv improve reject"));
         assert!(allow_arg.contains("Bash(zirv test *)"));
         assert!(allow_arg.contains("Bash(zirv verify *)"));
         assert!(allow_arg.contains("Bash(zirv frontend *)"));

@@ -364,6 +364,21 @@ pub(super) const ENV_MAP: &[(&str, &[&str], EnvKind)] = &[
         &["optimize", "model"],
         EnvKind::Str,
     ),
+    (
+        "ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE",
+        &["improve", "auto_apply_private"],
+        EnvKind::Bool,
+    ),
+    (
+        "ZIRV_CTX_IMPROVE_AUTO_RUN",
+        &["improve", "auto_run"],
+        EnvKind::Str,
+    ),
+    (
+        "ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS",
+        &["improve", "upstream_reports"],
+        EnvKind::Bool,
+    ),
     ("ZIRV_CTX_SANDBOX", &["sandbox", "enabled"], EnvKind::Bool),
     (
         "ZIRV_CTX_SANDBOX_SCRUB_SUBPROCESS_ENV",
@@ -1593,6 +1608,16 @@ pub(super) const REPO_FORBIDDEN: &[(&[&str], &str)] = &[
     (&["supervise", "on_failure"], "ZIRV_CTX_ON_FAILURE"),
     (&["handoff", "model"], "ZIRV_CTX_MODEL"),
     (&["optimize", "model"], "ZIRV_CTX_OPTIMIZE_MODEL"),
+    // A checkout must not make zirv rewrite operator surfaces, run unattended or file issues.
+    (
+        &["improve", "auto_apply_private"],
+        "ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE",
+    ),
+    (&["improve", "auto_run"], "ZIRV_CTX_IMPROVE_AUTO_RUN"),
+    (
+        &["improve", "upstream_reports"],
+        "ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS",
+    ),
     (&["sandbox", "enabled"], "ZIRV_CTX_SANDBOX"),
     (&["sandbox", "extra_allow"], "ZIRV_CTX_SANDBOX_EXTRA_ALLOW"),
     (

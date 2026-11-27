@@ -67,6 +67,11 @@ mod tests {
     }
 
     #[test]
+    fn the_orientation_points_at_the_papercut_channel() {
+        assert_eq!(SKILL.matches("zirv improve papercut").count(), 1);
+    }
+
+    #[test]
     fn render_substitutes_the_version_and_leaves_no_placeholder_behind() {
         let rendered = render("9.9.9");
         assert!(rendered.contains("9.9.9"));

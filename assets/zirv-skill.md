@@ -51,6 +51,8 @@ semantic verb unless raw control is specifically needed.
 - `zirv ctx kill`: stop a session outright.
 - `zirv memory`: read and write the durable, repo-scoped memory bank.
 - `zirv workflow`: run a durable, gated development workflow.
+- `zirv improve papercut`: report a skill, instruction, context or memory
+  entry that misled you or cost a retry; `zirv improve list` shows proposals.
 - `zirv ctx worktree`: list, finalize, or prune `agent --worktree`'s linked
   worktrees; proof-required, nothing is removed without evidence.
 - `zirv ctx task`: durable task cards for delegated work -- create, claim,

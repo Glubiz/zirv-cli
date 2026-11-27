@@ -78,6 +78,7 @@ pub struct CtxConfig {
     pub routing: RoutingConfig,
     pub compact_advisory: CompactAdvisoryConfig,
     pub optimize: OptimizeConfig,
+    pub improve: ImproveConfig,
     pub verify_on_stop: VerifyOnStopConfig,
     pub diagnostics: DiagnosticsConfig,
     pub missing_tests_gate: MissingTestsGateConfig,
@@ -4767,6 +4768,77 @@ intake_discipline = true
     }
 
     #[test]
+    fn a_repo_may_not_switch_on_improve_auto_apply_auto_run_or_upstream_reports() {
+        let empty = env_map(&[]);
+        for (line, key, env) in [
+            (
+                "auto_apply_private = true",
+                "improve.auto_apply_private",
+                "ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE",
+            ),
+            (
+                "auto_run = \"model\"",
+                "improve.auto_run",
+                "ZIRV_CTX_IMPROVE_AUTO_RUN",
+            ),
+            (
+                "upstream_reports = true",
+                "improve.upstream_reports",
+                "ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS",
+            ),
+        ] {
+            let repo = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(repo.path().join(".zirv")).expect("mkdir");
+            std::fs::write(
+                repo.path().join(".zirv/ctx.toml"),
+                format!("[improve]\n{line}\n"),
+            )
+            .expect("write");
+            let msg = CtxConfig::load(repo.path(), &|k| empty.get(k).cloned())
+                .expect_err(key)
+                .to_string();
+            assert!(msg.contains(key), "{key}: {msg}");
+            assert!(msg.contains(env), "{key}: name the alternative: {msg}");
+        }
+    }
+
+    #[test]
+    fn improve_defaults_match_the_spec_and_the_operator_and_env_may_change_them() {
+        let improve = ImproveConfig::default();
+        assert!(improve.auto_apply_private);
+        assert_eq!(improve.auto_run, ImproveAutoRun::Free);
+        assert_eq!(improve.auto_run_every_sessions, 5);
+        assert_eq!(improve.auto_run_cooldown_secs, 86_400);
+        assert_eq!(improve.papercut_threshold, 2);
+        assert_eq!(improve.max_model_targets, 3);
+        assert_eq!(improve.max_auto_apply_per_run, 3);
+        assert_eq!(improve.window_days, 30);
+        assert!(!improve.upstream_reports);
+
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(repo.path().join(".zirv")).expect("mkdir");
+        std::fs::write(
+            repo.path().join(".zirv/ctx.toml"),
+            "[improve]\nmax_auto_apply_per_run = 1\nwindow_days = 7\n",
+        )
+        .expect("write");
+        let env = env_map(&[
+            ("ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE", "false"),
+            ("ZIRV_CTX_IMPROVE_AUTO_RUN", "off"),
+            ("ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS", "true"),
+        ]);
+        let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
+        assert_eq!(
+            cfg.improve.max_auto_apply_per_run, 1,
+            "a repo may set the cap"
+        );
+        assert_eq!(cfg.improve.window_days, 7);
+        assert!(!cfg.improve.auto_apply_private);
+        assert_eq!(cfg.improve.auto_run, ImproveAutoRun::Off);
+        assert!(cfg.improve.upstream_reports);
+    }
+
+    #[test]
     fn mail_reads_config_and_env() {
         let repo = tempfile::tempdir().expect("tempdir");
         let home = tempfile::tempdir().expect("tempdir");
@@ -7303,6 +7375,15 @@ intake_discipline = true
         ("optimize", "recommend_tool_failure_rate"),
         ("optimize", "recommend_corrections"),
         ("optimize", "recommend_cooldown_secs"),
+        ("improve", "auto_apply_private"),
+        ("improve", "auto_run"),
+        ("improve", "auto_run_every_sessions"),
+        ("improve", "auto_run_cooldown_secs"),
+        ("improve", "papercut_threshold"),
+        ("improve", "max_model_targets"),
+        ("improve", "max_auto_apply_per_run"),
+        ("improve", "window_days"),
+        ("improve", "upstream_reports"),
         ("prompt", "enabled"),
         ("prompt", "repo_layer"),
         ("prompt", "max_repo_bytes"),
