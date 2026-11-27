@@ -74,6 +74,7 @@ impl super::NativeToolClient {
             &self.repo,
             &loaded,
             SkillLoadSurface::NativeTool,
+            &|key| std::env::var(key).ok(),
         );
         serde_json::to_value(&loaded).map_err(ToolError::external)
     }

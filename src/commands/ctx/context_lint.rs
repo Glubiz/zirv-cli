@@ -40,7 +40,7 @@ pub const CTX005_DEDUPE_LEAK: &str = "CTX005";
 /// configured budget is flagged before it actually overflows.
 const HEADROOM_WARN_RATIO: f64 = 0.9;
 /// Near-duplicate threshold for CTX002 (issue's own required value).
-const DUPLICATE_JACCARD_THRESHOLD: f64 = 0.6;
+pub(crate) const DUPLICATE_JACCARD_THRESHOLD: f64 = 0.6;
 /// Minimum shared content-token count for CTX003 (issue's own required
 /// value).
 const CONTRADICTION_MIN_SHARED_TOKENS: usize = 3;
@@ -201,7 +201,7 @@ fn split_sentences(text: &str) -> Vec<(usize, &str)> {
 /// works on. Word-internal characters (letters, digits, `-`, `_`) survive;
 /// everything else becomes a space, so `"Zirv's \`common.md\`!"` normalises
 /// to `"zirv s common md"`.
-fn normalize(sentence: &str) -> String {
+pub(crate) fn normalize(sentence: &str) -> String {
     let mut out = String::with_capacity(sentence.len());
     let mut last_was_space = true;
     for ch in sentence.chars() {
@@ -266,7 +266,7 @@ fn content_tokens(tokens: &[String]) -> BTreeSet<&str> {
         .collect()
 }
 
-fn jaccard(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> f64 {
+pub(crate) fn jaccard(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
     }

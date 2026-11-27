@@ -680,6 +680,7 @@ impl Scope {
             &self.repo,
             &loaded,
             SkillLoadSurface::Mcp,
+            &|key| self.env.get(key).cloned(),
         );
         self.response(SkillLoadResult::from(loaded))
     }

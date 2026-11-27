@@ -27,7 +27,7 @@ const MAX_BUNDLE_RESOURCE_BYTES: usize = 256 * 1024;
 /// Cap resource count independently of size to bound many small files. (#539)
 const MAX_BUNDLE_RESOURCES: usize = 64;
 /// Agent Skills description length limit, enforced on parse and export. (#539)
-const MAX_BUNDLE_DESCRIPTION_CHARS: usize = 1024;
+pub(super) const MAX_BUNDLE_DESCRIPTION_CHARS: usize = 1024;
 /// Agent Skills compatibility line length limit. (#539)
 const MAX_COMPATIBILITY_CHARS: usize = 500;
 /// A resource body read on demand through [`SkillRegistry::read_resource`]
@@ -835,7 +835,7 @@ fn load_bundle(
     })
 }
 
-const RESOURCE_DIRS: [(&str, SkillResourceKind); 3] = [
+pub(super) const RESOURCE_DIRS: [(&str, SkillResourceKind); 3] = [
     ("scripts", SkillResourceKind::Script),
     ("references", SkillResourceKind::Reference),
     ("assets", SkillResourceKind::Asset),
@@ -982,15 +982,10 @@ pub fn truncate_tool_output_to(text: &str, limit: usize) -> String {
     truncated
 }
 
-/// Parses one portable Agent Skills document (YAML frontmatter + markdown
-/// body) into a manifest. `origin` names the source in error messages -- a
-/// path for an on-disk bundle, or the embedded file's repo-relative path for
-/// a built-in. Tolerates a UTF-8 BOM and CRLF line endings, and ignores any
-/// top-level frontmatter key the spec or another host defines (`license`,
-/// `compatibility`, `allowed-tools`, ...); only zirv's own `x-zirv-*`
-/// metadata keys are strict, because that is the only part of the document
-/// zirv itself owns. Calls [`SkillManifest::validate`] before returning.
-pub fn parse_skill_md(text: &str, origin: &str) -> CtxResult<SkillManifest> {
+/// Splits a SKILL.md document into its YAML frontmatter text and its trimmed
+/// markdown body, tolerating a UTF-8 BOM and CRLF line endings. Shared by
+/// [`parse_skill_md`] and `skill_lint`, so both read the same body.
+pub(crate) fn split_frontmatter(text: &str, origin: &str) -> CtxResult<(String, String)> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let normalized = text.replace("\r\n", "\n");
     let mut lines = normalized.split('\n');
@@ -1014,8 +1009,22 @@ pub fn parse_skill_md(text: &str, origin: &str) -> CtxResult<SkillManifest> {
         );
     }
     let body: Vec<&str> = lines.collect();
-    let body = body.join("\n").trim().to_string();
-    let frontmatter_text = frontmatter_lines.join("\n");
+    Ok((
+        frontmatter_lines.join("\n"),
+        body.join("\n").trim().to_string(),
+    ))
+}
+
+/// Parses one portable Agent Skills document (YAML frontmatter + markdown
+/// body) into a manifest. `origin` names the source in error messages -- a
+/// path for an on-disk bundle, or the embedded file's repo-relative path for
+/// a built-in. Tolerates a UTF-8 BOM and CRLF line endings, and ignores any
+/// top-level frontmatter key the spec or another host defines (`license`,
+/// `compatibility`, `allowed-tools`, ...); only zirv's own `x-zirv-*`
+/// metadata keys are strict, because that is the only part of the document
+/// zirv itself owns. Calls [`SkillManifest::validate`] before returning.
+pub fn parse_skill_md(text: &str, origin: &str) -> CtxResult<SkillManifest> {
+    let (frontmatter_text, body) = split_frontmatter(text, origin)?;
     let frontmatter: BundleFrontmatter = serde_yaml_ng::from_str(&frontmatter_text)
         .map_err(|err| format!("'{origin}': invalid SKILL.md frontmatter: {err}"))?;
 
@@ -1273,10 +1282,8 @@ fn bundle_compatibility(manifest: &SkillManifest) -> Option<String> {
     Some(line)
 }
 
-/// The portable `SKILL.md` text for `manifest`: only Agent Skills frontmatter keys, zirv fields
-/// under `metadata.x-zirv-*`, defaults omitted. (#539)
+/// Render a manifest as a portable SKILL.md document: only Agent Skills frontmatter keys, zirv fields under `metadata.x-zirv-*`, defaults omitted. (#539)
 pub fn render_skill_md(manifest: &SkillManifest) -> CtxResult<String> {
-    ensure_bundle_description_len(&manifest.description, &manifest.id)?;
     let mut metadata = BTreeMap::new();
     metadata.insert(
         "x-zirv-schema-version".to_string(),
@@ -1375,9 +1382,9 @@ pub fn render_skill_md(manifest: &SkillManifest) -> CtxResult<String> {
     Ok(document)
 }
 
-/// Write `skill` as a portable bundle directory under `out_dir`. (#539)
+/// Export one skill as a bundle directory: [`render_skill_md`] plus its resources. (#539)
 pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathBuf> {
-    let document = render_skill_md(&skill.manifest)?;
+    ensure_bundle_description_len(&skill.manifest.description, &skill.manifest.id)?;
     let bundle_dir = out_dir.join(&skill.manifest.id);
     if bundle_dir.is_dir() && std::fs::read_dir(&bundle_dir)?.next().is_some() {
         return Err(format!(
@@ -1388,6 +1395,7 @@ pub fn export_bundle(skill: &RegisteredSkill, out_dir: &Path) -> CtxResult<PathB
     }
     std::fs::create_dir_all(&bundle_dir)?;
 
+    let document = render_skill_md(&skill.manifest)?;
     std::fs::write(bundle_dir.join("SKILL.md"), document)?;
 
     for resource in &skill.resources {
@@ -2233,6 +2241,10 @@ pub enum SkillCommand {
     /// chunk G). Records one activation-journal entry on success; a refusal
     /// records nothing.
     Load(SkillLoadArgs),
+    /// Lint skill bundles against the SKL rules; exits 1 only on a fail-level finding.
+    Lint(super::skill_lint::SkillLintArgs),
+    /// Report per-skill usage, outcome and friction measures.
+    Stats(super::skill_stats::SkillStatsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2337,7 +2349,7 @@ struct SkillShow<'a> {
     capability_report: Option<CapabilityReport>,
 }
 
-fn registry(repo: Option<&Path>, built_in_only: bool) -> CtxResult<SkillRegistry> {
+pub(super) fn registry(repo: Option<&Path>, built_in_only: bool) -> CtxResult<SkillRegistry> {
     let repo = match repo {
         Some(path) => path.to_path_buf(),
         None => std::env::current_dir()?,
@@ -2345,7 +2357,7 @@ fn registry(repo: Option<&Path>, built_in_only: bool) -> CtxResult<SkillRegistry
     SkillRegistry::load_for_repo(&repo, dirs::home_dir().as_deref(), !built_in_only)
 }
 
-fn report_warnings(registry: &SkillRegistry) {
+pub(super) fn report_warnings(registry: &SkillRegistry) {
     for warning in registry.warnings() {
         crate::output::warn(warning);
     }
@@ -2369,6 +2381,8 @@ pub fn run(args: &SkillArgs, writer: &mut impl Write) -> CtxResult<i32> {
         SkillCommand::Export(args) => run_export(args, writer),
         SkillCommand::Read(args) => run_read(args, writer),
         SkillCommand::Load(args) => run_load(args, writer),
+        SkillCommand::Lint(args) => super::skill_lint::run(args, writer),
+        SkillCommand::Stats(args) => super::skill_stats::run(args, writer),
     }
 }
 
@@ -2537,7 +2551,13 @@ fn run_load(args: &SkillLoadArgs, writer: &mut impl Write) -> CtxResult<i32> {
     // Best-effort, like every other `record_skill_activation` call site: a
     // journal write failure must never fail a load that already succeeded.
     if let Ok(state) = StateDir::resolve(&|key| std::env::var(key).ok()) {
-        let _ = skill_tools::record_skill_activation(&state, &repo, &loaded, SkillLoadSurface::Cli);
+        let _ = skill_tools::record_skill_activation(
+            &state,
+            &repo,
+            &loaded,
+            SkillLoadSurface::Cli,
+            &|key| std::env::var(key).ok(),
+        );
     }
     // Journal shell loads because transcript-based nudges cannot identify them; recording remains best-effort.
     crate::commands::ctx::hook::record_shell_skill_load(&|key| std::env::var(key).ok());
