@@ -2,9 +2,9 @@
 //! what it says. `lint`, `plan`, `report` and `run --dry-run` are free and never launch a harness;
 //! `run --yes` replays the cases through a real headless harness and spends model quota.
 
-mod corpus;
+pub(crate) mod corpus;
 mod grade;
-mod replay;
+pub(crate) mod replay;
 mod trace;
 
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -100,12 +100,18 @@ fn execute_with(
     out: &mut dyn Write,
     injected: Option<&mut replay::Launcher<'_>>,
 ) -> Result<i32, String> {
-    let cases = corpus::embedded()?;
+    let home = crate::utils::home_dir().ok();
+    let corpus::Loaded { cases, warnings } = corpus::load_all(repo, home.as_deref())?;
+    if !matches!(command, EvalCommand::Lint { .. }) {
+        for warning in &warnings {
+            crate::output::warn(warning);
+        }
+    }
     match command {
         EvalCommand::Report { run_id, json } => {
             replay::report(&eval_root(env)?, run_id.as_deref(), json, out)
         }
-        EvalCommand::Lint { json } => lint(&cases, repo, env, out, json),
+        EvalCommand::Lint { json } => lint(&cases, warnings, repo, env, out, json),
         EvalCommand::Plan { json } => {
             let rows: Vec<_> = cases
                 .iter()
@@ -202,56 +208,17 @@ fn execute_with(
             let deadline = trial
                 .as_ref()
                 .map(|spec| started + std::time::Duration::from_secs(spec.timeout_secs));
-            let root = eval_root(env)?;
-            let temp = std::env::temp_dir();
-            let work_root = std::fs::canonicalize(&temp)
-                .unwrap_or(temp)
-                .join("zirv-eval")
-                .join(uuid::Uuid::new_v4().simple().to_string());
-            state::create_private_dir_all(&work_root)
-                .map_err(|e| format!("{}: {e}", work_root.display()))?;
-            let work = work_root.join("work");
-            let opts = replay::Opts {
+            let params = ReplayParams {
                 samples,
                 max_usd,
+                timeout_secs,
                 baseline: baseline.as_deref(),
                 stop_on_regression,
                 deadline,
                 strict_cap: trial.is_some(),
-                root: &root,
-                work: &work,
+                overlay: None,
             };
-            let progress = &mut |line: &str| eprintln!("{line}");
-            let report = match injected {
-                Some(launch) => replay::collect(&selected, &opts, launch, progress),
-                None => {
-                    let cfg = CtxConfig::load(repo, env).map_err(|e| e.to_string())?;
-                    let table = price::resolve_table(&cfg);
-                    super::run::export_child_knobs();
-                    replay::collect(
-                        &selected,
-                        &opts,
-                        &mut |spec| {
-                            let timeout_secs = replay::sample_timeout(
-                                timeout_secs,
-                                deadline,
-                                std::time::Instant::now(),
-                            )
-                            .ok_or("trial deadline reached")?;
-                            super::run::ExecLauncher {
-                                cfg: &cfg,
-                                env,
-                                work: &work,
-                                table: &table,
-                                timeout_secs,
-                            }
-                            .launch(spec)
-                        },
-                        progress,
-                    )
-                }
-            };
-            let _ = std::fs::remove_dir_all(&work_root);
+            let report = replay_cases(&selected, &params, repo, env, injected);
             let report = report?;
             if let (Some(spec), Some(dir)) = (&trial, &trial_dir) {
                 report
@@ -268,6 +235,80 @@ fn execute_with(
             replay::finish(&report, json, out)
         }
     }
+}
+
+/// How one replay of a case selection is run; shared by `benchmark eval run` and `improve eval`.
+pub(crate) struct ReplayParams<'a> {
+    pub samples: u32,
+    pub max_usd: f64,
+    pub timeout_secs: u64,
+    pub baseline: Option<&'a str>,
+    pub stop_on_regression: bool,
+    pub deadline: Option<std::time::Instant>,
+    pub strict_cap: bool,
+    pub overlay: Option<&'a corpus::Overlay>,
+}
+
+/// Replays `selected` in a throwaway workdir. An injected launcher replaces the real harness.
+pub(crate) fn replay_cases(
+    selected: &[(&corpus::Case, String)],
+    params: &ReplayParams<'_>,
+    repo: &Path,
+    env: EnvLookup<'_>,
+    injected: Option<&mut replay::Launcher<'_>>,
+) -> Result<replay::Report, String> {
+    let root = eval_root(env)?;
+    let temp = std::env::temp_dir();
+    let work_root = std::fs::canonicalize(&temp)
+        .unwrap_or(temp)
+        .join("zirv-eval")
+        .join(uuid::Uuid::new_v4().simple().to_string());
+    state::create_private_dir_all(&work_root)
+        .map_err(|e| format!("{}: {e}", work_root.display()))?;
+    let work = work_root.join("work");
+    let opts = replay::Opts {
+        samples: params.samples,
+        max_usd: params.max_usd,
+        baseline: params.baseline,
+        stop_on_regression: params.stop_on_regression,
+        deadline: params.deadline,
+        strict_cap: params.strict_cap,
+        root: &root,
+        work: &work,
+        overlay: params.overlay,
+    };
+    let progress = &mut |line: &str| eprintln!("{line}");
+    let report = match injected {
+        Some(launch) => replay::collect(selected, &opts, launch, progress),
+        None => (|| {
+            let cfg = CtxConfig::load(repo, env).map_err(|e| e.to_string())?;
+            let table = price::resolve_table(&cfg);
+            super::run::export_child_knobs();
+            replay::collect(
+                selected,
+                &opts,
+                &mut |spec| {
+                    let timeout_secs = replay::sample_timeout(
+                        params.timeout_secs,
+                        params.deadline,
+                        std::time::Instant::now(),
+                    )
+                    .ok_or("trial deadline reached")?;
+                    super::run::ExecLauncher {
+                        cfg: &cfg,
+                        env,
+                        work: &work,
+                        table: &table,
+                        timeout_secs,
+                    }
+                    .launch(spec)
+                },
+                progress,
+            )
+        })(),
+    };
+    let _ = std::fs::remove_dir_all(&work_root);
+    report
 }
 
 /// The part of the research `spec.json` this adapter reads; unknown fields are ignored.
@@ -316,16 +357,18 @@ fn eval_root(env: EnvLookup<'_>) -> Result<std::path::PathBuf, String> {
 
 fn lint(
     cases: &[corpus::Case],
+    load_warnings: Vec<String>,
     repo: &Path,
     env: EnvLookup<'_>,
     out: &mut dyn Write,
     json: bool,
 ) -> Result<i32, String> {
-    let problems = corpus::lint(
+    let mut problems = load_warnings;
+    problems.extend(corpus::lint(
         cases,
         &|name| corpus::canned_trace(name).map(str::to_string),
         &|surface| corpus::resolve_surface(surface, corpus::DEFAULT_HARNESS, repo, env).map(|_| ()),
-    );
+    ));
     let text = if problems.is_empty() {
         format!("ok: {} cases lint clean\n", cases.len())
     } else {

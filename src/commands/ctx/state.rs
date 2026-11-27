@@ -129,6 +129,7 @@ const LEGACY_SLUG_LAYOUTS: &[(&str, SlugEntry, &[&str])] = &[
             "commands/setup.rs",
             "commands/ctx/memory.rs",
             "commands/ctx/memory_cli.rs",
+            "commands/improve/run.rs",
             "commands/ctx/learn.rs",
             "commands/ctx/compile.rs",
             "commands/ctx/runtime/context.rs",

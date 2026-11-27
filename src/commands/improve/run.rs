@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
 
 use serde::Serialize;
 
@@ -1003,7 +1002,7 @@ mod live {
         }
 
         fn sessions_seen(&self) -> u64 {
-            super::sessions_seen(self.ctx.state, self.ctx.repo)
+            super::super::store::Store::open(self.ctx.state, self.ctx.repo).sessions_total()
         }
     }
 
@@ -1032,17 +1031,6 @@ mod live {
             )
         }
     }
-}
-
-/// Distinct sessions this repository's workflow telemetry has seen: the counter the Stop-hook
-/// trigger compares with `sessions_seen_at_last_run`.
-pub fn sessions_seen(state: &crate::commands::ctx::state::StateDir, repo: &Path) -> u64 {
-    crate::commands::workflow::telemetry::list(state, repo)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|event| event.session_id.as_deref())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len() as u64
 }
 
 #[cfg(test)]
@@ -1113,7 +1101,7 @@ mod tests {
         };
         let retention = TelemetryConfig::from_config(&fx.cfg.workflow);
         let store = fx.store();
-        let _lock = store.lock().expect("lock");
+        let _lock = store.lock_papercuts().expect("lock");
         papercut::record(&store, &input, 900, &retention)
             .expect("record")
             .id

@@ -293,7 +293,7 @@ impl Store {
         }
     }
 
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -327,7 +327,6 @@ impl Store {
     }
 
     /// Monotonic count of distinct sessions seen by [`Self::note_session`].
-    #[allow(dead_code)] // the run phase records it in `RunState`
     pub fn sessions_total(&self) -> u64 {
         self.load_sessions().total
     }
@@ -455,7 +454,6 @@ impl Store {
         Ok(row)
     }
 
-    #[allow(dead_code)] // read by the Stop-hook trigger
     pub fn load_state(&self) -> RunState {
         std::fs::read_to_string(self.state_path())
             .ok()

@@ -271,7 +271,7 @@ mod tests {
 
     fn cuts(fx: &Fixture, count: usize) {
         let store = fx.store();
-        let _lock = store.lock().expect("lock");
+        let _lock = store.lock_papercuts().expect("lock");
         let retention = TelemetryConfig::from_config(&fx.cfg.workflow);
         for _ in 0..count {
             let input = PapercutInput {

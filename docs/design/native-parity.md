@@ -178,6 +178,8 @@ means it runs on any supported OS with no provider configured at all.
 | `improve` | `commands::improve` | same zirv code | none | `improve::tests::a_bare_improve_runs_the_run_command_with_its_flags` | `unit` |
 | `improve run` | `commands::improve::run` | same zirv code | none | `improve::run::tests::dry_run_writes_nothing` | `unit` |
 | `improve apply` | `commands::improve` | same zirv code | none | `improve::tests::apply_refuses_a_target_that_changed_since_the_proposal` | `unit` |
+| `improve case` | `commands::improve::eval` | same zirv code | none | `improve::eval::tests::case_scaffolds_a_file_that_fails_lint_until_filled_in_and_refuses_to_overwrite` | `unit` |
+| `improve eval` | `commands::improve::eval` | same zirv code (an eval replay launches a harness through `benchmark::run::ExecLauncher`) | a configured harness for the replayed cases | `improve::eval::tests::the_candidate_arm_alone_sees_the_overlay_and_the_verdict_is_stored_and_logged` | `unit` |
 | `improve list` | `commands::improve` | same zirv code | none | `improve::tests::list_defaults_to_open_and_recent_auto_applies` | `unit` |
 | `improve papercut` | `commands::improve::papercut` | same zirv code | none | `improve::tests::the_papercut_command_prints_the_id_and_records_the_session` | `unit` |
 | `improve reject` | `commands::improve` | same zirv code | none | `improve::tests::a_rejected_fingerprint_is_never_proposed_again` | `unit` |

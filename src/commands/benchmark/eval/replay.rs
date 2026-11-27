@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
-use super::corpus::Case;
+use super::corpus::{Case, Overlay};
 use super::grade::{Check, grade};
 use super::trace::trace;
 use crate::commands::benchmark::run::{self, Launch, LaunchSpec, Status};
@@ -49,6 +49,8 @@ pub struct Opts<'a> {
     /// `<state>/eval`.
     pub root: &'a Path,
     pub work: &'a Path,
+    /// An in-memory surface text for the cases it covers (`zirv improve eval`); see [`Overlay`].
+    pub overlay: Option<&'a Overlay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,13 +369,29 @@ fn write_setup(work: &Path, case: &Case) -> std::io::Result<()> {
     Ok(())
 }
 
-fn prompt(case: &Case) -> String {
-    let mut parts: Vec<String> = case
-        .setup
-        .prior_turns
-        .iter()
-        .map(|turn| format!("Earlier in this session the user said: {turn}"))
+/// The overlay's file goes under the workdir at a path built from a validated surface name.
+fn write_overlay(work: &Path, overlay: Option<&Overlay>) -> std::io::Result<()> {
+    let Some((relative, text)) = overlay.and_then(Overlay::work_file) else {
+        return Ok(());
+    };
+    let target = work.join(relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(target, text)
+}
+
+fn prompt(case: &Case, overlay: Option<&Overlay>) -> String {
+    let mut parts: Vec<String> = overlay
+        .and_then(Overlay::prompt_prefix)
+        .into_iter()
         .collect();
+    parts.extend(
+        case.setup
+            .prior_turns
+            .iter()
+            .map(|turn| format!("Earlier in this session the user said: {turn}")),
+    );
     parts.extend(case.turns.iter().cloned());
     parts.join("\n\n")
 }
@@ -387,14 +405,20 @@ fn sample(
     launch: &mut Launcher<'_>,
 ) -> Row {
     let mut row = Row::new(case, bundle, index, Status::Ok);
-    let reset = run::reset_dir(opts.work, false, &|work| write_setup(work, case));
+    let overlay = opts
+        .overlay
+        .filter(|o| o.covers(&case.surface, case.harness()));
+    let reset = run::reset_dir(opts.work, false, &|work| {
+        write_setup(work, case)?;
+        write_overlay(work, overlay)
+    });
     if let Err(error) = reset {
         return row.failed(error);
     }
     let spec = LaunchSpec {
         harness: case.harness(),
         model: crate::commands::benchmark::discover::DEFAULT_MODEL,
-        prompt: prompt(case),
+        prompt: prompt(case, overlay),
         read_only: false,
         deny_all: true,
     };
@@ -521,6 +545,20 @@ pub fn finish(report: &Report, json: bool, out: &mut dyn std::io::Write) -> Resu
 }
 
 impl Report {
+    pub fn verdicts(&self) -> &[Verdict] {
+        &self.verdicts
+    }
+
+    pub fn spend_micros(&self) -> u64 {
+        self.spend_micros
+    }
+
+    /// Samples that never ran (spend cap) plus counted samples that failed to run or be read:
+    /// either leaves the arm incomplete.
+    pub fn incomplete_samples(&self) -> usize {
+        self.skipped_samples as usize + self.infra_failures.len()
+    }
+
     /// The research trial for a run over `selected` cases. Score (`correctness`) is the share of
     /// selected cases that passed; a case with no counted sample (spend cap reached) counts as not
     /// passed. A run with no counted case, or whose measured spend exceeds `ceiling_usd`, is an
@@ -789,6 +827,7 @@ mod tests {
             strict_cap: true,
             root: dir.path(),
             work: &dir.path().join("work"),
+            overlay: None,
         };
         let report = collect(
             &selected,

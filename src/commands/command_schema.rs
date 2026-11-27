@@ -425,6 +425,10 @@ const MUTATING: &[&str] = &[
     "zirv improve apply",
     "zirv improve rollback",
     "zirv improve reject",
+    // Spends real model quota on a paired replay; writes `<state>/eval/<run-id>/` and the proposal.
+    "zirv improve eval",
+    // Writes one eval case scaffold under `<repo>/.zirv/evals/`.
+    "zirv improve case",
 ];
 
 fn classify(path: &str) -> Option<bool> {

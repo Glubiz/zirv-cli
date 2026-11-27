@@ -56,6 +56,10 @@ pub(super) const POSTURE_EXCLUSIONS: &[(&str, &str)] = &[
         "rewrites a skill, instruction, context or memory surface; the operator's decision",
     ),
     (
+        "improve eval",
+        "spends real model quota on a paired behaviour replay; the operator's decision",
+    ),
+    (
         "improve rollback",
         "rewrites a skill, instruction, context or memory surface; the operator's decision",
     ),
