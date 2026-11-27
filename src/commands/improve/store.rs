@@ -232,8 +232,6 @@ pub struct LedgerEvent {
 }
 
 /// What the last `zirv improve run` saw, for the Stop-hook trigger.
-// #[allow(dead_code)]: read and written by the run and trigger phases, not built yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunState {
@@ -266,7 +264,7 @@ impl Store {
         }
     }
 
-    #[allow(dead_code)] // see `RunState`
+    #[allow(dead_code)] // used by tests
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -283,7 +281,6 @@ impl Store {
         self.dir.join("ledger.jsonl")
     }
 
-    #[allow(dead_code)] // see `RunState`
     pub fn state_path(&self) -> PathBuf {
         self.dir.join("state.json")
     }
@@ -318,6 +315,14 @@ impl Store {
             return Err(format!("proposal file '{id}' claims id '{}'", proposal.id).into());
         }
         Ok(proposal)
+    }
+
+    pub fn delete_proposal(&self, id: &str) -> CtxResult<()> {
+        if !valid_id(id) {
+            return Err(format!("invalid proposal id '{id}'").into());
+        }
+        std::fs::remove_file(self.proposals_dir().join(format!("{id}.json")))?;
+        Ok(())
     }
 
     /// Every readable proposal, oldest first. An unreadable file is skipped.
@@ -362,7 +367,7 @@ impl Store {
         Ok(row)
     }
 
-    #[allow(dead_code)] // see `RunState`
+    #[allow(dead_code)] // read by the Stop-hook trigger
     pub fn load_state(&self) -> RunState {
         std::fs::read_to_string(self.state_path())
             .ok()
@@ -370,7 +375,6 @@ impl Store {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)] // see `RunState`
     pub fn save_state(&self, state: &RunState) -> CtxResult<()> {
         create_private_dir_all(&self.dir)?;
         write_private(&self.state_path(), &serde_json::to_string_pretty(state)?)?;

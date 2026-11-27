@@ -2202,10 +2202,10 @@ use super::{CtxResult, adapters, context_cli, handoff, window};
 
 /// Long enough for a careful answer over a few excerpted files, short enough
 /// that a wedged model does not own the terminal.
-const JUDGMENT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const JUDGMENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How far back in the decision log to read for supervisor interventions.
-const LOG_LINES_SAMPLED: usize = 500;
+pub(crate) const LOG_LINES_SAMPLED: usize = 500;
 
 #[derive(Debug, clap::Args)]
 pub struct OptimizeArgs {

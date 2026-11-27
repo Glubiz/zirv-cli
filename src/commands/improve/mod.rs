@@ -5,8 +5,10 @@
 //! it with a rollback path. Shared (repo-committed) surfaces are only ever proposed.
 
 pub mod diff;
+pub mod effect;
 pub mod guard;
 pub mod papercut;
+pub mod run;
 pub mod store;
 pub mod target;
 
@@ -133,7 +135,7 @@ fn clean(text: &str, cap: usize) -> String {
 }
 
 /// Files end in one newline with LF endings; a memory body is stored trimmed.
-fn normalize_after(kind: TargetKind, content: &str) -> String {
+pub(super) fn normalize_after(kind: TargetKind, content: &str) -> String {
     let content = content.replace("\r\n", "\n");
     if matches!(kind, TargetKind::SharedMemory | TargetKind::PrivateMemory) {
         return content.trim().to_string();
@@ -142,7 +144,7 @@ fn normalize_after(kind: TargetKind, content: &str) -> String {
 }
 
 /// sha256 over the surface, the target and the candidate with trailing whitespace ignored.
-fn fingerprint(surface: Surface, target: &Target, after: &str) -> String {
+pub(super) fn fingerprint(surface: Surface, target: &Target, after: &str) -> String {
     let normalized: Vec<&str> = after.trim().lines().map(str::trim_end).collect();
     content_hash(Some(&format!(
         "{}\n{}\n{}\n{}",
@@ -153,7 +155,10 @@ fn fingerprint(surface: Surface, target: &Target, after: &str) -> String {
     )))
 }
 
-fn duplicate_of<'a>(existing: &'a [Proposal], fingerprint: &str) -> Option<&'a Proposal> {
+pub(super) fn duplicate_of<'a>(
+    existing: &'a [Proposal],
+    fingerprint: &str,
+) -> Option<&'a Proposal> {
     existing.iter().find(|p| {
         p.fingerprint == fingerprint
             && matches!(
@@ -332,8 +337,6 @@ pub fn submit(
 }
 
 /// [`submit`] for every draft of one run, sharing one `improve.max_auto_apply_per_run` cap.
-// #[allow(dead_code)]: the entry point `zirv improve run` calls; that phase is not built yet.
-#[allow(dead_code)]
 pub fn submit_batch(
     ctx: &ImproveCtx,
     store: &Store,
@@ -401,6 +404,7 @@ fn apply_locked(
         (Status::Applied, LedgerKind::Applied)
     };
     proposal.status = status;
+    proposal.baseline_metrics = effect::baseline_for(ctx, proposal);
     store.save_proposal(proposal)?;
     store.append_ledger(ctx.now, &proposal.id, event, &proposal.target.path_or_key)?;
     Ok(())
@@ -621,6 +625,9 @@ fn run_show(
             .flatten()
             .unwrap_or_default(),
     };
+    if let Some(report) = effect::since_apply_report(ctx, store, &p) {
+        out.push_str(&report);
+    }
     out.push_str("diff:\n");
     out.push_str(&diff::render(&before, &p.after.content));
     write!(writer, "{}", scrub_output(&out))?;
@@ -633,16 +640,20 @@ fn run_show(
     about = "Review and apply proposed improvements to skills, instructions, context and memory.",
     disable_help_subcommand = true,
     disable_version_flag = true,
-    arg_required_else_help = true,
-    subcommand_required = true
+    args_conflicts_with_subcommands = true
 )]
 pub struct ImproveCli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// Bare `zirv improve [flags]` is `zirv improve run [flags]`.
+    #[command(flatten)]
+    run: run::RunArgs,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Collect analyzer findings and ask for rewrites; the default when no subcommand is given.
+    Run(run::RunArgs),
     /// List proposals: open ones and recent auto-applies unless --status says otherwise.
     List {
         #[arg(long, value_enum)]
@@ -719,7 +730,12 @@ pub fn dispatch(args: &[String]) -> i32 {
             cfg: &cfg,
             now: now_secs(),
         };
-        execute(cli.command, &ctx, &env, &mut std::io::stdout())
+        execute(
+            cli.command.unwrap_or(Command::Run(cli.run)),
+            &ctx,
+            &env,
+            &mut std::io::stdout(),
+        )
     };
     match run() {
         Ok(code) => code,
@@ -738,6 +754,7 @@ fn execute(
 ) -> Result<i32, Failure> {
     let store = Store::open(ctx.state, ctx.repo);
     match command {
+        Command::Run(args) => run::execute(args, ctx, env, writer),
         Command::List { status, json } => run_list(&store, status, json, ctx.now, writer),
         Command::Show { id, json } => run_show(ctx, &store, &id, json, writer),
         Command::Apply { id } => {
@@ -834,7 +851,7 @@ mod tests {
             &self.repo
         }
 
-        fn store(&self) -> Store {
+        pub(crate) fn store(&self) -> Store {
             Store::open(&self.state, &self.repo)
         }
 
@@ -850,12 +867,12 @@ mod tests {
             std::fs::read_to_string(self.repo.join(relative)).ok()
         }
 
-        fn submit(&self, draft: Draft) -> SubmitOutcome {
+        pub(crate) fn submit(&self, draft: Draft) -> SubmitOutcome {
             let mut budget = RunBudget::new(&self.cfg.improve);
             submit(&self.ctx(), &self.store(), draft, &mut budget).expect("submit")
         }
 
-        fn events(&self, id: &str) -> Vec<LedgerKind> {
+        pub(crate) fn events(&self, id: &str) -> Vec<LedgerKind> {
             self.store()
                 .read_ledger()
                 .into_iter()
@@ -864,7 +881,7 @@ mod tests {
                 .collect()
         }
 
-        fn private_memory(&self, key: &str) -> Option<memory::Entry> {
+        pub(crate) fn private_memory(&self, key: &str) -> Option<memory::Entry> {
             memory::get_scoped(
                 MemoryScope::Private,
                 &self.repo,
@@ -1539,7 +1556,7 @@ mod tests {
             "name the flag",
         ])
         .expect("parse");
-        let (result, out) = run(&fx, cli.command);
+        let (result, out) = run(&fx, cli.command.expect("a subcommand"));
         assert_eq!(result, Ok(0));
         let rows = papercut::load(&fx.store());
         assert_eq!(rows.len(), 1);
@@ -1687,11 +1704,15 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_improve_shows_help_until_the_run_phase_lands() {
-        let error = ImproveCli::try_parse_from(["zirv improve"]).expect_err("help");
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-        );
+    fn a_bare_improve_runs_the_run_command_with_its_flags() {
+        let cli =
+            ImproveCli::try_parse_from(["zirv improve", "--dry-run", "--surface", "skills,memory"])
+                .expect("parse");
+        assert!(cli.command.is_none());
+        assert!(cli.run.dry_run);
+        assert_eq!(cli.run.surface.len(), 2);
+        let explicit =
+            ImproveCli::try_parse_from(["zirv improve", "run", "--auto"]).expect("parse");
+        assert!(matches!(explicit.command, Some(Command::Run(args)) if args.auto));
     }
 }

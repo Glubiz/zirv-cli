@@ -247,6 +247,9 @@ const READ_ONLY: &[&str] = &[
     "zirv session list",
     "zirv improve list",
     "zirv improve show",
+    // Reads local analyzers and telemetry only.
+    "zirv skill lint",
+    "zirv skill stats",
 ];
 
 /// Leaf paths that write: state on disk, a session/registry entry, a
@@ -413,6 +416,9 @@ const MUTATING: &[&str] = &[
     // The paid replay spends model quota and writes `<state>/eval/<run-id>/`. Its `--dry-run`
     // form is read-only and is let through by the safety rules, like `permissions compile --dry-run`.
     "zirv benchmark eval run",
+    // Stores proposals and may apply a private one; may make one helper-model call.
+    "zirv improve",
+    "zirv improve run",
     // Appends one row to the machine-local papercut store.
     "zirv improve papercut",
     // Write (or restore) a skill, instruction, context or memory surface.

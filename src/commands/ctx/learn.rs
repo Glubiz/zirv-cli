@@ -807,6 +807,29 @@ fn gather_sessions(repo: &Path, since_ts: u64) -> ScanOutcome {
     }
 }
 
+/// One recurring correction `learn` would write to private memory, without writing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub key: String,
+    pub body: String,
+    pub occurrences: usize,
+    pub sessions: usize,
+}
+
+/// The candidates `run_with` would store for transcripts modified since `since_ts`, for
+/// callers (`zirv improve run`) that route them through their own review and write path.
+pub fn candidates(repo: &Path, since_ts: u64) -> Vec<Candidate> {
+    analyze(&gather_sessions(repo, since_ts).sessions)
+        .iter()
+        .map(|group| Candidate {
+            key: learned_key(group),
+            body: describe_group(group),
+            occurrences: group.occurrences,
+            sessions: group.sessions.len(),
+        })
+        .collect()
+}
+
 pub fn run<W: Write>(args: &LearnArgs, w: &mut W) -> CtxResult<i32> {
     let env = env_from_process();
     let state = StateDir::resolve(&env)?;

@@ -913,7 +913,7 @@ fn built_in_prompt_layers(
 /// mismatch class"). Both leaking simultaneously share the same fix
 /// (`zirv context sync --generate --force`), so reporting the first is
 /// enough to point an operator at the right command.
-fn gather_layers(
+pub(crate) fn gather_layers(
     repo: &Path,
     cfg: &CtxConfig,
     budget: BudgetProfile,

@@ -295,8 +295,6 @@ fn measures(
 /// One skill's measures for `window`: the baseline an improvement stores at
 /// apply time and later compares with the since-apply window. All zero for a
 /// skill with no activation in the window.
-// Called by `zirv improve` (apply-time baseline); no caller in this binary yet.
-#[allow(dead_code)]
 pub fn skill_snapshot(
     input: &StatsInput<'_>,
     window: StatsWindow,
@@ -463,9 +461,9 @@ pub fn load_stats_data(state: &StateDir, repo: &Path) -> CtxResult<StatsData> {
 pub struct SkillStatsArgs {
     /// Report only this skill; every activated skill otherwise.
     pub id: Option<String>,
-    /// Window length in days, ending now.
-    #[arg(long, value_name = "DAYS", default_value_t = DEFAULT_WINDOW_DAYS)]
-    pub since: u64,
+    /// Window length in days, ending now. Defaults to `improve.window_days`.
+    #[arg(long, value_name = "DAYS")]
+    pub since: Option<u64>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
@@ -587,6 +585,13 @@ pub fn run(args: &SkillStatsArgs, writer: &mut impl Write) -> CtxResult<i32> {
         None => std::env::current_dir()?,
     };
     let state = StateDir::resolve(&|key| std::env::var(key).ok())?;
+    let days = args.since.unwrap_or_else(|| {
+        crate::commands::ctx::config::CtxConfig::load(
+            &repo,
+            &crate::commands::ctx::config::env_from_process(),
+        )
+        .map_or(DEFAULT_WINDOW_DAYS, |cfg| cfg.improve.window_days)
+    });
     let data = load_stats_data(&state, &repo)?;
     let registry_ids: Vec<String> = registry
         .list()
@@ -594,7 +599,7 @@ pub fn run(args: &SkillStatsArgs, writer: &mut impl Write) -> CtxResult<i32> {
         .collect();
     let mut report = aggregate_skill_stats(
         &data.input(&registry_ids),
-        StatsWindow::last_days(now_secs(), args.since),
+        StatsWindow::last_days(now_secs(), days),
     );
     if let Some(id) = &args.id {
         let id = super::skill_tools::strip_host_prefix(id);
@@ -612,7 +617,7 @@ pub fn run(args: &SkillStatsArgs, writer: &mut impl Write) -> CtxResult<i32> {
         "skill stats, last {} days. Measures are correlational: they describe the sessions a \
          skill was loaded in, not what the skill caused. Session cost counts priced workflow \
          events only.",
-        args.since
+        days
     )?;
     for skill in &report.skills {
         write_skill(writer, skill)?;

@@ -432,7 +432,7 @@ fn not_for_boundary(description: &str) -> Option<LintFinding> {
 
 /// Every file under `root`, bundle-relative with forward slashes. Symlinks are
 /// never followed: a repository bundle is untrusted and may link anywhere.
-fn list_bundle_files(root: &Path) -> Vec<String> {
+pub fn list_bundle_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {

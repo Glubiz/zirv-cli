@@ -378,6 +378,27 @@ A refused draft is stored with its reason and never written.
 
 `auto_apply_private` and `max_auto_apply_per_run` take effect now. The other keys configure the unattended run, its triggers and upstream reports, which are not built yet.
 
+### `zirv improve run`
+
+```bash
+zirv improve [run] [--no-model] [--dry-run] [--json] [--surface skills,instructions,context,memory] [--auto]
+```
+
+Bare `zirv improve` is `zirv improve run`. A run collects, then submits, in this order:
+
+1. **Prune.** Refused proposals older than the workflow telemetry retention window are deleted. Rejected, applied, auto-applied and rolled-back proposals are kept.
+2. **Collect** (free, by library call, no subprocess): `zirv ctx optimize`'s deterministic findings (redundancy, dead references, friction from recent sessions), `zirv context lint`, drift, `zirv memory optimize`'s report of the shared bank, and `zirv ctx learn`'s candidates. A learn candidate becomes a private-memory draft, so it auto-applies like any private proposal; `learn`'s own write is not triggered. Every other finding is evidence for the model: zirv has no patch applier, so a proposed diff is not turned into a draft, and a memory consolidation needs a merged text only a model writes.
+3. **Pick skills** for the model: a skill with at least `improve.papercut_threshold` papercuts in the window, a fail-level `zirv skill lint` finding, or a first-attempt verification failure rate that is at least 50% and 25 points above the median (n >= 5), most papercuts first, at most `improve.max_model_targets`.
+4. **Ask once** (`handoff::helper_answer`, the model `ctx optimize` uses, so cost is accounted the same way). Papercuts, findings and file text are fenced as untrusted data, and the prompt asks for tightening and deletion over additions. The reply must be a JSON array of `{target, surface, rationale, evidence_refs, after_content}`. An item that does not parse, names a skill that was not offered, cites no evidence that was offered, or repeats a target is dropped and listed in the output. `--no-model` skips the call.
+5. **Submit** every draft through the guard with one per-run auto-apply cap, then print the summary: proposed (open), auto-applied with their rollback commands, refused, downgraded.
+
+- `--dry-run` runs the same checks and prints what would happen. It stores, applies, prunes and writes nothing (the model call is still made unless `--no-model`).
+- `--json` prints the report as one JSON document.
+- `--surface` limits the run to some surfaces.
+- `--auto` is the unattended mode a trigger starts. It honours `improve.auto_run`: `off` does nothing, `free` implies `--no-model`, `model` allows the call. It prints nothing and ignores `--dry-run` and `--json`. Every run that is not a dry run records `last_run_ts`, the session count and the papercut count in `state.json`.
+
+After a skill proposal is applied, `apply` stores the skill's measures over the last `improve.window_days` as `baseline_metrics`, and `zirv improve show <id>` prints them next to the measures since the apply, each with its n. It flags a regression, and suggests `zirv improve rollback <id>`, when both sides have at least 5 samples and the papercut rate per activation rises, or the first-attempt verification or completed rate falls, by more than 10 percentage points. With less data it says "insufficient data". `zirv skill stats --since` defaults to `improve.window_days`.
+
 ### `ZIRV.md` instruction files
 
 Zirv's own native instruction file. Sources, closest scope first:
@@ -1823,7 +1844,7 @@ protocol and harness: [docs/benchmarks/wrapped-vs-vanilla.md](docs/benchmarks/wr
   tolerance of the best; `zirv agent auto "<prompt>"` (`auto` is a reserved
   agent name) picks the harness too. `[routing]` is operator-only. See
   [Model routing](#model-routing).
-- **Self-improving loop** — `improve` (`list`, `show`, `apply`, `reject`,
+- **Self-improving loop** — `improve` (`run`, `list`, `show`, `apply`, `reject`,
   `rollback`, `papercut`) keeps a guarded queue of proposed edits to skills,
   instruction files, context and memory: shared surfaces wait for the
   operator, machine-local ones apply with a rollback path, and `papercut`

@@ -17,7 +17,10 @@ use crate::commands::ctx::context_lint::{self, LintLayer};
 use crate::commands::ctx::memory::{self, Entry};
 use crate::commands::ctx::obfuscate::{self, EntropyMode, Options, ValueClass, Vault};
 use crate::commands::workflow::capability::valid_id as valid_skill_id;
-use crate::commands::workflow::skill::parse_skill_md;
+use crate::commands::workflow::skill::{SkillRegistry, parse_skill_md};
+use crate::commands::workflow::skill_lint::{
+    LintFinding, LintInput, LintSeverity, lint_bundle, lint_input_for, list_bundle_files,
+};
 
 /// A candidate larger than this is not prose maintenance.
 const MAX_AFTER_BYTES: usize = 256 * 1024;
@@ -285,14 +288,57 @@ fn skill_authority_unchanged(baseline: &str, after: &str, origin: &str) -> Resul
     Ok(())
 }
 
-/// The seam for `zirv skill lint`: return `Err` when `candidate` has a fail-level finding
-/// that `baseline` did not. Wired by the lint phase; until then it accepts everything.
+/// What the lint rules see around a skill's SKILL.md: its bundle's files and, for a built-in,
+/// its dependencies and peers. A file-backed bundle is read from its directory.
+fn lint_input(ctx: &ImproveCtx, target: &Target) -> Result<LintInput, String> {
+    if target.kind == TargetKind::BuiltinSkill {
+        let registry =
+            SkillRegistry::load(ctx.repo, None, false, false).map_err(|e| e.to_string())?;
+        let id = target.skill_id.as_deref().unwrap_or_default();
+        let skill = registry.get(id).map_err(|e| e.to_string())?;
+        return lint_input_for(&registry, skill).map_err(|e| e.to_string());
+    }
+    let files = target::file_path(ctx, target)?
+        .parent()
+        .map(list_bundle_files)
+        .unwrap_or_default();
+    Ok(LintInput {
+        files,
+        ..LintInput::default()
+    })
+}
+
+/// Guard item 3: `Err` when the candidate has a fail-level lint finding that the baseline
+/// did not have, so an edit can never make a skill worse by the objective rules.
 pub fn skill_lint_no_new_failures(
-    _skill_id: &str,
-    _baseline: &str,
-    _candidate: &str,
+    ctx: &ImproveCtx,
+    target: &Target,
+    baseline: &str,
+    candidate: &str,
 ) -> Result<(), String> {
-    Ok(())
+    let input = lint_input(ctx, target)?;
+    let failures = |skill_md: &str| -> Vec<LintFinding> {
+        lint_bundle(&LintInput {
+            skill_md: skill_md.to_string(),
+            ..input.clone()
+        })
+        .into_iter()
+        .filter(|finding| finding.severity == LintSeverity::Fail)
+        .collect()
+    };
+    let before: BTreeSet<&str> = failures(baseline).iter().map(|f| f.rule).collect();
+    let introduced: Vec<String> = failures(candidate)
+        .into_iter()
+        .filter(|finding| !before.contains(finding.rule))
+        .map(|finding| format!("{}: {}", finding.rule, finding.message))
+        .collect();
+    if introduced.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the candidate introduces skill lint failures ({})",
+        introduced.join("; ")
+    ))
 }
 
 /// Guard items 2 and 3: the candidate, as it would be written, is still a valid instance of
@@ -323,7 +369,7 @@ pub fn validate_candidate(
             let id = target.skill_id.as_deref().unwrap_or_default();
             let baseline = baseline.ok_or("the skill has no current SKILL.md to compare with")?;
             skill_authority_unchanged(baseline, after, id)?;
-            skill_lint_no_new_failures(id, baseline, after)
+            skill_lint_no_new_failures(ctx, target, baseline, after)
         }
         TargetKind::Instructions => {
             if baseline.is_some_and(is_managed) || is_managed(after) {
@@ -913,7 +959,53 @@ mod tests {
     }
 
     #[test]
-    fn the_lint_seam_accepts_everything_until_it_is_wired() {
-        assert_eq!(skill_lint_no_new_failures("demo", SKILL, SKILL), Ok(()));
+    fn the_lint_seam_refuses_a_candidate_that_introduces_a_fail_finding() {
+        let fx = Fixture::new();
+        fx.write_repo(".zirv/skills/demo/SKILL.md", SKILL);
+        let ctx = fx.ctx();
+        let target = skill_target();
+        assert_eq!(
+            skill_lint_no_new_failures(&ctx, &target, SKILL, SKILL),
+            Ok(())
+        );
+        let citing = format!("{SKILL}3. Follow references/missing.md.\n");
+        let reason = skill_lint_no_new_failures(&ctx, &target, SKILL, &citing).expect_err("SKL007");
+        assert!(reason.contains("SKL007"), "{reason}");
+        let empty_description = SKILL.replace("Demo skill. Not for anything else.", "''");
+        let reason = skill_lint_no_new_failures(&ctx, &target, SKILL, &empty_description)
+            .expect_err("SKL001");
+        assert!(reason.contains("SKL001"), "{reason}");
+
+        fx.write_repo(".zirv/skills/demo/references/missing.md", "now it exists\n");
+        assert_eq!(
+            skill_lint_no_new_failures(&ctx, &target, SKILL, &citing),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_lint_seam_only_counts_failures_the_baseline_lacked() {
+        let fx = Fixture::new();
+        fx.write_repo(".zirv/skills/demo/SKILL.md", SKILL);
+        fx.write_repo(".zirv/skills/demo/.mcp.json", "{}");
+        let ctx = fx.ctx();
+        let target = skill_target();
+        // SKL006 is a property of the bundle: it fails both arms, so it is not "new".
+        assert_eq!(
+            skill_lint_no_new_failures(&ctx, &target, SKILL, SKILL),
+            Ok(())
+        );
+        let citing = format!("{SKILL}3. Follow references/missing.md.\n");
+        assert!(skill_lint_no_new_failures(&ctx, &target, SKILL, &citing).is_err());
+    }
+
+    #[test]
+    fn the_guard_refuses_a_skill_edit_that_cites_a_missing_bundle_file() {
+        let fx = Fixture::new();
+        fx.write_repo(".zirv/skills/demo/SKILL.md", SKILL);
+        let ctx = fx.ctx();
+        let citing = format!("{SKILL}3. Follow references/missing.md.\n");
+        let reason = refused(check(&ctx, &skill_target(), Some(SKILL), &citing));
+        assert!(reason.contains("SKL007"), "{reason}");
     }
 }

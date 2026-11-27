@@ -137,6 +137,7 @@ criterion).
 | `frontend review` | shared | CRUD/capture is runtime-neutral; its model-assisted visual review step is tracked as an entry point below |
 | `help` | shared |  |
 | `improve` | shared |  |
+| `improve run` | shared | collects analyzer findings by library call and makes at most one helper-model call (`handoff::helper_answer`, role `optimize`); `--no-model` makes none |
 | `improve apply` | shared | writes one proposal's stored after-content to its target; makes no model call |
 | `improve list` | shared | read-only; makes no model call |
 | `improve papercut` | shared | appends one row to the machine-local papercut store; makes no model call |
@@ -176,6 +177,8 @@ criterion).
 | `skill show` | N06 (#475) |  |
 | `skill export` | N06 (#475) | writes a portable bundle directory for one skill |
 | `skill read` | N06 (#475) | reads one skill's bundle resource body |
+| `skill lint` | N06 (#475) | read-only; makes no model call |
+| `skill stats` | N06 (#475) | read-only; makes no model call |
 | `skill load` | N06 (#475) | issue #539 chunk G: the shell-native sibling of the `skill_load` tool -- calls the same shared function and best-effort records one `cli` activation-journal entry |
 | `test` | shared |  |
 | `test all` | shared |  |
@@ -275,6 +278,7 @@ installed binary during self-update; never spawns it).
 | `benchmark auto` background probe | `src/commands/benchmark/auto.rs` | `spawn_detached` | shared | detached self-recursion into `zirv benchmark auto --quiet`, at most daily and within `[routing]` headroom and spend limits; the child launches harnesses through the `benchmark run` path (`ctx exec`), this spawn itself calls no model |
 | `ctx ask` helper-model call | `src/commands/ctx/ask.rs` | `run_model` | N15 (#484) |  |
 | `ctx optimize` judgment call | `src/commands/ctx/surface_collect.rs` | `run_with` | N15 (#484) |  |
+| `improve run` proposer call | `src/commands/improve/run.rs` | `model_call` | N15 (#484) | one `handoff::helper_answer` call per run; skipped by `--no-model` and `improve.auto_run = "free"` |
 | Harness proxy TypeSafe Jev intake | `src/commands/ctx/proxy/mod.rs` | `decide` | shared | direct `ureq` HTTP POST to TypeSafe's own `/systemone` endpoint; no harness CLI or `ProviderAdapter` involved, so it is already runtime-independent and needs no native-runtime migration step |
 | Harness proxy helper-model intake | `src/commands/ctx/proxy/llm.rs` | `decide` | N15 (#484) | second decider in the proxy's chain: calls `handoff::helper_answer(helper::ROLE_PROXY, ..)`, the same native-first (`helper.rs`) / harness-second (`handoff::run_model`) chokepoint `ctx ask`/`ctx optimize` already reuse |
 | Memory durable harvest | `src/commands/ctx/memory.rs` | `harvest_durable_with_tool_errors` | N06 (#475) | issue #37 durable-harvest chokepoint; called from the exec/mod.rs and wrap/pump.rs restart and session-end seams |
