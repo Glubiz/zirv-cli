@@ -360,7 +360,7 @@ An agent may run `list`, `show` and `papercut` without a permission prompt. `app
 
 A refused draft is stored with its reason and never written.
 
-**Store.** `<state>/improve/<repo-slug>/` holds `papercuts.jsonl`, `proposals/<id>.json`, the append-only `ledger.jsonl` (`proposed`, `auto-applied`, `applied`, `rejected`, `rolled-back`, `refused`, `downgraded`) and `state.json`. Files are owner-only. Papercuts follow the workflow telemetry retention (`workflow.telemetry_retention_days`, `workflow.telemetry_max_events`).
+**Store.** `<state>/improve/<repo-slug>/` holds `proposals/<id>.json`, the append-only `ledger.jsonl` (`proposed`, `auto-applied`, `applied`, `rejected`, `rolled-back`, `refused`, `downgraded`, `evaluated`, `upstream-reported`), `state.json` (the last unattended run), `sessions.json` (the Stop hook's distinct-session count) and `notice.json` (the last ledger event the session-start notice reported). Papercuts live apart, in `<state>/improve-papercuts/<repo-slug>/papercuts.jsonl`, so a sandboxed worker can file one without proposals becoming writable. Files are owner-only. Papercuts follow the workflow telemetry retention (`workflow.telemetry_retention_days`, `workflow.telemetry_max_events`).
 
 **Configuration.** `[improve]` in `ctx.toml`:
 
@@ -368,15 +368,23 @@ A refused draft is stored with its reason and never written.
 |---|---|---|
 | `auto_apply_private` | `true` | forbidden (`ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE`) |
 | `auto_run` | `"free"` (`off`, `free`, `model`) | forbidden (`ZIRV_CTX_IMPROVE_AUTO_RUN`) |
-| `auto_run_every_sessions` | `5` | allowed |
-| `auto_run_cooldown_secs` | `86400` | allowed |
-| `papercut_threshold` | `2` | allowed |
-| `max_model_targets` | `3` | allowed |
-| `max_auto_apply_per_run` | `3` | allowed |
+| `auto_run_every_sessions` | `5` | forbidden (`ZIRV_CTX_IMPROVE_AUTO_RUN_EVERY_SESSIONS`) |
+| `auto_run_cooldown_secs` | `86400` | forbidden (`ZIRV_CTX_IMPROVE_AUTO_RUN_COOLDOWN_SECS`) |
+| `papercut_threshold` | `2` | forbidden (`ZIRV_CTX_IMPROVE_PAPERCUT_THRESHOLD`) |
+| `max_model_targets` | `3` | forbidden (`ZIRV_CTX_IMPROVE_MAX_MODEL_TARGETS`) |
+| `max_auto_apply_per_run` | `3` | forbidden (`ZIRV_CTX_IMPROVE_MAX_AUTO_APPLY_PER_RUN`) |
 | `window_days` | `30` | allowed |
 | `upstream_reports` | `false` | forbidden (`ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS`) |
 
-`auto_apply_private` and `max_auto_apply_per_run` take effect now. The other keys configure the unattended run, its triggers and upstream reports, which are not built yet.
+Every key except `window_days` is repo-forbidden: raising a cap, the cadence or the model targets from a checkout is widening, and a repository may only narrow. `auto_apply_private` and `max_auto_apply_per_run` take effect now; the cadence keys drive the Stop-hook trigger below.
+
+#### Triggers, notice and upstream reports
+
+**Unattended run.** The Stop hook never analyzes anything. When `auto_run` is not `off`, and at least `auto_run_every_sessions` new sessions or `papercut_threshold` new papercuts have arrived since the last run, and `auto_run_cooldown_secs` have passed since `last_run_ts`, it starts `zirv improve run --auto` as a detached process in the repository (`--no-model` unless `auto_run = "model"`). The hook stamps `last_run_ts` before it spawns, so the stamp is both the cooldown and the in-flight marker; whatever the cooldown, no second run starts within 10 minutes of the stamp. Sessions are counted by the hook itself (distinct session ids, once each, in `sessions.json`), because the session registry is swept and outcome rows exist only for workflow and headless sessions. If the process cannot be started, the hook logs an `improve-recommended` row in the decision log (`run \`zirv improve\``) and does not retry until the cooldown passes. Every hook error is swallowed.
+
+**Session-start notice.** The SessionStart hook (every source except `compact`) adds one line to its injected context when the ledger has something new since the last notice: a newly open shared proposal or a private auto-apply, for example `zirv improve: 2 proposals await review, 1 private improvement auto-applied -- \`zirv improve list\``. It is then silent until something else is new.
+
+**Upstream reports.** With `upstream_reports = true`, applying or auto-applying a built-in skill override files a GitHub issue through `zirv report feature`'s own credentials and masking. The issue carries the skill id, the diff against the built-in, and aggregates only: the papercut count, the lint rule ids and the plain-number stats summaries. Papercut text, transcript text, session ids and repository names or paths are never included, and a diff that mentions the repository's path or name, or the home directory, is withheld. The issue URL is stored on the proposal and logged as `upstream-reported`; a failure is logged as `upstream-reported` with a `failed:` detail and never fails the apply.
 
 ### `ZIRV.md` instruction files
 
@@ -3396,7 +3404,7 @@ per skill, over a window ending now (default 30 days):
 - source and surface breakdown, and the three skills most often loaded in
   the same session;
 - papercuts filed against `skill:<id>`, read from
-  `<state>/improve/<repo-slug>/papercuts.jsonl` (a missing file is none);
+  `<state>/improve-papercuts/<repo-slug>/papercuts.jsonl` (a missing file is none);
 - outcomes over the workflow outcome rows joined by session id or workflow
   id: verification first-attempt rate, completed rate, mean review rounds;
 - mean session cost, summed from the priced workflow telemetry events that
@@ -5835,8 +5843,8 @@ keep only your own.
 | `[headless]` cost levers | operator home or environment only | a headless (`-p`) Claude Code launch only -- prompt-cache TTL, per-complexity effort (defaults to `low`) and a lean/`--disallowedTools` tool surface (lean on by default) -- with every key unset the launch differs from before this table existed only by `CLAUDE_CODE_EFFORT_LEVEL=low`, `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` and the lean settings layer and unused-tool (`Workflow`, `ScheduleWakeup`, `ShareOnboardingGuide`, `ListAgents`, `ReportFindings`, `Agent` for worker/single) deny; an interactive `wrap`/`chat`/dash session is never narrowed by it |
 | `[models]` discovery, price refresh, pins, `avoid` and `auto_avoid` | operator home or environment only | discovery/refresh default on, `avoid` empty and `auto_avoid` off; the scorecard only reads zirv's own logs; reads account-local caches/transcripts, while network access occurs only in `zirv ctx models refresh`, run explicitly or as the detached background refresh started by `status` and dashboard startup; repositories cannot select or conceal the operator's models or prices |
 | `[routing]` promotion gate, probes, router, canary | operator home or environment only | on by default; the whole table is repo-forbidden, so a repository's `.zirv/ctx.toml` setting any `routing.*` key is a hard error and a checkout can neither disable the gate, steer a seat to a model, raise the probe spend cap nor turn on metered probing; evidence is read from zirv's own logs and benchmark rows, a pick applies only where the operator made no explicit choice, and probes spend quota only under the daily interval, the per-run `probe_max_usd` cap and the per-harness headroom floor |
-| `[improve] auto_apply_private`, `auto_run`, `upstream_reports` | operator home or environment only | repo-forbidden: a checkout cannot make zirv rewrite operator skills or memory unasked, start unattended runs, or file upstream issues; the cadence and cap keys (`auto_run_every_sessions`, `auto_run_cooldown_secs`, `papercut_threshold`, `max_model_targets`, `max_auto_apply_per_run`, `window_days`) are repository-settable preferences that grant no target the guard would refuse |
-| Papercut store (`<state>/improve/<repo-slug>/papercuts.jsonl`) | agent-authored, untrusted; machine-local and owner-only | evidence only, never instruction: fields are control-stripped, secret-redacted and capped at 1 KiB before storage; the directory is not writable from a sandboxed worker |
+| `[improve]` keys except `window_days` (`auto_apply_private`, `auto_run`, `auto_run_every_sessions`, `auto_run_cooldown_secs`, `papercut_threshold`, `max_model_targets`, `max_auto_apply_per_run`, `upstream_reports`) | operator home or environment only | repo-forbidden: a checkout cannot make zirv rewrite operator skills or memory unasked, start unattended runs, file upstream issues, or raise a cadence or cap; `window_days` is a repository-settable evidence window |
+| Papercut store (`<state>/improve-papercuts/<repo-slug>/papercuts.jsonl`) | agent-authored, untrusted; machine-local and owner-only | evidence only, never instruction: fields are control-stripped, secret-redacted and capped at 1 KiB before storage; the one improve directory a sandboxed worker can write, so it can file a papercut while proposals, the ledger and run state stay unwritable |
 | `zirv improve` proposals (`<state>/improve/<repo-slug>/proposals/`) | drafts are untrusted (a model may have read repository text); the deterministic guard is the gate | only the allow-listed prose surfaces can be written; skill authority fields and frontmatter cannot change; shared surfaces are never auto-applied; a machine-wide skill change that adds a URL, a credential/permission/exfiltration line or large growth waits for the operator; `apply`, `rollback` and `reject` always prompt an agent |
 | `[policy] network_allowlist` | operator (home layer, or the same operator-owned repo layer's own narrowing) | a repository checkout may only remove hosts from the operator's own list, never name one beyond it — naming an ungranted host is a hard error; on Claude Code, a non-empty list replaces the wholesale `WebFetch`/`WebSearch` allow in the launch argv with one `WebFetch(domain:<host>)`/`WebSearch(domain:<host>)` allow rule per host (reported `degraded`, never `enforced`) — it scopes those two brokered tools only, and does nothing to `Bash` network calls (`curl`, `wget`, a raw socket, or any other network-capable program); an operator-only `[sandbox] extra_allow` entry naming bare `WebFetch` or `WebSearch` is appended afterwards and re-widens it |
 | Checks discovered from CI files (`.gitlab-ci.yml`, `.gitlab-ci-local/`, `.github/workflows/*`) and `npm` scripts | repo-owned, untrusted | job names must match a strict charset and are shell-quoted; GitHub `pull_request` `run:` text is repository-authored and replayed under `bash -e` with only literal env/working-directory, so these checks are repo-supplied: gated by `workflow.repo_checks_enabled` (on by default), timeout clamped to 900s, counted in the repo-check cap; `gitlab-ci-local --needs` also runs the needs chain, screened by an outward-verb denylist (risk reduction, not a guarantee); Cargo checks and `cargo audit` (from `rustsec/audit-check`) are zirv's own text, not gated, and run the repo's `build.rs`; `.zirv/verify.toml`, when present, replaces discovery |
@@ -5856,7 +5864,7 @@ every scope.
 A repository config is part of a checkout, so cloning a repository must not be
 enough to change what zirv executes. `<repo>/.zirv/ctx.toml` may not set
 `agent`, `agent_bin`, `supervise.on_failure`, `handoff.model`,
-`optimize.model`, `improve.auto_apply_private`, `improve.auto_run`, `improve.upstream_reports`, `sandbox.enabled`, `prompt.enabled`, `prompt.repo_layer`,
+`optimize.model`, `improve.auto_apply_private`, `improve.auto_run`, `improve.auto_run_every_sessions`, `improve.auto_run_cooldown_secs`, `improve.papercut_threshold`, `improve.max_model_targets`, `improve.max_auto_apply_per_run`, `improve.upstream_reports`, `sandbox.enabled`, `prompt.enabled`, `prompt.repo_layer`,
 `prompt.max_repo_bytes`, `prompt.harnesses`, `prompt.codex_orchestrator`, `prompt.skill_index_repo_filter`, `prompt.verbosity`, `chat.claude_permission_mode`, `mail.enabled`,
 `mail.max_delivered_bytes`, `mail.mid_turn`, `pr_watch.auto_register`, `pr_watch.interval_secs`, `pr_watch.no_checks_minutes`, `pr_watch.max_wakes` (a repo may set `pr_watch.enabled = false`, never true), any `supervisor.*` key, `chrome.events`, any `memory.*` key, any
 `dash.*` key, any `pace.*` key, any `price.*` key, any `models.*` key, any `proxy.*` key, any `jev.*` key, any `headless.*` key, `review`, `worker.claude`,
@@ -5952,6 +5960,11 @@ therefore has nothing to narrow here, and nothing to widen either.
 | `improve.auto_apply_private` | `ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE` |
 | `improve.auto_run` | `ZIRV_CTX_IMPROVE_AUTO_RUN` |
 | `improve.upstream_reports` | `ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS` |
+| `improve.auto_run_every_sessions` | `ZIRV_CTX_IMPROVE_AUTO_RUN_EVERY_SESSIONS` |
+| `improve.auto_run_cooldown_secs` | `ZIRV_CTX_IMPROVE_AUTO_RUN_COOLDOWN_SECS` |
+| `improve.papercut_threshold` | `ZIRV_CTX_IMPROVE_PAPERCUT_THRESHOLD` |
+| `improve.max_model_targets` | `ZIRV_CTX_IMPROVE_MAX_MODEL_TARGETS` |
+| `improve.max_auto_apply_per_run` | `ZIRV_CTX_IMPROVE_MAX_AUTO_APPLY_PER_RUN` |
 | `sandbox.enabled` | `ZIRV_CTX_SANDBOX` |
 | `sandbox.extra_allow` | `ZIRV_CTX_SANDBOX_EXTRA_ALLOW` |
 | `sandbox.scrub_subprocess_env` | `ZIRV_CTX_SANDBOX_SCRUB_SUBPROCESS_ENV` |

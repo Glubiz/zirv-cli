@@ -158,8 +158,9 @@ fn latest_handoff_for_injection(payload: &HookPayload, env: EnvLookup<'_>) -> Op
 }
 
 /// `startup` (a fresh session) and `compact` (mid-session, not a restart)
-/// get no injection; only `resume`/`clear` -- a new context with no memory of
-/// the prior one -- can use a handoff.
+/// get no handoff; only `resume`/`clear` -- a new context with no memory of
+/// the prior one -- can use one. Every source but `compact` may add the one-line
+/// `zirv improve` notice.
 pub fn run_session_start<W: Write>(w: &mut W, stdin: &str, env: EnvLookup<'_>) -> CtxResult<i32> {
     let payload = HookPayload::parse(stdin).unwrap_or_default();
     // A fresh, resumed or post-compaction prompt proves work resumed;
@@ -185,10 +186,23 @@ pub fn run_session_start<W: Write>(w: &mut W, stdin: &str, env: EnvLookup<'_>) -
             now_secs(),
         );
     }
-    if matches!(payload.source.as_str(), "resume" | "clear")
-        && let Some(labeled) = latest_handoff_for_injection(&payload, env)
-    {
-        let _ = writeln!(w, "{}", session_start_output(&labeled));
+    let handoff = matches!(payload.source.as_str(), "resume" | "clear")
+        .then(|| latest_handoff_for_injection(&payload, env))
+        .flatten();
+    // A mid-session compaction is not a new session: no notice there.
+    let improve_notice = (payload.source != "compact")
+        .then(|| {
+            let state = StateDir::resolve(env).ok()?;
+            crate::commands::improve::trigger::session_notice(&state, &payload.repo())
+        })
+        .flatten();
+    let context = [handoff, improve_notice]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !context.is_empty() {
+        let _ = writeln!(w, "{}", session_start_output(&context));
     }
     Ok(0)
 }
@@ -676,6 +690,46 @@ mod tests {
             std::fs::read_to_string(&pin).unwrap(),
             format!("{zirv}\n{}", resumed.display())
         );
+    }
+
+    /// The `zirv improve` notice rides the existing SessionStart output, once, and never on
+    /// a mid-session compaction.
+    #[test]
+    fn session_start_carries_the_improve_notice_once() {
+        use crate::commands::improve::store::{LedgerKind, Store};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("repo");
+        let state = StateDir::from_root(dir.path().to_path_buf());
+        let env = |key: &str| {
+            (key == crate::commands::ctx::state::STATE_ENV)
+                .then(|| dir.path().display().to_string())
+        };
+        let store = Store::open(&state, repo.path());
+        store
+            .append_ledger(1, "0a1b2c3d", LedgerKind::AutoApplied, "")
+            .expect("ledger");
+        let start = |source: &str| {
+            let mut out = Vec::new();
+            run_session_start(
+                &mut out,
+                &serde_json::to_string(&session_start_payload(repo.path(), source)).unwrap(),
+                &env,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert!(
+            start("compact").is_empty(),
+            "compaction is not a new session"
+        );
+        let first = start("startup");
+        assert!(
+            first.contains("1 private improvement auto-applied")
+                && first.contains("zirv improve list"),
+            "{first}"
+        );
+        assert!(start("startup").is_empty(), "the notice is shown once");
     }
 
     /// `source` gates everything: `resume`/`clear` inject a stored handoff,

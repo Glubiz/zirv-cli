@@ -330,6 +330,11 @@ fn run_stop_with<W: Write>(
             );
         }
 
+        // Detached and best-effort: the hook only decides; `zirv improve run --auto` does the work.
+        crate::commands::improve::trigger::on_stop(&state, &repo, &session, &cfg, now, &|| {
+            crate::commands::improve::trigger::spawn_detached(&repo, &cfg.improve)
+        });
+
         adoption_nudge =
             adoption_stop_nudge(&state, &repo, &session, &cfg, &score, transcript, env);
         record_speed_sample(&state, &repo, &session, &cfg, speed_sample);

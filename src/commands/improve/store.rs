@@ -1,8 +1,9 @@
 //! Machine-local store for the self-improving loop: `<state>/improve/<repo_slug>/`.
 //!
-//! Holds `papercuts.jsonl`, `proposals/<id>.json`, the append-only `ledger.jsonl` and
-//! `state.json`. Every mutation happens under [`Store::lock`]; the store's own methods never
-//! take it, so one public operation holds it exactly once.
+//! Holds `proposals/<id>.json`, the append-only `ledger.jsonl` and `state.json`. Every mutation
+//! happens under [`Store::lock`]; the store's own methods never take it, so one public
+//! operation holds it exactly once. Papercuts live apart, in `<state>/improve-papercuts/
+//! <repo_slug>/`, which a sandboxed worker may write; they take [`Store::lock_papercuts`].
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::ctx::CtxResult;
 use crate::commands::ctx::state::{
     FileLock, StateDir, acquire_lock, create_private_dir_all, hex_sha256, open_private_append,
-    repo_slug, write_private,
+    repo_slug, try_acquire_lock, write_private,
 };
 
 /// The hash of a target that does not exist.
@@ -242,6 +243,24 @@ pub struct RunState {
     pub papercuts_at_last_run: u64,
 }
 
+/// Distinct sessions the Stop hook has seen for this repo, for the unattended-run cadence.
+/// `recent` only has to cover the sessions that can interleave, not every session ever seen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct SessionsSeen {
+    total: u64,
+    recent: Vec<String>,
+}
+
+const RECENT_SESSIONS_KEPT: usize = 64;
+
+/// The last ledger event the session-start notice reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoticeState {
+    pub ledger_seq: u64,
+}
+
 /// Proposal and papercut ids: eight lowercase hex digits.
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
@@ -257,12 +276,22 @@ pub fn valid_id(id: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
+    papercuts_dir: PathBuf,
+}
+
+/// The one place the papercut file's location is decided.
+pub fn papercuts_path(state: &StateDir, repo: &Path) -> PathBuf {
+    state
+        .improve_papercuts()
+        .join(repo_slug(repo))
+        .join("papercuts.jsonl")
 }
 
 impl Store {
     pub fn open(state: &StateDir, repo: &Path) -> Self {
         Self {
             dir: state.improve().join(repo_slug(repo)),
+            papercuts_dir: state.improve_papercuts().join(repo_slug(repo)),
         }
     }
 
@@ -272,7 +301,7 @@ impl Store {
     }
 
     pub fn papercuts_path(&self) -> PathBuf {
-        self.dir.join("papercuts.jsonl")
+        self.papercuts_dir.join("papercuts.jsonl")
     }
 
     pub fn proposals_dir(&self) -> PathBuf {
@@ -292,6 +321,65 @@ impl Store {
     pub fn lock(&self) -> CtxResult<FileLock> {
         create_private_dir_all(&self.dir)?;
         acquire_lock(&self.dir.join(".lock"))
+    }
+
+    /// Non-blocking [`Self::lock`] for hooks, which must never wait on another process.
+    pub fn try_lock(&self) -> CtxResult<FileLock> {
+        create_private_dir_all(&self.dir)?;
+        try_acquire_lock(&self.dir.join(".lock"))
+    }
+
+    /// Monotonic count of distinct sessions seen by [`Self::note_session`].
+    #[allow(dead_code)] // the run phase records it in `RunState`
+    pub fn sessions_total(&self) -> u64 {
+        self.load_sessions().total
+    }
+
+    fn load_sessions(&self) -> SessionsSeen {
+        std::fs::read_to_string(self.dir.join("sessions.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Counts `session` once. Writes only when it is new. The caller holds the store lock.
+    pub fn note_session(&self, session: &str) -> CtxResult<u64> {
+        let mut seen = self.load_sessions();
+        if session.is_empty() || seen.recent.iter().any(|known| known == session) {
+            return Ok(seen.total);
+        }
+        seen.total += 1;
+        seen.recent.push(session.to_string());
+        let excess = seen.recent.len().saturating_sub(RECENT_SESSIONS_KEPT);
+        seen.recent.drain(..excess);
+        create_private_dir_all(&self.dir)?;
+        write_private(
+            &self.dir.join("sessions.json"),
+            &serde_json::to_string(&seen)?,
+        )?;
+        Ok(seen.total)
+    }
+
+    pub fn load_notice(&self) -> NoticeState {
+        std::fs::read_to_string(self.dir.join("notice.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_notice(&self, notice: &NoticeState) -> CtxResult<()> {
+        create_private_dir_all(&self.dir)?;
+        write_private(
+            &self.dir.join("notice.json"),
+            &serde_json::to_string(notice)?,
+        )?;
+        Ok(())
+    }
+
+    /// The papercut directory's own lock: the store lock's directory is not worker-writable.
+    pub fn lock_papercuts(&self) -> CtxResult<FileLock> {
+        create_private_dir_all(&self.papercuts_dir)?;
+        acquire_lock(&self.papercuts_dir.join(".lock"))
     }
 
     pub fn save_proposal(&self, proposal: &Proposal) -> CtxResult<()> {
@@ -442,10 +530,39 @@ mod tests {
         let (dir, store) = store();
         let root = dir.path().join("state").join("improve");
         assert!(store.dir().starts_with(&root), "{:?}", store.dir());
-        assert_eq!(store.papercuts_path(), store.dir().join("papercuts.jsonl"));
+        let papercuts = dir.path().join("state").join("improve-papercuts");
+        assert!(store.papercuts_path().starts_with(&papercuts));
+        assert!(!store.papercuts_path().starts_with(store.dir()));
         assert_eq!(store.ledger_path(), store.dir().join("ledger.jsonl"));
         assert_eq!(store.state_path(), store.dir().join("state.json"));
         assert_eq!(store.proposals_dir(), store.dir().join("proposals"));
+    }
+
+    #[test]
+    fn the_papercut_dir_is_workload_writable_and_the_proposals_dir_is_not() {
+        let (dir, store) = store();
+        let state = StateDir::from_root(dir.path().join("state"));
+        let writable = state.workload_writable_dirs();
+        assert!(
+            writable
+                .iter()
+                .any(|d| store.papercuts_path().starts_with(d)),
+            "papercuts must be writable by a worker: {writable:?}"
+        );
+        for path in [
+            store.proposals_dir(),
+            store.ledger_path(),
+            store.state_path(),
+        ] {
+            assert!(
+                !writable.iter().any(|d| path.starts_with(d)),
+                "{path:?} must not be workload-writable"
+            );
+        }
+        assert_eq!(
+            papercuts_path(&state, &dir.path().join("repo")),
+            store.papercuts_path()
+        );
     }
 
     #[test]

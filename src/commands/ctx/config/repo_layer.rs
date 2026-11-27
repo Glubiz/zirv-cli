@@ -379,6 +379,31 @@ pub(super) const ENV_MAP: &[(&str, &[&str], EnvKind)] = &[
         &["improve", "upstream_reports"],
         EnvKind::Bool,
     ),
+    (
+        "ZIRV_CTX_IMPROVE_AUTO_RUN_EVERY_SESSIONS",
+        &["improve", "auto_run_every_sessions"],
+        EnvKind::Int,
+    ),
+    (
+        "ZIRV_CTX_IMPROVE_AUTO_RUN_COOLDOWN_SECS",
+        &["improve", "auto_run_cooldown_secs"],
+        EnvKind::Int,
+    ),
+    (
+        "ZIRV_CTX_IMPROVE_PAPERCUT_THRESHOLD",
+        &["improve", "papercut_threshold"],
+        EnvKind::Int,
+    ),
+    (
+        "ZIRV_CTX_IMPROVE_MAX_MODEL_TARGETS",
+        &["improve", "max_model_targets"],
+        EnvKind::Int,
+    ),
+    (
+        "ZIRV_CTX_IMPROVE_MAX_AUTO_APPLY_PER_RUN",
+        &["improve", "max_auto_apply_per_run"],
+        EnvKind::Int,
+    ),
     ("ZIRV_CTX_SANDBOX", &["sandbox", "enabled"], EnvKind::Bool),
     (
         "ZIRV_CTX_SANDBOX_SCRUB_SUBPROCESS_ENV",
@@ -1608,7 +1633,7 @@ pub(super) const REPO_FORBIDDEN: &[(&[&str], &str)] = &[
     (&["supervise", "on_failure"], "ZIRV_CTX_ON_FAILURE"),
     (&["handoff", "model"], "ZIRV_CTX_MODEL"),
     (&["optimize", "model"], "ZIRV_CTX_OPTIMIZE_MODEL"),
-    // A checkout must not make zirv rewrite operator surfaces, run unattended or file issues.
+    // A checkout must not make zirv rewrite operator surfaces, run unattended, file issues, or raise a cadence or cap (only `window_days` may narrow).
     (
         &["improve", "auto_apply_private"],
         "ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE",
@@ -1617,6 +1642,26 @@ pub(super) const REPO_FORBIDDEN: &[(&[&str], &str)] = &[
     (
         &["improve", "upstream_reports"],
         "ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS",
+    ),
+    (
+        &["improve", "auto_run_every_sessions"],
+        "ZIRV_CTX_IMPROVE_AUTO_RUN_EVERY_SESSIONS",
+    ),
+    (
+        &["improve", "auto_run_cooldown_secs"],
+        "ZIRV_CTX_IMPROVE_AUTO_RUN_COOLDOWN_SECS",
+    ),
+    (
+        &["improve", "papercut_threshold"],
+        "ZIRV_CTX_IMPROVE_PAPERCUT_THRESHOLD",
+    ),
+    (
+        &["improve", "max_model_targets"],
+        "ZIRV_CTX_IMPROVE_MAX_MODEL_TARGETS",
+    ),
+    (
+        &["improve", "max_auto_apply_per_run"],
+        "ZIRV_CTX_IMPROVE_MAX_AUTO_APPLY_PER_RUN",
     ),
     (&["sandbox", "enabled"], "ZIRV_CTX_SANDBOX"),
     (&["sandbox", "extra_allow"], "ZIRV_CTX_SANDBOX_EXTRA_ALLOW"),

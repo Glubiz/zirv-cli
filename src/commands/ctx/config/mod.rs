@@ -4768,7 +4768,7 @@ intake_discipline = true
     }
 
     #[test]
-    fn a_repo_may_not_switch_on_improve_auto_apply_auto_run_or_upstream_reports() {
+    fn a_repo_may_set_only_improve_window_days() {
         let empty = env_map(&[]);
         for (line, key, env) in [
             (
@@ -4785,6 +4785,31 @@ intake_discipline = true
                 "upstream_reports = true",
                 "improve.upstream_reports",
                 "ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS",
+            ),
+            (
+                "auto_run_every_sessions = 9",
+                "improve.auto_run_every_sessions",
+                "ZIRV_CTX_IMPROVE_AUTO_RUN_EVERY_SESSIONS",
+            ),
+            (
+                "auto_run_cooldown_secs = 9",
+                "improve.auto_run_cooldown_secs",
+                "ZIRV_CTX_IMPROVE_AUTO_RUN_COOLDOWN_SECS",
+            ),
+            (
+                "papercut_threshold = 9",
+                "improve.papercut_threshold",
+                "ZIRV_CTX_IMPROVE_PAPERCUT_THRESHOLD",
+            ),
+            (
+                "max_model_targets = 9",
+                "improve.max_model_targets",
+                "ZIRV_CTX_IMPROVE_MAX_MODEL_TARGETS",
+            ),
+            (
+                "max_auto_apply_per_run = 9",
+                "improve.max_auto_apply_per_run",
+                "ZIRV_CTX_IMPROVE_MAX_AUTO_APPLY_PER_RUN",
             ),
         ] {
             let repo = tempfile::tempdir().expect("tempdir");
@@ -4819,7 +4844,7 @@ intake_discipline = true
         std::fs::create_dir_all(repo.path().join(".zirv")).expect("mkdir");
         std::fs::write(
             repo.path().join(".zirv/ctx.toml"),
-            "[improve]\nmax_auto_apply_per_run = 1\nwindow_days = 7\n",
+            "[improve]\nwindow_days = 7\n",
         )
         .expect("write");
         let env = env_map(&[
@@ -4828,10 +4853,6 @@ intake_discipline = true
             ("ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS", "true"),
         ]);
         let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
-        assert_eq!(
-            cfg.improve.max_auto_apply_per_run, 1,
-            "a repo may set the cap"
-        );
         assert_eq!(cfg.improve.window_days, 7);
         assert!(!cfg.improve.auto_apply_private);
         assert_eq!(cfg.improve.auto_run, ImproveAutoRun::Off);

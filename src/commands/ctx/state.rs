@@ -240,6 +240,11 @@ const LEGACY_SLUG_LAYOUTS: &[(&str, SlugEntry, &[&str])] = &[
         ],
     ),
     (
+        "improve-papercuts",
+        SlugEntry::Directory,
+        &["commands/improve/store.rs"],
+    ),
+    (
         "tasks",
         SlugEntry::Directory,
         &[
@@ -1152,11 +1157,17 @@ impl StateDir {
         self.0.join("mail")
     }
 
-    /// Self-improving loop: `<state>/improve/<repo_slug>/` holds papercuts, proposals, the
+    /// Self-improving loop: `<state>/improve/<repo_slug>/` holds proposals, the
     /// lifecycle ledger and run state. Not workload-writable: proposals carry content that
     /// `zirv improve apply` writes into instruction surfaces.
     pub fn improve(&self) -> PathBuf {
         self.0.join("improve")
+    }
+
+    /// Papercuts apart from [`Self::improve`], so a sandboxed worker can file one
+    /// (`<state>/improve-papercuts/<repo_slug>/papercuts.jsonl`) without proposals becoming writable.
+    pub fn improve_papercuts(&self) -> PathBuf {
+        self.0.join("improve-papercuts")
     }
 
     /// PR/MR watches: `<state>/pr-watch/<session short>/<hash(url)>.json`.
@@ -1186,6 +1197,7 @@ impl StateDir {
             self.frontend(),
             self.status_snapshots(),
             self.outputs(),
+            self.improve_papercuts(),
         ]
     }
 
