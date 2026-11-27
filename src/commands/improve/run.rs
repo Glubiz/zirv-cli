@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::guard::{self, Verdict};
 use super::papercut::{self, Papercut};
-use super::store::{Evidence, EvidenceKind, RunState, Scope, Source, Status, Store, Surface};
+use super::store::{Evidence, EvidenceKind, Scope, Source, Status, Store, Surface};
 use super::{
     Draft, Failure, ImproveCtx, SubmitOutcome, duplicate_of, fingerprint, normalize_after,
     submit_batch, target,
