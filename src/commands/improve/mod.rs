@@ -11,6 +11,8 @@ pub mod papercut;
 pub mod run;
 pub mod store;
 pub mod target;
+pub mod trigger;
+pub mod upstream;
 
 use std::io::Write;
 use std::path::Path;
@@ -407,6 +409,7 @@ fn apply_locked(
     proposal.baseline_metrics = effect::baseline_for(ctx, proposal);
     store.save_proposal(proposal)?;
     store.append_ledger(ctx.now, &proposal.id, event, &proposal.target.path_or_key)?;
+    upstream::report_applied_for_real(ctx, store, proposal, baseline.as_deref());
     Ok(())
 }
 
@@ -794,7 +797,7 @@ fn execute(
                 session_id: env(SESSION_ENV),
                 harness: env(AGENT_ENV),
             };
-            let _lock = store.lock()?;
+            let _lock = store.lock_papercuts()?;
             let retention = TelemetryConfig::from_config(&ctx.cfg.workflow);
             let cut = papercut::record(&store, &input, ctx.now, &retention)?;
             writeln!(writer, "{}", cut.id)?;

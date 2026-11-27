@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::store::{Store, new_id, read_jsonl};
 use crate::commands::ctx::CtxResult;
 use crate::commands::ctx::obfuscate::{self, EmailDomain, EntropyMode, Options, Vault};
-use crate::commands::ctx::state::write_private;
+use crate::commands::ctx::state::{create_private_dir_all, write_private};
 use crate::commands::workflow::capability::valid_id as valid_skill_id;
 use crate::commands::workflow::telemetry::TelemetryConfig;
 use crate::commands::workflow::verification::scrub_output;
@@ -86,7 +86,7 @@ fn sanitize(text: &str, vault: &mut Vault, cap: usize) -> String {
 }
 
 /// Validates, sanitizes and appends one papercut, then prunes the file the way workflow
-/// telemetry is pruned (age, then newest-N). The caller holds [`Store::lock`].
+/// telemetry is pruned (age, then newest-N). The caller holds [`Store::lock_papercuts`].
 pub fn record(
     store: &Store,
     input: &PapercutInput,
@@ -138,6 +138,9 @@ pub fn record(
         body.push_str(&serde_json::to_string(row)?);
         body.push('\n');
     }
+    if let Some(parent) = store.papercuts_path().parent() {
+        create_private_dir_all(parent)?;
+    }
     write_private(&store.papercuts_path(), &body)?;
     Ok(papercut)
 }
@@ -156,7 +159,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = StateDir::from_root(dir.path().join("state"));
         let store = Store::open(&state, &dir.path().join("repo"));
-        std::fs::create_dir_all(store.dir()).expect("mkdir");
         (dir, store)
     }
 

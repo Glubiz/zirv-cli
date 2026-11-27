@@ -18,7 +18,7 @@ use super::engine::WorkflowStatus;
 use super::outcomes::{OutcomeKind, OutcomeRow};
 use super::telemetry::{TelemetryEvent, TelemetryKind};
 use crate::commands::ctx::CtxResult;
-use crate::commands::ctx::state::{StateDir, now_secs, repo_slug};
+use crate::commands::ctx::state::{StateDir, now_secs};
 
 /// A rate or mean over fewer samples than this is reported as insufficient data.
 pub const MIN_RATE_SAMPLES: usize = 5;
@@ -35,14 +35,10 @@ pub struct PapercutRef {
     pub surface: String,
 }
 
-/// Read `<state>/improve/<repo slug>/papercuts.jsonl`. A missing file is no
+/// Read the improve store's papercut file. A missing file is no
 /// papercuts; a line that does not carry the three fields is skipped.
 pub fn load_papercut_refs(state: &StateDir, repo: &Path) -> Vec<PapercutRef> {
-    let path = state
-        .root()
-        .join("improve")
-        .join(repo_slug(repo))
-        .join("papercuts.jsonl");
+    let path = crate::commands::improve::store::papercuts_path(state, repo);
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -949,10 +945,10 @@ mod tests {
         let state = StateDir::from_root(root.path().to_path_buf());
         assert_eq!(load_papercut_refs(&state, repo.path()), Vec::new());
 
-        let dir = root.path().join("improve").join(repo_slug(repo.path()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = crate::commands::improve::store::papercuts_path(&state, repo.path());
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(
-            dir.join("papercuts.jsonl"),
+            &path,
             concat!(
                 r#"{"id":"a1b2c3d4","ts":10,"session_id":"s1","harness":"claude","surface":"skill:review","tried":"x","expected":"y","got":"z"}"#,
                 "\n",
