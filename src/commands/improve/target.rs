@@ -48,7 +48,7 @@ fn home<'a>(ctx: &ImproveCtx<'a>) -> Result<&'a Path, String> {
         .ok_or_else(|| "the home directory could not be determined".to_string())
 }
 
-fn refuse_symlinked_components(root: &Path, relative: &str) -> Result<(), String> {
+pub(super) fn refuse_symlinked_components(root: &Path, relative: &str) -> Result<(), String> {
     let mut path = root.to_path_buf();
     for component in relative.split('/') {
         path.push(component);

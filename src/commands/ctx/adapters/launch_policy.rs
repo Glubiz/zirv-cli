@@ -474,6 +474,10 @@ pub const SHIPPED_POSTURE_ASK: &[(&str, &str)] = &[
         "Bash(zirv benchmark eval run*)",
         "will spend real model quota on a behaviour replay; only --dry-run is free",
     ),
+    (
+        "Bash(zirv improve eval*)",
+        "will spend real model quota on a paired proposal replay; without --yes it only prints the plan",
+    ),
     ("Bash(rm -rf *)", "recursive force-delete"),
     (
         "Bash(rm -fr *)",

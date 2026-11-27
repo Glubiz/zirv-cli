@@ -5,6 +5,7 @@
 //! it with a rollback path. Shared (repo-committed) surfaces are only ever proposed.
 
 pub mod diff;
+pub mod eval;
 pub mod guard;
 pub mod papercut;
 pub mod store;
@@ -605,10 +606,11 @@ fn run_show(
             ));
         }
     }
-    for (label, value) in [("eval", &p.eval), ("baseline metrics", &p.baseline_metrics)] {
-        if let Some(value) = value {
-            out.push_str(&format!("{label}: {value}\n"));
-        }
+    if let Some(value) = &p.eval {
+        out.push_str(&format!("eval:      {}\n", eval::summary(value)));
+    }
+    if let Some(value) = &p.baseline_metrics {
+        out.push_str(&format!("baseline metrics: {value}\n"));
     }
     if let Some(issue) = &p.upstream_issue {
         out.push_str(&format!("upstream:  {issue}\n"));
@@ -670,6 +672,34 @@ enum Command {
     Rollback {
         id: String,
         /// Restore even though the target changed after the proposal was applied.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Replay an open proposal against the eval cases that cover its surface, baseline against
+    /// candidate, and store the verdict. Spends real model quota: without --yes it only prints
+    /// the plan.
+    Eval {
+        id: String,
+        /// Samples per case in each arm (at least 2, so the noise band can be measured).
+        #[arg(long, default_value_t = eval::DEFAULT_SAMPLES, value_parser = clap::value_parser!(u32).range(2..))]
+        samples: u32,
+        /// Stop launching new samples once measured spend reaches this many USD, across both arms.
+        #[arg(long, default_value_t = crate::commands::benchmark::DEFAULT_MAX_USD, value_parser = crate::commands::benchmark::parse_usd)]
+        max_usd: f64,
+        /// Wall-clock limit for one harness run.
+        #[arg(long, default_value_t = crate::commands::benchmark::DEFAULT_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_secs: u64,
+        /// Confirm that this spends real model quota.
+        #[arg(long)]
+        yes: bool,
+        /// Emit one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scaffold an eval case under .zirv/evals from a papercut; its expectations are TODO.
+    Case {
+        papercut_id: String,
+        /// Overwrite an existing scaffold.
         #[arg(long)]
         force: bool,
     },
@@ -760,6 +790,27 @@ fn execute(
             let p = rollback(ctx, &store, &id, force)?;
             writeln!(writer, "rolled back {}", p.id)?;
             Ok(0)
+        }
+        Command::Eval {
+            id,
+            samples,
+            max_usd,
+            timeout_secs,
+            yes,
+            json,
+        } => {
+            let args = eval::EvalArgs {
+                id,
+                samples,
+                max_usd,
+                timeout_secs,
+                yes,
+                json,
+            };
+            eval::run_eval(ctx, env, &store, &args, writer, None)
+        }
+        Command::Case { papercut_id, force } => {
+            eval::run_case(ctx, &store, &papercut_id, force, writer)
         }
         Command::Papercut {
             surface,

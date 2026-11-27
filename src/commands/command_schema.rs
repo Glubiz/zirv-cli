@@ -247,6 +247,8 @@ const READ_ONLY: &[&str] = &[
     "zirv session list",
     "zirv improve list",
     "zirv improve show",
+    "zirv skill lint",
+    "zirv skill stats",
 ];
 
 /// Leaf paths that write: state on disk, a session/registry entry, a
@@ -419,6 +421,10 @@ const MUTATING: &[&str] = &[
     "zirv improve apply",
     "zirv improve rollback",
     "zirv improve reject",
+    // Spends real model quota on a paired replay; writes `<state>/eval/<run-id>/` and the proposal.
+    "zirv improve eval",
+    // Writes one eval case scaffold under `<repo>/.zirv/evals/`.
+    "zirv improve case",
 ];
 
 fn classify(path: &str) -> Option<bool> {

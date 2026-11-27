@@ -138,6 +138,8 @@ criterion).
 | `help` | shared |  |
 | `improve` | shared |  |
 | `improve apply` | shared | writes one proposal's stored after-content to its target; makes no model call |
+| `improve case` | shared | writes one eval case scaffold under `<repo>/.zirv/evals/`; makes no model call |
+| `improve eval` | shared | paired replay of a proposal through a real headless harness; spends model quota, needs `--yes`; the harness launch is the same path as `benchmark eval run` |
 | `improve list` | shared | read-only; makes no model call |
 | `improve papercut` | shared | appends one row to the machine-local papercut store; makes no model call |
 | `improve reject` | shared | makes no model call |

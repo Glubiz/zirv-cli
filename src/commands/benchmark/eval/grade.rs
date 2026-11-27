@@ -16,6 +16,17 @@ pub struct Expect {
     pub final_text_must: Vec<String>,
 }
 
+impl Expect {
+    /// An expectation that checks nothing, such as a scaffold whose TODOs are not filled in.
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+            && self.calls_must_not.is_empty()
+            && self.max_calls.is_none()
+            && self.order.is_empty()
+            && self.final_text_must.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallExpect {

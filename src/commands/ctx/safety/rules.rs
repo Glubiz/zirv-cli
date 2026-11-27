@@ -405,6 +405,10 @@ fn built_in_structural_rule_matches(
             sql_tokens(&collapse_whitespace(command))
                 .is_some_and(|tokens| is_benchmark_eval_run(&tokens)),
         ),
+        "zirv improve eval*" => Some(
+            sql_tokens(&collapse_whitespace(command))
+                .is_some_and(|tokens| is_improve_eval(&tokens)),
+        ),
         "* | sh" | "* | bash" | "* | zsh" | "*| sh" | "*| bash" => {
             // The semantic pipeline analyzer below owns this family so it
             // can require a network-fetching upstream stage.

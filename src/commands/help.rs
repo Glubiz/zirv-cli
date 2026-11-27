@@ -263,7 +263,8 @@ fn write_builtins<W: Write>(
                 name: "improve <command>",
                 desc: &[
                     "Proposed improvements to skills, instructions, context and memory: list,",
-                    "show, apply, reject, rollback; `papercut` reports an entry that misled an agent",
+                    "show, apply, reject, rollback; `papercut` reports an entry that misled an agent;",
+                    "`eval` replays a proposal against eval cases (spends quota), `case` scaffolds one",
                 ],
             },
             Row {

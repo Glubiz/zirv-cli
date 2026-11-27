@@ -6,9 +6,9 @@
 mod auto;
 mod corpus;
 mod discover;
-mod eval;
+pub(crate) mod eval;
 mod report;
-mod run;
+pub(crate) mod run;
 
 pub(crate) use auto::{
     render_probe_status, spawn_probe_if_due_detached, spawn_probe_if_due_from_env,
@@ -29,8 +29,8 @@ use crate::commands::ctx::price;
 use crate::commands::ctx::state::{self, StateDir};
 
 const DEFAULT_REPS: u32 = 1;
-const DEFAULT_MAX_USD: f64 = 10.0;
-const DEFAULT_TIMEOUT_SECS: u64 = 600;
+pub(crate) const DEFAULT_MAX_USD: f64 = 10.0;
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -137,7 +137,7 @@ fn parse_pair(raw: &str) -> Result<(String, String), String> {
     }
 }
 
-fn parse_usd(raw: &str) -> Result<f64, String> {
+pub(crate) fn parse_usd(raw: &str) -> Result<f64, String> {
     match raw.parse::<f64>() {
         Ok(usd) if usd.is_finite() && usd >= 0.0 => Ok(usd),
         _ => Err("expected a non-negative number of USD".to_string()),
