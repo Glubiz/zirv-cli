@@ -478,18 +478,22 @@ fn day(timestamp: Option<u64>) -> String {
         .map_or_else(|| "-".to_string(), |at| at.format("%Y-%m-%d").to_string())
 }
 
-fn rate_text(rate: &Rate) -> String {
-    match rate.rate {
-        Some(value) => format!("{:.0}% (n={})", value * 100.0, rate.n),
-        None => format!("insufficient data (n={})", rate.n),
+fn sampled(value: Option<String>, n: usize) -> String {
+    match value {
+        Some(value) => format!("{value} (n={n})"),
+        None => format!("insufficient data (n={n})"),
     }
 }
 
+fn rate_text(rate: &Rate) -> String {
+    sampled(
+        rate.rate.map(|value| format!("{:.0}%", value * 100.0)),
+        rate.n,
+    )
+}
+
 fn mean_text(mean: &Mean, render: impl Fn(f64) -> String) -> String {
-    match mean.mean {
-        Some(value) => format!("{} (n={})", render(value), mean.n),
-        None => format!("insufficient data (n={})", mean.n),
-    }
+    sampled(mean.mean.map(render), mean.n)
 }
 
 fn outcome_text(measures: &SkillMeasures) -> String {
