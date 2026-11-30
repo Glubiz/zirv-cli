@@ -405,22 +405,19 @@ fn built_in_structural_rule_matches(
             sql_tokens(&collapse_whitespace(command))
                 .is_some_and(|tokens| is_benchmark_eval_run(&tokens)),
         ),
-        "zirv improve eval*" => Some(
-            sql_tokens(&collapse_whitespace(command))
-                .is_some_and(|tokens| is_improve_verb(&tokens, "eval")),
-        ),
-        "zirv improve apply*" => Some(
-            sql_tokens(&collapse_whitespace(command))
-                .is_some_and(|tokens| is_improve_verb(&tokens, "apply")),
-        ),
-        "zirv improve rollback*" => Some(
-            sql_tokens(&collapse_whitespace(command))
-                .is_some_and(|tokens| is_improve_verb(&tokens, "rollback")),
-        ),
-        "zirv improve reject*" => Some(
-            sql_tokens(&collapse_whitespace(command))
-                .is_some_and(|tokens| is_improve_verb(&tokens, "reject")),
-        ),
+        "zirv improve eval*"
+        | "zirv improve apply*"
+        | "zirv improve rollback*"
+        | "zirv improve reject*" => {
+            let verb = rule
+                .pattern
+                .trim_start_matches("zirv improve ")
+                .trim_end_matches('*');
+            Some(
+                sql_tokens(&collapse_whitespace(command))
+                    .is_some_and(|tokens| is_improve_verb(&tokens, verb)),
+            )
+        }
         "* | sh" | "* | bash" | "* | zsh" | "*| sh" | "*| bash" => {
             // The semantic pipeline analyzer below owns this family so it
             // can require a network-fetching upstream stage.
