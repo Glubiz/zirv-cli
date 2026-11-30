@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn a_symlinked_repository_path_is_refused() {
         let fx = Fixture::new();
-        let outside = fx.dir.path().join("outside");
+        let outside = fx.repo().parent().expect("temp root").join("outside");
         std::fs::create_dir_all(&outside).expect("mkdir");
         std::fs::create_dir_all(fx.repo().join(".zirv")).expect("mkdir");
         std::os::unix::fs::symlink(&outside, fx.repo().join(".zirv/context")).expect("symlink");

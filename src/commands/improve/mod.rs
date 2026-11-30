@@ -897,7 +897,7 @@ mod tests {
 
     /// A repository, a home and a state dir under one temp dir; nothing real is touched.
     pub(crate) struct Fixture {
-        pub(crate) dir: crate::commands::ctx::testenv::TestRepo,
+        _dir: crate::commands::ctx::testenv::TestRepo,
         pub(crate) cfg: CtxConfig,
         state: StateDir,
         repo: PathBuf,
@@ -914,7 +914,7 @@ mod tests {
             Self {
                 state: StateDir::from_root(dir.path().join("state")),
                 cfg: CtxConfig::default(),
-                dir,
+                _dir: dir,
                 repo,
                 home,
             }

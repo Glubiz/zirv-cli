@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn a_symlinked_repository_file_is_never_read_or_written_through() {
         let fx = Fixture::new();
-        let outside = fx.dir.path().join("outside.md");
+        let outside = fx.repo().parent().expect("temp root").join("outside.md");
         std::fs::write(&outside, "operator notes\n").expect("write");
         std::os::unix::fs::symlink(&outside, fx.repo().join("CLAUDE.md")).expect("symlink");
         let ctx = fx.ctx();
