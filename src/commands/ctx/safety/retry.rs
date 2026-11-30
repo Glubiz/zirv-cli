@@ -329,17 +329,16 @@ pub(super) fn is_benchmark_run(tokens: &[String]) -> bool {
         && tokens.get(2).is_some_and(|t| t.eq_ignore_ascii_case("run"))
 }
 
-/// `zirv improve eval` is the paid paired proposal replay, so it always prompts.
-pub(super) fn is_improve_eval(tokens: &[String]) -> bool {
+/// `zirv improve <verb>` for a verb the operator decides (`eval` is the paid paired proposal
+/// replay; `apply`, `rollback` and `reject` rewrite or suppress), so it always prompts.
+pub(super) fn is_improve_verb(tokens: &[String], verb: &str) -> bool {
     tokens
         .first()
         .is_some_and(|program| sql_program_name(program) == "zirv")
         && tokens
             .get(1)
             .is_some_and(|t| t.eq_ignore_ascii_case("improve"))
-        && tokens
-            .get(2)
-            .is_some_and(|t| t.eq_ignore_ascii_case("eval"))
+        && tokens.get(2).is_some_and(|t| t.eq_ignore_ascii_case(verb))
 }
 
 /// `zirv benchmark eval run` is the paid behaviour replay, so it prompts; `--dry-run` only prints

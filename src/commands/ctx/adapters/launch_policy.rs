@@ -475,6 +475,18 @@ pub const SHIPPED_POSTURE_ASK: &[(&str, &str)] = &[
         "will spend real model quota on a behaviour replay; only --dry-run is free",
     ),
     (
+        "Bash(zirv improve apply*)",
+        "rewrites a skill, instruction, context or memory surface; the operator's decision",
+    ),
+    (
+        "Bash(zirv improve rollback*)",
+        "rewrites a skill, instruction, context or memory surface; the operator's decision",
+    ),
+    (
+        "Bash(zirv improve reject*)",
+        "permanently suppresses a proposal; the operator's decision",
+    ),
+    (
         "Bash(zirv improve eval*)",
         "will spend real model quota on a paired proposal replay; without --yes it only prints the plan",
     ),

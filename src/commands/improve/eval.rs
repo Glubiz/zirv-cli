@@ -308,15 +308,26 @@ pub fn run_eval(
 
     let _lock = store.lock()?;
     p = store.load_proposal(&args.id)?;
-    p.eval = Some(result.clone());
-    store.save_proposal(&p)?;
-    store.append_ledger(ctx.now, &p.id, LedgerKind::Evaluated, &summary(&result))?;
+    // The run takes minutes: an apply, a reject or a target edit meanwhile makes the verdict stale.
+    let current = target::read_current(ctx, &p.target).map_err(Failure::Error)?;
+    let stored = p.status == Status::Open && content_hash(current.as_deref()) == p.before.hash;
+    if stored {
+        p.eval = Some(result.clone());
+        store.save_proposal(&p)?;
+        store.append_ledger(ctx.now, &p.id, LedgerKind::Evaluated, &summary(&result))?;
+    }
     if args.json {
         write_json(writer, &result)?;
     } else {
         writeln!(writer, "proposal {}: {}", p.id, summary(&result))?;
         if let Some(reason) = result["reason"].as_str() {
             writeln!(writer, "reason: {reason}")?;
+        }
+        if !stored {
+            writeln!(
+                writer,
+                "not stored: the proposal or its target changed during the run"
+            )?;
         }
     }
     Ok(i32::from(matches!(
@@ -611,6 +622,34 @@ order = ["shell", "Edit"]
             !fx.repo().join(".zirv/skills").exists(),
             "nothing is written to the repository"
         );
+    }
+
+    #[test]
+    fn a_proposal_decided_during_the_run_does_not_get_the_verdict_stored() {
+        let mut fx = Fixture::new();
+        let p = skill_proposal(&mut fx);
+        let env = env_for(&fx);
+        let lookup = |k: &str| env.get(k).cloned();
+        let store = Store::open(fx.ctx().state, fx.repo());
+        let mut launcher = |_: &crate::commands::benchmark::run::LaunchSpec| {
+            let mut live = store.load_proposal(&p.id).unwrap();
+            live.status = Status::Rejected;
+            store.save_proposal(&live).unwrap();
+            launch_of(pass_trace())
+        };
+        let mut out = Vec::new();
+        run_eval(
+            &fx.ctx(),
+            &lookup,
+            &store,
+            &args(&p.id, true),
+            &mut out,
+            Some(&mut launcher),
+        )
+        .unwrap();
+        assert!(store.load_proposal(&p.id).unwrap().eval.is_none());
+        let events: Vec<_> = store.read_ledger().into_iter().map(|e| e.event).collect();
+        assert!(!events.contains(&LedgerKind::Evaluated));
     }
 
     #[test]

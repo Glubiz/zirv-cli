@@ -350,7 +350,7 @@ zirv improve case <papercut-id> [--force]
 - `rollback` restores what an applied proposal replaced. If the target did not exist before, it is deleted: the file, the memory key, or the whole override directory of a built-in skill (only when its `.zirv-improve.json` names this proposal). It is refused when the target changed after the apply, unless `--force`.
 - Exit codes: `0` done, `1` failure, `2` refused.
 
-An agent may run `list`, `show`, `papercut` and `case` without a permission prompt. `apply`, `rollback`, `reject` and `eval` are the operator's decisions and always ask (`eval` is also an ask rule, `Bash(zirv improve eval*)`, which headless launches turn into a native deny).
+An agent may run `list`, `show` and `papercut` without a permission prompt. `run` (and bare `improve`), `case`, `apply`, `rollback`, `reject` and `eval` are the operator's decisions and always ask (`apply`, `rollback`, `reject` and `eval` are also ask rules, such as `Bash(zirv improve eval*)`, which headless launches turn into a native deny).
 
 **Papercuts.** An agent that was misled by a skill, an instruction, context or a memory entry, or that lost a retry to one, reports it with `zirv improve papercut`. `--surface` is one of `skill:<id>`, `instructions`, `context`, `memory:<key>`, `tool:<name>` or `other`. Each text field has control characters stripped, secrets and personal data replaced with `ZIRV_SECRET_*`/`ZIRV_PII_*` placeholders by the same detector `[obfuscate]` uses, and is then capped at 1 KiB. The row records `ZIRV_CTX_SESSION` and `ZIRV_CTX_AGENT` when set, and the command prints the papercut id. The injected engineering standard and `zirv --skill` each carry one line pointing at this command.
 

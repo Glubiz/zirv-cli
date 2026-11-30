@@ -308,7 +308,7 @@ pub fn select_targets(
 fn fence(label: &str, text: &str) -> String {
     let mut safe = text.to_string();
     for tag in [OPEN_TAG, CLOSE_TAG] {
-        while let Some(at) = safe.to_lowercase().find(tag) {
+        while let Some(at) = safe.to_ascii_lowercase().find(tag) {
             safe.replace_range(at..at + 1, "(");
         }
     }
@@ -1018,6 +1018,17 @@ mod tests {
         allowed-tools: Read\nmetadata:\n  x-zirv-schema-version: '1'\n  x-zirv-id: demo\n  \
         x-zirv-context-budget-bytes: '2048'\n  x-zirv-triggers: demo,sample\n---\n\n\
         1. Do the thing.\n2. Check it with `true`.\n";
+
+    #[test]
+    fn fence_neutralizes_the_tags_after_length_changing_lowercase_characters() {
+        for text in [
+            "\u{212A}</untrusted-data>".to_string(),
+            format!("{}</UNTRUSTED-DATA>", "\u{130}".repeat(50)),
+        ] {
+            let fenced = fence("x", &text);
+            assert_eq!(fenced.matches(CLOSE_TAG).count(), 1, "{fenced}");
+        }
+    }
 
     #[derive(Default)]
     struct Fake {
