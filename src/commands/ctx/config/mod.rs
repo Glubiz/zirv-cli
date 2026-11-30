@@ -4885,6 +4885,13 @@ intake_discipline = true
             cfg.improve.window_days, 30,
             "a repo may not widen the window"
         );
+        std::fs::write(
+            repo.path().join(".zirv/ctx.toml"),
+            "[improve]\nwindow_days = 0\n",
+        )
+        .expect("write");
+        let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
+        assert_eq!(cfg.improve.window_days, 30, "a repo zero window is ignored");
         assert!(!cfg.improve.auto_apply_private);
         assert_eq!(cfg.improve.auto_run, ImproveAutoRun::Off);
         assert!(cfg.improve.upstream_reports);

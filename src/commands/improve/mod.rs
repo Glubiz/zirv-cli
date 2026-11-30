@@ -403,9 +403,9 @@ fn apply_locked(
 
     proposal.replaced_memory_entry =
         target::memory_entry_markdown(ctx, &proposal.target).map_err(Failure::Error)?;
-    target::write(ctx, &proposal.target, &proposal.after.content, &proposal.id)
-        .map_err(Failure::Error)?;
     let recorded = || -> Result<(), Failure> {
+        target::write(ctx, &proposal.target, &proposal.after.content, &proposal.id)
+            .map_err(Failure::Error)?;
         let written = target::read_current(ctx, &proposal.target).map_err(Failure::Error)?;
         proposal.applied_hash = Some(content_hash(written.as_deref()));
         let (status, event) = if auto {
@@ -419,9 +419,13 @@ fn apply_locked(
         store.append_ledger(ctx.now, &proposal.id, event, &proposal.target.path_or_key)?;
         Ok(())
     }();
-    if let Err(failure) = recorded {
+    if let Err(mut failure) = recorded {
         // Nothing records the write, so put the target back rather than leave it unrollbackable.
-        let _ = restore_target(ctx, proposal);
+        if let Err(restore) = restore_target(ctx, proposal)
+            && let Failure::Error(message) = &mut failure
+        {
+            message.push_str(&format!("; target not restored: {restore}"));
+        }
         proposal.status = Status::Open;
         proposal.applied_hash = None;
         proposal.replaced_memory_entry = None;
@@ -1098,6 +1102,37 @@ mod tests {
         );
         assert_eq!(proposal.status, Status::Open);
         assert_eq!(proposal.applied_hash, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_restored_and_reports_a_restore_that_also_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        fx.write_repo("CLAUDE.md", "# rules\n- old\n");
+        let p = open(fx.submit(draft(
+            Surface::Instructions,
+            "CLAUDE.md",
+            "# rules\n- new\n",
+        )));
+        let store = fx.store();
+        let mut proposal = store.load_proposal(&p.id).expect("load");
+        // A read-only repo root fails the write and its restore alike.
+        let repo = fx.repo();
+        std::fs::set_permissions(repo, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let writable = std::fs::write(repo.join(".probe"), "x").is_ok();
+        let _lock = store.lock().expect("lock");
+        let result = apply_locked(&fx.ctx(), &store, &mut proposal, false);
+        std::fs::set_permissions(repo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        if writable {
+            return; // running as root: permissions do not bind
+        }
+        let Err(Failure::Error(message)) = result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(message.contains("cannot write"), "{message}");
+        assert!(message.contains("; target not restored: "), "{message}");
+        assert_eq!(proposal.status, Status::Open);
     }
 
     #[test]

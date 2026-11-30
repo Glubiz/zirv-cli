@@ -309,8 +309,10 @@ pub fn run_eval(
     let _lock = store.lock()?;
     p = store.load_proposal(&args.id)?;
     // The run takes minutes: an apply, a reject or a target edit meanwhile makes the verdict stale.
-    let current = target::read_current(ctx, &p.target).map_err(Failure::Error)?;
-    let stored = p.status == Status::Open && content_hash(current.as_deref()) == p.before.hash;
+    // An unreadable target is as stale as a changed one: still print the paid verdict.
+    let current = target::read_current(ctx, &p.target).ok();
+    let stored = p.status == Status::Open
+        && current.is_some_and(|text| content_hash(text.as_deref()) == p.before.hash);
     if stored {
         p.eval = Some(result.clone());
         store.save_proposal(&p)?;
@@ -650,6 +652,37 @@ order = ["shell", "Edit"]
         assert!(store.load_proposal(&p.id).unwrap().eval.is_none());
         let events: Vec<_> = store.read_ledger().into_iter().map(|e| e.event).collect();
         assert!(!events.contains(&LedgerKind::Evaluated));
+    }
+
+    #[test]
+    fn a_target_unreadable_after_the_run_still_prints_the_verdict_unstored() {
+        let mut fx = Fixture::new();
+        let p = skill_proposal(&mut fx);
+        let env = env_for(&fx);
+        let lookup = |k: &str| env.get(k).cloned();
+        let store = Store::open(fx.ctx().state, fx.repo());
+        let skill = fx.ctx().home.unwrap().join(".zirv/skills/mine/SKILL.md");
+        let mut launcher = |_: &crate::commands::benchmark::run::LaunchSpec| {
+            if skill.is_file() {
+                std::fs::remove_file(&skill).unwrap();
+                std::fs::create_dir(&skill).unwrap();
+            }
+            launch_of(pass_trace())
+        };
+        let mut out = Vec::new();
+        let code = run_eval(
+            &fx.ctx(),
+            &lookup,
+            &store,
+            &args(&p.id, true),
+            &mut out,
+            Some(&mut launcher),
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result["verdict"], "no-measurable-change");
+        assert!(store.load_proposal(&p.id).unwrap().eval.is_none());
     }
 
     #[test]
