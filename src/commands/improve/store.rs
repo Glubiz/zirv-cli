@@ -440,7 +440,12 @@ impl Store {
     ) -> CtxResult<LedgerEvent> {
         create_private_dir_all(&self.dir)?;
         let row = LedgerEvent {
-            seq: self.read_ledger().last().map_or(1, |last| last.seq + 1),
+            seq: self
+                .read_ledger()
+                .iter()
+                .map(|row| row.seq)
+                .max()
+                .map_or(1, |max| max + 1),
             ts,
             proposal_id: proposal_id.to_string(),
             event,
@@ -448,6 +453,12 @@ impl Store {
         };
         let mut line = serde_json::to_string(&row)?;
         line.push('\n');
+        // A torn last line must not swallow this row.
+        if std::fs::read(self.ledger_path())
+            .is_ok_and(|bytes| bytes.last().is_some_and(|b| *b != b'\n'))
+        {
+            line.insert(0, '\n');
+        }
         open_private_append(&self.ledger_path())?.write_all(line.as_bytes())?;
         Ok(row)
     }
@@ -609,6 +620,22 @@ mod tests {
         assert_eq!(store.read_ledger(), vec![first, second]);
         let raw = std::fs::read_to_string(store.ledger_path()).expect("raw");
         assert!(raw.contains("\"event\":\"auto-applied\""), "{raw}");
+    }
+
+    #[test]
+    fn an_append_after_a_torn_last_line_still_parses() {
+        let (_dir, store) = store();
+        let first = store
+            .append_ledger(1, "0a1b2c3d", LedgerKind::Proposed, "")
+            .expect("append");
+        let mut raw = std::fs::read(store.ledger_path()).expect("raw");
+        raw.extend_from_slice(b"{\"seq\":2,\"ts\"");
+        std::fs::write(store.ledger_path(), raw).expect("tear");
+        let next = store
+            .append_ledger(3, "0a1b2c3d", LedgerKind::Rejected, "")
+            .expect("append");
+        assert_eq!(next.seq, 2);
+        assert_eq!(store.read_ledger(), vec![first, next]);
     }
 
     #[test]

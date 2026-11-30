@@ -385,6 +385,9 @@ impl CtxConfig {
             bool_at(take_nested(&mut merged, "verify_on_stop", "enabled"));
         let home_verify_on_stop_max_nudges =
             integer_at(take_nested(&mut merged, "verify_on_stop", "max_nudges"));
+        // Lift before merge so a repo can only shorten the improve window.
+        let home_improve_window_days =
+            integer_at(take_nested(&mut merged, "improve", "window_days"));
         // Lift before merge so repos can only disable diagnostics, lower the count or shorten runtime (#308).
         let home_diagnostics_enabled = bool_at(take_nested(&mut merged, "diagnostics", "enabled"));
         let home_diagnostics_max =
@@ -556,6 +559,8 @@ impl CtxConfig {
             bool_at(take_nested(&mut repo_layer, "verify_on_stop", "enabled"));
         let repo_verify_on_stop_max_nudges =
             integer_at(take_nested(&mut repo_layer, "verify_on_stop", "max_nudges"));
+        let repo_improve_window_days =
+            integer_at(take_nested(&mut repo_layer, "improve", "window_days"));
         let repo_diagnostics_enabled =
             bool_at(take_nested(&mut repo_layer, "diagnostics", "enabled"));
         let repo_diagnostics_max = integer_at(take_nested(
@@ -895,6 +900,22 @@ impl CtxConfig {
                 repo_max_nudges,
                 u32::MAX,
             ))),
+        );
+
+        let home_window_days = home_improve_window_days
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(ImproveConfig::default().window_days);
+        // A zero-day window is meaningless, so a repo 0 is ignored.
+        let repo_window_days = repo_improve_window_days
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|days| *days > 0);
+        insert_path(
+            &mut merged,
+            &["improve", "window_days"],
+            toml::Value::Integer(
+                i64::try_from(narrow_min(home_window_days, repo_window_days, u64::MAX))
+                    .unwrap_or(i64::MAX),
+            ),
         );
 
         let default_diagnostics = DiagnosticsConfig::default();
@@ -4854,6 +4875,16 @@ intake_discipline = true
         ]);
         let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
         assert_eq!(cfg.improve.window_days, 7);
+        std::fs::write(
+            repo.path().join(".zirv/ctx.toml"),
+            "[improve]\nwindow_days = 100000\n",
+        )
+        .expect("write");
+        let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
+        assert_eq!(
+            cfg.improve.window_days, 30,
+            "a repo may not widen the window"
+        );
         assert!(!cfg.improve.auto_apply_private);
         assert_eq!(cfg.improve.auto_run, ImproveAutoRun::Off);
         assert!(cfg.improve.upstream_reports);

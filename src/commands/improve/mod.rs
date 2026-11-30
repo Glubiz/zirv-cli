@@ -401,21 +401,33 @@ fn apply_locked(
         _ => {}
     }
 
-    let replaced = target::memory_entry_markdown(ctx, &proposal.target).map_err(Failure::Error)?;
+    proposal.replaced_memory_entry =
+        target::memory_entry_markdown(ctx, &proposal.target).map_err(Failure::Error)?;
     target::write(ctx, &proposal.target, &proposal.after.content, &proposal.id)
         .map_err(Failure::Error)?;
-    let written = target::read_current(ctx, &proposal.target).map_err(Failure::Error)?;
-    proposal.applied_hash = Some(content_hash(written.as_deref()));
-    proposal.replaced_memory_entry = replaced;
-    let (status, event) = if auto {
-        (Status::AutoApplied, LedgerKind::AutoApplied)
-    } else {
-        (Status::Applied, LedgerKind::Applied)
-    };
-    proposal.status = status;
-    proposal.baseline_metrics = effect::baseline_for(ctx, proposal);
-    store.save_proposal(proposal)?;
-    store.append_ledger(ctx.now, &proposal.id, event, &proposal.target.path_or_key)?;
+    let recorded = || -> Result<(), Failure> {
+        let written = target::read_current(ctx, &proposal.target).map_err(Failure::Error)?;
+        proposal.applied_hash = Some(content_hash(written.as_deref()));
+        let (status, event) = if auto {
+            (Status::AutoApplied, LedgerKind::AutoApplied)
+        } else {
+            (Status::Applied, LedgerKind::Applied)
+        };
+        proposal.status = status;
+        proposal.baseline_metrics = effect::baseline_for(ctx, proposal);
+        store.save_proposal(proposal)?;
+        store.append_ledger(ctx.now, &proposal.id, event, &proposal.target.path_or_key)?;
+        Ok(())
+    }();
+    if let Err(failure) = recorded {
+        // Nothing records the write, so put the target back rather than leave it unrollbackable.
+        let _ = restore_target(ctx, proposal);
+        proposal.status = Status::Open;
+        proposal.applied_hash = None;
+        proposal.replaced_memory_entry = None;
+        let _ = store.save_proposal(proposal);
+        return Err(failure);
+    }
     upstream::report_applied_for_real(ctx, store, proposal, baseline.as_deref());
     Ok(())
 }
@@ -456,6 +468,16 @@ pub fn reject(
     Ok(proposal)
 }
 
+/// Puts the target back to what the proposal replaced, or removes what it created.
+fn restore_target(ctx: &ImproveCtx, proposal: &Proposal) -> Result<(), String> {
+    let id = &proposal.id;
+    match (&proposal.before.content, &proposal.replaced_memory_entry) {
+        (None, _) => target::remove(ctx, &proposal.target, id),
+        (Some(_), Some(entry)) => target::restore_memory_entry(ctx, &proposal.target, entry),
+        (Some(content), None) => target::write(ctx, &proposal.target, content, id),
+    }
+}
+
 /// `zirv improve rollback <id> [--force]`: restores what the proposal replaced, or removes
 /// what it created.
 pub fn rollback(
@@ -480,12 +502,7 @@ pub fn rollback(
                 .to_string(),
         ));
     }
-    match (&proposal.before.content, &proposal.replaced_memory_entry) {
-        (None, _) => target::remove(ctx, &proposal.target, id),
-        (Some(_), Some(entry)) => target::restore_memory_entry(ctx, &proposal.target, entry),
-        (Some(content), None) => target::write(ctx, &proposal.target, content, id),
-    }
-    .map_err(Failure::Error)?;
+    restore_target(ctx, &proposal).map_err(Failure::Error)?;
     proposal.status = Status::RolledBack;
     store.save_proposal(&proposal)?;
     store.append_ledger(
@@ -1056,6 +1073,31 @@ mod tests {
             fx.store().load_proposal(&p.id).expect("load").status,
             Status::Open
         );
+    }
+
+    #[test]
+    fn a_failed_record_after_the_write_restores_the_target() {
+        let fx = Fixture::new();
+        fx.write_repo("CLAUDE.md", "# rules\n- old\n");
+        let p = open(fx.submit(draft(
+            Surface::Instructions,
+            "CLAUDE.md",
+            "# rules\n- new\n",
+        )));
+        let store = fx.store();
+        let mut proposal = store.load_proposal(&p.id).expect("load");
+        // A directory where the proposal file belongs makes `save_proposal` fail.
+        let file = store.dir().join("proposals").join(format!("{}.json", p.id));
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::create_dir(&file).expect("mkdir");
+        let _lock = store.lock().expect("lock");
+        assert!(apply_locked(&fx.ctx(), &store, &mut proposal, false).is_err());
+        assert_eq!(
+            fx.read_repo("CLAUDE.md").as_deref(),
+            Some("# rules\n- old\n")
+        );
+        assert_eq!(proposal.status, Status::Open);
+        assert_eq!(proposal.applied_hash, None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use super::papercut;
-use super::store::{LedgerKind, NoticeState, Scope, Status, Store};
+use super::store::{LedgerKind, NoticeState, Status, Store};
 use crate::commands::ctx::config::{CtxConfig, ImproveAutoRun, ImproveConfig};
 use crate::commands::ctx::log;
 use crate::commands::ctx::state::StateDir;
@@ -132,16 +132,16 @@ pub fn session_notice(state: &StateDir, repo: &Path) -> Option<String> {
     // Another session may have reported while this one waited for the lock.
     let notice = store.load_notice();
     let proposals = store.list_proposals();
-    let is_open_shared = |id: &str| {
+    let is_open = |id: &str| {
         proposals
             .iter()
-            .any(|p| p.id == id && p.status == Status::Open && p.scope == Scope::Shared)
+            .any(|p| p.id == id && p.status == Status::Open)
     };
     let new = ledger.iter().filter(|event| event.seq > notice.ledger_seq);
     let (mut new_open, mut new_auto) = (false, 0);
     for event in new {
         match event.event {
-            LedgerKind::Proposed if is_open_shared(&event.proposal_id) => new_open = true,
+            LedgerKind::Proposed if is_open(&event.proposal_id) => new_open = true,
             LedgerKind::AutoApplied => new_auto += 1,
             _ => {}
         }
@@ -154,7 +154,7 @@ pub fn session_notice(state: &StateDir, repo: &Path) -> Option<String> {
         .ok()?;
     let open = proposals
         .iter()
-        .filter(|p| p.status == Status::Open && p.scope == Scope::Shared)
+        .filter(|p| p.status == Status::Open)
         .count();
     let mut parts = Vec::new();
     if open > 0 {
@@ -179,7 +179,7 @@ pub fn session_notice(state: &StateDir, repo: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::commands::improve::store::{
-        ABSENT_HASH, After, Before, Proposal, RunState, Source, Surface, Target, TargetKind,
+        ABSENT_HASH, After, Before, Proposal, RunState, Scope, Source, Surface, Target, TargetKind,
         content_hash,
     };
     use std::cell::Cell;
@@ -443,6 +443,22 @@ mod tests {
         assert_eq!(
             session_notice(&fx.state, &fx.repo).as_deref(),
             Some("zirv improve: 3 proposals await review -- `zirv improve list`")
+        );
+    }
+
+    #[test]
+    fn a_new_open_private_proposal_triggers_the_notice() {
+        let fx = fx();
+        let store = Store::open(&fx.state, &fx.repo);
+        store
+            .save_proposal(&open_proposal("0a000001", Scope::Private, Status::Open))
+            .expect("save");
+        store
+            .append_ledger(1, "0a000001", LedgerKind::Proposed, "")
+            .expect("ledger");
+        assert_eq!(
+            session_notice(&fx.state, &fx.repo).as_deref(),
+            Some("zirv improve: 1 proposal await review -- `zirv improve list`")
         );
     }
 

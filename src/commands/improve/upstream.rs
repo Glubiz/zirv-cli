@@ -6,6 +6,7 @@
 use super::store::{EvidenceKind, LedgerKind, Proposal, Store, TargetKind};
 use super::{ImproveCtx, diff};
 use crate::commands::report::{self, IssueRequest, ReportResult};
+use std::path::Path;
 
 /// A stats summary line is kept only when it is plain numbers and labels.
 fn is_plain_stat(text: &str) -> bool {
@@ -23,18 +24,31 @@ fn is_lint_rule(reference: &str) -> bool {
         && reference.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Local identifiers a diff must not carry out of the machine: the repo path and name, and home.
+/// Local identifiers a diff must not carry out of the machine, lowercased: the repo path
+/// (also canonicalized) and name, home, and the username.
 fn local_identifiers(ctx: &ImproveCtx) -> Vec<String> {
-    let mut found = vec![ctx.repo.display().to_string()];
-    if let Some(name) = ctx.repo.file_name().and_then(|name| name.to_str())
-        && name.len() >= 4
-    {
-        found.push(name.to_string());
-    }
-    if let Some(home) = ctx.home {
-        found.push(home.display().to_string());
-    }
+    let mut paths = vec![ctx.repo.to_path_buf()];
+    paths.extend(ctx.home.map(Path::to_path_buf));
+    paths.extend(
+        paths
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect::<Vec<_>>(),
+    );
+    let mut found: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    let last = |path: &Path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+    };
+    found.extend(last(ctx.repo).filter(|name| name.len() >= 4));
+    found.extend(ctx.home.and_then(last).filter(|name| name.len() >= 3));
     found.retain(|identifier| identifier.len() > 1);
+    found
+        .iter_mut()
+        .for_each(|identifier| identifier.make_ascii_lowercase());
+    found.sort();
+    found.dedup();
     found
 }
 
@@ -45,9 +59,10 @@ fn request(ctx: &ImproveCtx, proposal: &Proposal, baseline: &str) -> Result<Issu
         .as_deref()
         .ok_or("the proposal names no skill")?;
     let rendered = diff::render(baseline, &proposal.after.content);
+    let lowered = rendered.to_ascii_lowercase();
     if let Some(leak) = local_identifiers(ctx)
         .iter()
-        .find(|identifier| rendered.contains(identifier.as_str()))
+        .find(|identifier| lowered.contains(identifier.as_str()))
     {
         return Err(format!(
             "the diff mentions a local identifier ({} bytes); withheld",
@@ -351,6 +366,22 @@ mod tests {
             ledger[0].detail
         );
         assert!(p.upstream_issue.is_none());
+    }
+
+    #[test]
+    fn a_differently_cased_repo_name_or_the_username_is_withheld() {
+        for text in ["see SECRET-Customer-REPO docs\n", "ask HOME about it\n"] {
+            let fx = Fx::new(true);
+            let store = Store::open(&fx.state, &fx.repo);
+            let mut p = proposal(TargetKind::BuiltinSkill, text);
+            report_applied(&fx.ctx(), &store, &mut p, Some("old\n"), &|_| {
+                panic!("{text:?} must not be filed")
+            });
+            assert!(
+                store.read_ledger()[0].detail.starts_with("failed:"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
