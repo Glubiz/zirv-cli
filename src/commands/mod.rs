@@ -3,6 +3,7 @@ pub mod command_schema;
 pub mod create;
 pub mod ctx;
 pub mod help;
+pub mod improve;
 pub mod init;
 pub mod report;
 pub mod setup;

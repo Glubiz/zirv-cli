@@ -19,7 +19,7 @@ pub const SINGLE_PROMPT_FILE: &str = "system-prompt.single.md";
 
 /// Shared engineering rules govern proportionality; role layers decide who implements (#328, #334, #326).
 pub const DEFAULT_PROMPT: &str = "\
-zirv engineering standard (v8)
+zirv engineering standard (v9)
 
 Work the way a top-tier engineer works: judgment first, process in proportion, nothing wasted.
 
@@ -63,6 +63,8 @@ noise.
 the goal, cover loading, empty and error states, keep keyboard and screen-reader basics.
 - Follow the repository's own conventions, test layout and commit format; a repo instruction \
 file wins over these defaults. Run the exact command given.
+- A skill, instruction, context or memory entry that misled you or cost a retry: report it \
+with `zirv improve papercut` (`--help` lists the fields).
 - Finish the whole task: never hand back partial work for the user to finish. If genuinely \
 blocked, finish the rest and say exactly what's left and why.
 - No flattery: when the user or a reviewer is wrong, say so with evidence, then do what they \
@@ -74,7 +76,7 @@ discard what cannot be confirmed rather than estimate it.";
 
 /// Compact rules for Worker/Single turns avoid repeatedly paying for dispatcher guidance (#772).
 pub const DEFAULT_PROMPT_WORKER: &str = "\
-zirv engineering standard (worker, v2)
+zirv engineering standard (worker, v3)
 
 Work the way a top-tier engineer works: judgment first, nothing wasted. Your task is already \
 sized by whoever dispatched you.
@@ -104,6 +106,8 @@ or cost change needs a before/after measurement taken the same way on the same i
 report a gain within noise.
 - Follow the repository's own conventions, test layout and commit format; a repo instruction \
 file wins over these defaults.
+- A skill, instruction, context or memory entry that misled you or cost a retry: report it \
+with `zirv improve papercut` (`--help` lists the fields).
 - Finish the whole task: never hand back partial work. If genuinely blocked, finish the rest \
 and say exactly what's left and why.
 - No flattery: when the user or a reviewer is wrong, say so with evidence, then do what they \
@@ -2636,12 +2640,30 @@ mod tests {
     }
 
     #[test]
+    fn every_role_is_told_to_file_a_papercut_in_one_line() {
+        for (name, prompt) in [
+            ("orchestrator", DEFAULT_PROMPT),
+            ("worker", DEFAULT_PROMPT_WORKER),
+        ] {
+            let lines: Vec<&str> = prompt
+                .lines()
+                .filter(|line| line.contains("zirv improve papercut"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+            assert!(lines[0].len() < 160, "{name}: keep it to one short line");
+            for word in ["skill", "instruction", "context", "memory", "retry"] {
+                assert!(lines[0].contains(word), "{name}: names {word}");
+            }
+        }
+    }
+
+    #[test]
     fn the_shipped_default_is_short_and_plain() {
         // Issue #326: bumped from 3500 to fit the new tool-output-hygiene
-        // bullet (v6), then to 3800 for v7's stated-detail check; still a
-        // floor, not a policy engine.
+        // bullet (v6), then to 3800 for v7's stated-detail check, then to
+        // 3950 for v9's papercut bullet; still a floor, not a policy engine.
         assert!(
-            DEFAULT_PROMPT.len() < 3800,
+            DEFAULT_PROMPT.len() < 3950,
             "a floor, not a policy engine: {} bytes",
             DEFAULT_PROMPT.len()
         );
@@ -8106,7 +8128,7 @@ mod tests {
     #[test]
     fn the_default_prompt_carries_the_v5_marker_and_new_wording() {
         assert!(
-            DEFAULT_PROMPT.contains("zirv engineering standard (v8)"),
+            DEFAULT_PROMPT.contains("zirv engineering standard (v9)"),
             "got {DEFAULT_PROMPT}"
         );
         assert!(
@@ -8141,7 +8163,7 @@ mod tests {
         .expect("composed");
 
         assert!(
-            composed.text.contains("zirv engineering standard (v8)"),
+            composed.text.contains("zirv engineering standard (v9)"),
             "got {}",
             composed.text
         );
@@ -8187,12 +8209,12 @@ mod tests {
         assert!(
             composed
                 .text
-                .contains("zirv engineering standard (worker, v2)"),
+                .contains("zirv engineering standard (worker, v3)"),
             "got {}",
             composed.text
         );
         assert!(
-            !composed.text.contains("zirv engineering standard (v8)"),
+            !composed.text.contains("zirv engineering standard (v9)"),
             "a worker must not also carry the full standard: {}",
             composed.text
         );

@@ -388,22 +388,15 @@ fn request_for(verb: &ReportVerb, env: EnvLookup<'_>) -> ReportResult<IssueReque
     })
 }
 
-fn run_with<W: Write>(
-    cli: &ReportCli,
-    writer: &mut W,
+/// Masks the request, resolves credentials and creates the issue. Shared by `zirv report` and
+/// the callers that file one on the operator's behalf (`zirv improve` upstream reports).
+pub(crate) fn file_issue(
+    mut request: IssueRequest,
     home: Option<&Path>,
     env: EnvLookup<'_>,
     cli_token: &dyn Fn() -> Option<String>,
     issue_creator: &dyn Fn(&str, &IssueRequest) -> ReportResult<String>,
-) -> ReportResult<i32> {
-    if let Some(path) = snapshot_file_path(&cli.verb) {
-        let block = snapshot_block(env)?;
-        std::fs::write(&path, &block)
-            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-        writeln!(writer, "{}", path.display())?;
-        return Ok(0);
-    }
-    let mut request = request_for(&cli.verb, env)?;
+) -> ReportResult<String> {
     let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     request.title = crate::commands::ctx::obfuscate_store::protect_text_with_env(
         &repo,
@@ -420,7 +413,26 @@ fn run_with<W: Write>(
     )?
     .0;
     let token = resolve_token(home, env, cli_token)?;
-    let url = issue_creator(&token, &request)?;
+    issue_creator(&token, &request)
+}
+
+fn run_with<W: Write>(
+    cli: &ReportCli,
+    writer: &mut W,
+    home: Option<&Path>,
+    env: EnvLookup<'_>,
+    cli_token: &dyn Fn() -> Option<String>,
+    issue_creator: &dyn Fn(&str, &IssueRequest) -> ReportResult<String>,
+) -> ReportResult<i32> {
+    if let Some(path) = snapshot_file_path(&cli.verb) {
+        let block = snapshot_block(env)?;
+        std::fs::write(&path, &block)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        writeln!(writer, "{}", path.display())?;
+        return Ok(0);
+    }
+    let request = request_for(&cli.verb, env)?;
+    let url = file_issue(request, home, env, cli_token, issue_creator)?;
     writeln!(writer, "{url}")?;
     Ok(0)
 }

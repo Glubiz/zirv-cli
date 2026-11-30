@@ -55,6 +55,7 @@ pub const RESERVED_COMMANDS: &[&str] = &[
     // a `.zirv/native.yaml` script or shortcut can never shadow it.
     "native",
     "benchmark",
+    "improve",
 ];
 
 /// Compared case-insensitively, the same way `is_reserved_zirv_file` compares
@@ -600,6 +601,7 @@ mod tests {
         assert!(is_reserved_command("update"));
         assert!(is_reserved_command("tour"));
         assert!(is_reserved_command("benchmark"));
+        assert!(is_reserved_command("improve"));
         assert!(!is_reserved_command("build"));
     }
 

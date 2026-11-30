@@ -51,6 +51,30 @@ pub(super) const POSTURE_EXCLUSIONS: &[(&str, &str)] = &[
         "stores a provider secret on the machine",
     ),
     ("update", "replaces the running zirv binary with a download"),
+    (
+        "improve apply",
+        "rewrites a skill, instruction, context or memory surface; the operator's decision",
+    ),
+    (
+        "improve run",
+        "spends a model call and auto-applies private proposals; the operator's decision",
+    ),
+    (
+        "improve case",
+        "writes an eval case file into the repository; the operator's decision",
+    ),
+    (
+        "improve eval",
+        "spends real model quota on a paired behaviour replay; the operator's decision",
+    ),
+    (
+        "improve rollback",
+        "rewrites a skill, instruction, context or memory surface; the operator's decision",
+    ),
+    (
+        "improve reject",
+        "permanently suppresses a proposal; the operator's decision",
+    ),
 ];
 
 /// Further built-in paths kept out of the native allow list and the sandbox
@@ -135,7 +159,10 @@ fn names_path(table: &[(&str, &str)], words: &[&str]) -> bool {
 fn is_posture_path(words: &[&str], mutating_leaf: bool) -> bool {
     names_path(POSTURE_EXCLUSIONS, words)
         || (mutating_leaf
-            && (words.starts_with(&["ctx", "config"]) || words.starts_with(&["setup"])))
+            && (words.starts_with(&["ctx", "config"])
+                || words.starts_with(&["setup"])
+                // Bare `zirv improve` runs; a prefix entry would also catch list/show/papercut.
+                || words == ["improve"]))
 }
 
 fn is_excluded_path(words: &[&str], mutating_leaf: bool) -> bool {
@@ -589,6 +616,25 @@ mod tests {
 
     fn free(command: &str) -> bool {
         permission_request_command_is_prompt_free(command, &exe())
+    }
+
+    #[test]
+    fn only_improve_list_show_and_papercut_are_prompt_free() {
+        for command in [
+            "zirv improve list",
+            "zirv improve show abcd1234",
+            "zirv improve papercut --surface other --tried a --expected b --got c",
+        ] {
+            assert!(free(command), "{command}");
+        }
+        for command in [
+            "zirv improve",
+            "zirv improve --no-model",
+            "zirv improve run",
+            "zirv improve case abcd1234",
+        ] {
+            assert!(!free(command), "{command}");
+        }
     }
 
     #[test]

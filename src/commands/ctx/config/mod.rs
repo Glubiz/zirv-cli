@@ -78,6 +78,7 @@ pub struct CtxConfig {
     pub routing: RoutingConfig,
     pub compact_advisory: CompactAdvisoryConfig,
     pub optimize: OptimizeConfig,
+    pub improve: ImproveConfig,
     pub verify_on_stop: VerifyOnStopConfig,
     pub diagnostics: DiagnosticsConfig,
     pub missing_tests_gate: MissingTestsGateConfig,
@@ -384,6 +385,9 @@ impl CtxConfig {
             bool_at(take_nested(&mut merged, "verify_on_stop", "enabled"));
         let home_verify_on_stop_max_nudges =
             integer_at(take_nested(&mut merged, "verify_on_stop", "max_nudges"));
+        // Lift before merge so a repo can only shorten the improve window.
+        let home_improve_window_days =
+            integer_at(take_nested(&mut merged, "improve", "window_days"));
         // Lift before merge so repos can only disable diagnostics, lower the count or shorten runtime (#308).
         let home_diagnostics_enabled = bool_at(take_nested(&mut merged, "diagnostics", "enabled"));
         let home_diagnostics_max =
@@ -555,6 +559,8 @@ impl CtxConfig {
             bool_at(take_nested(&mut repo_layer, "verify_on_stop", "enabled"));
         let repo_verify_on_stop_max_nudges =
             integer_at(take_nested(&mut repo_layer, "verify_on_stop", "max_nudges"));
+        let repo_improve_window_days =
+            integer_at(take_nested(&mut repo_layer, "improve", "window_days"));
         let repo_diagnostics_enabled =
             bool_at(take_nested(&mut repo_layer, "diagnostics", "enabled"));
         let repo_diagnostics_max = integer_at(take_nested(
@@ -894,6 +900,22 @@ impl CtxConfig {
                 repo_max_nudges,
                 u32::MAX,
             ))),
+        );
+
+        let home_window_days = home_improve_window_days
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(ImproveConfig::default().window_days);
+        // A zero-day window is meaningless, so a repo 0 is ignored.
+        let repo_window_days = repo_improve_window_days
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|days| *days > 0);
+        insert_path(
+            &mut merged,
+            &["improve", "window_days"],
+            toml::Value::Integer(
+                i64::try_from(narrow_min(home_window_days, repo_window_days, u64::MAX))
+                    .unwrap_or(i64::MAX),
+            ),
         );
 
         let default_diagnostics = DiagnosticsConfig::default();
@@ -4767,6 +4789,115 @@ intake_discipline = true
     }
 
     #[test]
+    fn a_repo_may_set_only_improve_window_days() {
+        let empty = env_map(&[]);
+        for (line, key, env) in [
+            (
+                "auto_apply_private = true",
+                "improve.auto_apply_private",
+                "ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE",
+            ),
+            (
+                "auto_run = \"model\"",
+                "improve.auto_run",
+                "ZIRV_CTX_IMPROVE_AUTO_RUN",
+            ),
+            (
+                "upstream_reports = true",
+                "improve.upstream_reports",
+                "ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS",
+            ),
+            (
+                "auto_run_every_sessions = 9",
+                "improve.auto_run_every_sessions",
+                "ZIRV_CTX_IMPROVE_AUTO_RUN_EVERY_SESSIONS",
+            ),
+            (
+                "auto_run_cooldown_secs = 9",
+                "improve.auto_run_cooldown_secs",
+                "ZIRV_CTX_IMPROVE_AUTO_RUN_COOLDOWN_SECS",
+            ),
+            (
+                "papercut_threshold = 9",
+                "improve.papercut_threshold",
+                "ZIRV_CTX_IMPROVE_PAPERCUT_THRESHOLD",
+            ),
+            (
+                "max_model_targets = 9",
+                "improve.max_model_targets",
+                "ZIRV_CTX_IMPROVE_MAX_MODEL_TARGETS",
+            ),
+            (
+                "max_auto_apply_per_run = 9",
+                "improve.max_auto_apply_per_run",
+                "ZIRV_CTX_IMPROVE_MAX_AUTO_APPLY_PER_RUN",
+            ),
+        ] {
+            let repo = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(repo.path().join(".zirv")).expect("mkdir");
+            std::fs::write(
+                repo.path().join(".zirv/ctx.toml"),
+                format!("[improve]\n{line}\n"),
+            )
+            .expect("write");
+            let msg = CtxConfig::load(repo.path(), &|k| empty.get(k).cloned())
+                .expect_err(key)
+                .to_string();
+            assert!(msg.contains(key), "{key}: {msg}");
+            assert!(msg.contains(env), "{key}: name the alternative: {msg}");
+        }
+    }
+
+    #[test]
+    fn improve_defaults_match_the_spec_and_the_operator_and_env_may_change_them() {
+        let improve = ImproveConfig::default();
+        assert!(improve.auto_apply_private);
+        assert_eq!(improve.auto_run, ImproveAutoRun::Free);
+        assert_eq!(improve.auto_run_every_sessions, 5);
+        assert_eq!(improve.auto_run_cooldown_secs, 86_400);
+        assert_eq!(improve.papercut_threshold, 2);
+        assert_eq!(improve.max_model_targets, 3);
+        assert_eq!(improve.max_auto_apply_per_run, 3);
+        assert_eq!(improve.window_days, 30);
+        assert!(!improve.upstream_reports);
+
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(repo.path().join(".zirv")).expect("mkdir");
+        std::fs::write(
+            repo.path().join(".zirv/ctx.toml"),
+            "[improve]\nwindow_days = 7\n",
+        )
+        .expect("write");
+        let env = env_map(&[
+            ("ZIRV_CTX_IMPROVE_AUTO_APPLY_PRIVATE", "false"),
+            ("ZIRV_CTX_IMPROVE_AUTO_RUN", "off"),
+            ("ZIRV_CTX_IMPROVE_UPSTREAM_REPORTS", "true"),
+        ]);
+        let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
+        assert_eq!(cfg.improve.window_days, 7);
+        std::fs::write(
+            repo.path().join(".zirv/ctx.toml"),
+            "[improve]\nwindow_days = 100000\n",
+        )
+        .expect("write");
+        let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
+        assert_eq!(
+            cfg.improve.window_days, 30,
+            "a repo may not widen the window"
+        );
+        std::fs::write(
+            repo.path().join(".zirv/ctx.toml"),
+            "[improve]\nwindow_days = 0\n",
+        )
+        .expect("write");
+        let cfg = CtxConfig::load(repo.path(), &|k| env.get(k).cloned()).expect("load");
+        assert_eq!(cfg.improve.window_days, 30, "a repo zero window is ignored");
+        assert!(!cfg.improve.auto_apply_private);
+        assert_eq!(cfg.improve.auto_run, ImproveAutoRun::Off);
+        assert!(cfg.improve.upstream_reports);
+    }
+
+    #[test]
     fn mail_reads_config_and_env() {
         let repo = tempfile::tempdir().expect("tempdir");
         let home = tempfile::tempdir().expect("tempdir");
@@ -7303,6 +7434,15 @@ intake_discipline = true
         ("optimize", "recommend_tool_failure_rate"),
         ("optimize", "recommend_corrections"),
         ("optimize", "recommend_cooldown_secs"),
+        ("improve", "auto_apply_private"),
+        ("improve", "auto_run"),
+        ("improve", "auto_run_every_sessions"),
+        ("improve", "auto_run_cooldown_secs"),
+        ("improve", "papercut_threshold"),
+        ("improve", "max_model_targets"),
+        ("improve", "max_auto_apply_per_run"),
+        ("improve", "window_days"),
+        ("improve", "upstream_reports"),
         ("prompt", "enabled"),
         ("prompt", "repo_layer"),
         ("prompt", "max_repo_bytes"),

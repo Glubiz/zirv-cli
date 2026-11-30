@@ -129,6 +129,7 @@ const LEGACY_SLUG_LAYOUTS: &[(&str, SlugEntry, &[&str])] = &[
             "commands/setup.rs",
             "commands/ctx/memory.rs",
             "commands/ctx/memory_cli.rs",
+            "commands/improve/run.rs",
             "commands/ctx/learn.rs",
             "commands/ctx/compile.rs",
             "commands/ctx/runtime/context.rs",
@@ -230,6 +231,20 @@ const LEGACY_SLUG_LAYOUTS: &[(&str, SlugEntry, &[&str])] = &[
         &["commands/ctx/runtime/tools/capability.rs"],
     ),
     ("outputs", SlugEntry::Directory, &["commands/ctx/output.rs"]),
+    (
+        "improve",
+        SlugEntry::Directory,
+        &[
+            "commands/improve/store.rs",
+            "commands/improve/target.rs",
+            "commands/improve/mod.rs",
+        ],
+    ),
+    (
+        "improve-papercuts",
+        SlugEntry::Directory,
+        &["commands/improve/store.rs"],
+    ),
     (
         "tasks",
         SlugEntry::Directory,
@@ -1143,6 +1158,19 @@ impl StateDir {
         self.0.join("mail")
     }
 
+    /// Self-improving loop: `<state>/improve/<repo_slug>/` holds proposals, the
+    /// lifecycle ledger and run state. Not workload-writable: proposals carry content that
+    /// `zirv improve apply` writes into instruction surfaces.
+    pub fn improve(&self) -> PathBuf {
+        self.0.join("improve")
+    }
+
+    /// Papercuts apart from [`Self::improve`], so a sandboxed worker can file one
+    /// (`<state>/improve-papercuts/<repo_slug>/papercuts.jsonl`) without proposals becoming writable.
+    pub fn improve_papercuts(&self) -> PathBuf {
+        self.0.join("improve-papercuts")
+    }
+
     /// PR/MR watches: `<state>/pr-watch/<session short>/<hash(url)>.json`.
     pub fn pr_watch(&self) -> PathBuf {
         self.0.join("pr-watch")
@@ -1170,6 +1198,7 @@ impl StateDir {
             self.frontend(),
             self.status_snapshots(),
             self.outputs(),
+            self.improve_papercuts(),
         ]
     }
 

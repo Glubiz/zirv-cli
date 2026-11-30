@@ -405,6 +405,19 @@ fn built_in_structural_rule_matches(
             sql_tokens(&collapse_whitespace(command))
                 .is_some_and(|tokens| is_benchmark_eval_run(&tokens)),
         ),
+        "zirv improve eval*"
+        | "zirv improve apply*"
+        | "zirv improve rollback*"
+        | "zirv improve reject*" => {
+            let verb = rule
+                .pattern
+                .trim_start_matches("zirv improve ")
+                .trim_end_matches('*');
+            Some(
+                sql_tokens(&collapse_whitespace(command))
+                    .is_some_and(|tokens| is_improve_verb(&tokens, verb)),
+            )
+        }
         "* | sh" | "* | bash" | "* | zsh" | "*| sh" | "*| bash" => {
             // The semantic pipeline analyzer below owns this family so it
             // can require a network-fetching upstream stage.
@@ -891,6 +904,31 @@ mod tests {
                 Verdict::Allow,
                 "{command}: expected Allow, got {:?}",
                 outcome.verdict
+            );
+        }
+    }
+
+    #[test]
+    fn improve_decisions_ask_while_list_and_papercut_stay_allowed() {
+        let policy = SafetyPolicy::default();
+        for command in [
+            "zirv improve apply abcd1234",
+            "ZIRV IMPROVE ROLLBACK abcd1234",
+            "a && zirv improve reject abcd1234",
+        ] {
+            for mode in [LaunchMode::Interactive, LaunchMode::Headless] {
+                assert_eq!(
+                    evaluate(&policy, command, mode).verdict,
+                    Verdict::Ask,
+                    "{command} under {mode:?}"
+                );
+            }
+        }
+        for command in ["zirv improve list", "zirv improve show abcd1234"] {
+            assert_eq!(
+                evaluate(&policy, command, LaunchMode::Interactive).verdict,
+                Verdict::Allow,
+                "{command}"
             );
         }
     }

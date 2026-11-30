@@ -314,6 +314,52 @@ impl Default for OptimizeConfig {
     }
 }
 
+/// Whether the Stop hook may start `zirv improve run` unattended, and whether that run may call a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImproveAutoRun {
+    Off,
+    /// Deterministic analyzers only; never spends model quota.
+    #[default]
+    Free,
+    Model,
+}
+
+/// The self-improving loop (`zirv improve`). A repo may tune cadence and caps, never switch on
+/// auto-apply, unattended runs or upstream reports.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImproveConfig {
+    /// Apply guard-passing proposals for machine-local surfaces without asking.
+    pub auto_apply_private: bool,
+    pub auto_run: ImproveAutoRun,
+    pub auto_run_every_sessions: usize,
+    pub auto_run_cooldown_secs: u64,
+    /// New papercuts that trigger an unattended run before the session count does.
+    pub papercut_threshold: usize,
+    pub max_model_targets: usize,
+    pub max_auto_apply_per_run: usize,
+    pub window_days: u64,
+    /// File an applied built-in skill override upstream with `zirv report feature`.
+    pub upstream_reports: bool,
+}
+
+impl Default for ImproveConfig {
+    fn default() -> Self {
+        Self {
+            auto_apply_private: true,
+            auto_run: ImproveAutoRun::Free,
+            auto_run_every_sessions: 5,
+            auto_run_cooldown_secs: 86_400,
+            papercut_threshold: 2,
+            max_model_targets: 3,
+            max_auto_apply_per_run: 3,
+            window_days: 30,
+            upstream_reports: false,
+        }
+    }
+}
+
 /// Nudge stale verification after session edits; repos may only disable it or lower the nudge cap (#309).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]

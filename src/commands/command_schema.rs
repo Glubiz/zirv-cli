@@ -245,6 +245,11 @@ const READ_ONLY: &[&str] = &[
     "zirv ctx api schema",
     // Issue #352: reads one runtime's session list over the protocol.
     "zirv session list",
+    "zirv improve list",
+    "zirv improve show",
+    // Reads local analyzers and telemetry only.
+    "zirv skill lint",
+    "zirv skill stats",
 ];
 
 /// Leaf paths that write: state on disk, a session/registry entry, a
@@ -411,6 +416,19 @@ const MUTATING: &[&str] = &[
     // The paid replay spends model quota and writes `<state>/eval/<run-id>/`. Its `--dry-run`
     // form is read-only and is let through by the safety rules, like `permissions compile --dry-run`.
     "zirv benchmark eval run",
+    // Stores proposals and may apply a private one; may make one helper-model call.
+    "zirv improve",
+    "zirv improve run",
+    // Appends one row to the machine-local papercut store.
+    "zirv improve papercut",
+    // Write (or restore) a skill, instruction, context or memory surface.
+    "zirv improve apply",
+    "zirv improve rollback",
+    "zirv improve reject",
+    // Spends real model quota on a paired replay; writes `<state>/eval/<run-id>/` and the proposal.
+    "zirv improve eval",
+    // Writes one eval case scaffold under `<repo>/.zirv/evals/`.
+    "zirv improve case",
 ];
 
 fn classify(path: &str) -> Option<bool> {
@@ -561,7 +579,7 @@ pub fn command_entries() -> CtxResult<Vec<CommandEntry>> {
     let mut entries = Vec::new();
     let mut unclassified = Vec::new();
 
-    let roots: [Command; 9] = [
+    let roots: [Command; 10] = [
         super::ctx::CtxCli::command(),
         super::ctx::memory_cli::MemoryCli::command(),
         super::ctx::context_cli::ContextCli::command(),
@@ -571,6 +589,7 @@ pub fn command_entries() -> CtxResult<Vec<CommandEntry>> {
         super::update::UpdateCli::command(),
         super::ctx::session::SessionCli::command(),
         super::benchmark::BenchmarkCli::command(),
+        super::improve::ImproveCli::command(),
     ];
     for root in &roots {
         let prefix = root.get_name().to_string();

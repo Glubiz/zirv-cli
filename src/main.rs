@@ -4,6 +4,7 @@ use std::path::Path;
 use clap::Parser;
 use commands::benchmark;
 use commands::ctx;
+use commands::improve;
 use commands::setup;
 use commands::workflow;
 use commands::{
@@ -110,6 +111,11 @@ fn is_top_level_update(argv: &[String]) -> bool {
 fn is_top_level_benchmark(argv: &[String]) -> bool {
     argv.get(1)
         .is_some_and(|name| name.eq_ignore_ascii_case("benchmark"))
+}
+
+fn is_top_level_improve(argv: &[String]) -> bool {
+    argv.get(1)
+        .is_some_and(|name| name.eq_ignore_ascii_case("improve"))
 }
 
 /// True when argv[1] names the `context` built-in (issue #45, "Context
@@ -486,6 +492,10 @@ fn main() {
 
     if is_top_level_benchmark(&argv) {
         std::process::exit(benchmark::dispatch(&argv[1..]));
+    }
+
+    if is_top_level_improve(&argv) {
+        std::process::exit(improve::dispatch(&argv[1..]));
     }
 
     if let Some(verb) = top_level_ctx_alias(&argv) {
@@ -1259,6 +1269,13 @@ mod tests {
         ])));
         assert!(is_top_level_benchmark(&argv(&["zirv", "BenchMark"])));
         assert!(!is_top_level_benchmark(&argv(&["zirv", "benchmarks"])));
+    }
+
+    #[test]
+    fn improve_is_intercepted_case_insensitively() {
+        assert!(is_top_level_improve(&argv(&["zirv", "improve", "list"])));
+        assert!(is_top_level_improve(&argv(&["zirv", "Improve"])));
+        assert!(!is_top_level_improve(&argv(&["zirv", "improves"])));
     }
 
     /// FINDING 2: every reserved command name -- whatever its casing -- is
