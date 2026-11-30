@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::store::{Store, new_id, read_jsonl};
+use super::store::{Store, new_id, read_jsonl, valid_id};
 use crate::commands::ctx::CtxResult;
 use crate::commands::ctx::obfuscate::{self, EmailDomain, EntropyMode, Options, Vault};
 use crate::commands::ctx::state::{create_private_dir_all, write_private};
@@ -147,7 +147,10 @@ pub fn record(
 
 /// Every stored papercut, oldest first.
 pub fn load(store: &Store) -> Vec<Papercut> {
-    read_jsonl(&store.papercuts_path())
+    // The directory is workload-writable, so a planted id must never reach a prompt or a path.
+    let mut rows: Vec<Papercut> = read_jsonl(&store.papercuts_path());
+    rows.retain(|row| valid_id(&row.id));
+    rows
 }
 
 #[cfg(test)]
@@ -281,6 +284,19 @@ mod tests {
         assert_eq!(first.harness.as_deref(), Some("claude"));
         assert_eq!(second.session_id, None);
         assert_eq!(load(&store), vec![first, second]);
+    }
+
+    #[test]
+    fn a_planted_row_with_a_hostile_id_is_ignored() {
+        let (_dir, store) = store();
+        let good = record(&store, &input("one"), 100, &retention(30, 100)).expect("record");
+        let mut planted = good.clone();
+        planted.id = "../../x".to_string();
+        let line = serde_json::to_string(&planted).expect("json");
+        let mut body = std::fs::read_to_string(store.papercuts_path()).expect("read");
+        body.push_str(&format!("{line}\n"));
+        std::fs::write(store.papercuts_path(), body).expect("write");
+        assert_eq!(load(&store), vec![good]);
     }
 
     #[test]

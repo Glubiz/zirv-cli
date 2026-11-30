@@ -407,7 +407,19 @@ fn built_in_structural_rule_matches(
         ),
         "zirv improve eval*" => Some(
             sql_tokens(&collapse_whitespace(command))
-                .is_some_and(|tokens| is_improve_eval(&tokens)),
+                .is_some_and(|tokens| is_improve_verb(&tokens, "eval")),
+        ),
+        "zirv improve apply*" => Some(
+            sql_tokens(&collapse_whitespace(command))
+                .is_some_and(|tokens| is_improve_verb(&tokens, "apply")),
+        ),
+        "zirv improve rollback*" => Some(
+            sql_tokens(&collapse_whitespace(command))
+                .is_some_and(|tokens| is_improve_verb(&tokens, "rollback")),
+        ),
+        "zirv improve reject*" => Some(
+            sql_tokens(&collapse_whitespace(command))
+                .is_some_and(|tokens| is_improve_verb(&tokens, "reject")),
         ),
         "* | sh" | "* | bash" | "* | zsh" | "*| sh" | "*| bash" => {
             // The semantic pipeline analyzer below owns this family so it
@@ -895,6 +907,31 @@ mod tests {
                 Verdict::Allow,
                 "{command}: expected Allow, got {:?}",
                 outcome.verdict
+            );
+        }
+    }
+
+    #[test]
+    fn improve_decisions_ask_while_list_and_papercut_stay_allowed() {
+        let policy = SafetyPolicy::default();
+        for command in [
+            "zirv improve apply abcd1234",
+            "ZIRV IMPROVE ROLLBACK abcd1234",
+            "a && zirv improve reject abcd1234",
+        ] {
+            for mode in [LaunchMode::Interactive, LaunchMode::Headless] {
+                assert_eq!(
+                    evaluate(&policy, command, mode).verdict,
+                    Verdict::Ask,
+                    "{command} under {mode:?}"
+                );
+            }
+        }
+        for command in ["zirv improve list", "zirv improve show abcd1234"] {
+            assert_eq!(
+                evaluate(&policy, command, LaunchMode::Interactive).verdict,
+                Verdict::Allow,
+                "{command}"
             );
         }
     }
