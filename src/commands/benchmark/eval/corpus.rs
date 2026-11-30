@@ -186,19 +186,6 @@ fn evals_dir(root: &Path) -> PathBuf {
     root.join(crate::utils::SCRIPT_DIR_NAME).join("evals")
 }
 
-/// A repo case supplies prompts, turns and expectations only: setup files would let a checkout
-/// plant files (settings, hooks) in the replay's workdir, and canned fixtures are built-in only.
-fn restrict_repo_case(case: &mut Case) -> Result<(), String> {
-    if !case.setup.files.is_empty() {
-        return Err(format!(
-            "repo eval case '{}': setup.files is not allowed in a repo case",
-            case.id
-        ));
-    }
-    case.canned = Canned::default();
-    Ok(())
-}
-
 fn read_layer(
     dir: &Path,
     origin: Origin,
@@ -228,9 +215,18 @@ fn read_layer(
             .and_then(|text| parse_case(&text))
             .and_then(|mut case| {
                 case.origin = origin;
-                if origin == Origin::Repo {
-                    restrict_repo_case(&mut case)?;
+                if origin != Origin::Repo {
+                    return Ok(case);
                 }
+                // A repo case supplies prompts, turns and expectations only: setup files would let a
+                // checkout plant files in the workdir, and canned fixtures are built-in only.
+                if !case.setup.files.is_empty() {
+                    return Err(format!(
+                        "repo eval case '{}': setup.files is not allowed in a repo case",
+                        case.id
+                    ));
+                }
+                case.canned = Canned::default();
                 Ok(case)
             });
         let case = match parsed {

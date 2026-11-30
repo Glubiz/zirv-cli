@@ -218,8 +218,7 @@ fn execute_with(
                 strict_cap: trial.is_some(),
                 overlay: None,
             };
-            let report = replay_cases(&selected, &params, repo, env, injected);
-            let report = report?;
+            let report = replay_cases(&selected, &params, repo, env, injected)?;
             if let (Some(spec), Some(dir)) = (&trial, &trial_dir) {
                 report
                     .trial_result(
