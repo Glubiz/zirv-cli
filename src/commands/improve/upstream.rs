@@ -97,7 +97,7 @@ fn request(ctx: &ImproveCtx, proposal: &Proposal, baseline: &str) -> Result<Issu
 /// Files the upstream issue for an applied built-in override, if the operator turned reports
 /// on. The caller holds the store lock and has already saved the applied proposal. A failure is
 /// recorded in the ledger and never fails the apply.
-pub fn report_applied(
+fn report_applied(
     ctx: &ImproveCtx,
     store: &Store,
     proposal: &mut Proposal,
@@ -123,27 +123,23 @@ pub fn report_applied(
     let _ = store.append_ledger(ctx.now, &proposal.id, LedgerKind::UpstreamReported, &detail);
 }
 
-/// The production reporter: `zirv report feature`'s own credential and masking path.
-pub fn file_with_report(ctx: &ImproveCtx, request: &IssueRequest) -> ReportResult<String> {
-    let env = |key: &str| std::env::var(key).ok();
-    report::file_issue(
-        request.clone(),
-        ctx.home,
-        &env,
-        &report::gh_auth_token,
-        &report::create_issue,
-    )
-}
-
-/// Used by `apply_locked`: reports through the real reporter.
+/// Used by `apply_locked`: reports through `zirv report feature`'s own credential and masking
+/// path.
 pub fn report_applied_for_real(
     ctx: &ImproveCtx,
     store: &Store,
     proposal: &mut Proposal,
     baseline: Option<&str>,
 ) {
+    let env = |key: &str| std::env::var(key).ok();
     report_applied(ctx, store, proposal, baseline, &|request| {
-        file_with_report(ctx, request)
+        report::file_issue(
+            request.clone(),
+            ctx.home,
+            &env,
+            &report::gh_auth_token,
+            &report::create_issue,
+        )
     });
 }
 

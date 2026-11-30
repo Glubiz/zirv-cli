@@ -7,6 +7,7 @@ use std::io::Write;
 
 use serde::Serialize;
 
+use super::effect::sampled_rate;
 use super::guard::{self, Verdict};
 use super::papercut::{self, Papercut};
 use super::store::{Evidence, EvidenceKind, Scope, Source, Status, Store, Surface};
@@ -20,8 +21,9 @@ use crate::commands::ctx::context_cli::is_managed;
 use crate::commands::ctx::learn;
 use crate::commands::ctx::memory::MemoryScope;
 use crate::commands::workflow::skill_lint::{LintFinding, LintSeverity};
-use crate::commands::workflow::skill_stats::SkillMeasures;
+use crate::commands::workflow::skill_stats::{Rate, SkillMeasures};
 use crate::commands::workflow::telemetry::TelemetryConfig;
+use crate::commands::workflow::verification::scrub_output;
 
 /// Most proposals one model reply may contribute.
 const MAX_MODEL_DRAFTS: usize = 10;
@@ -33,7 +35,6 @@ const MAX_EVIDENCE_REFS: usize = 10;
 /// of all measured skills, is an outlier.
 const OUTLIER_FAILURE_RATE: f64 = 0.5;
 const OUTLIER_MARGIN: f64 = 0.25;
-const MIN_SAMPLES: usize = 5;
 const OPEN_TAG: &str = "<untrusted-data";
 const CLOSE_TAG: &str = "</untrusted-data";
 
@@ -228,10 +229,7 @@ pub struct Selected {
 }
 
 fn failure_rate(measures: &SkillMeasures) -> Option<f64> {
-    let rate = &measures.verification_first_attempt;
-    rate.rate
-        .filter(|_| rate.n >= MIN_SAMPLES)
-        .map(|first_attempt| 1.0 - first_attempt)
+    sampled_rate(&measures.verification_first_attempt).map(|first_attempt| 1.0 - first_attempt)
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -337,7 +335,7 @@ fn current_text(ctx: &ImproveCtx, surface: Surface, id: &str) -> Option<String> 
 }
 
 fn stat_line(measures: &SkillMeasures) -> String {
-    let rate = |r: &crate::commands::workflow::skill_stats::Rate| match r.rate {
+    let rate = |r: &Rate| match r.rate {
         Some(value) => format!("{:.0}% (n={})", value * 100.0, r.n),
         None => format!("insufficient data (n={})", r.n),
     };
@@ -375,6 +373,16 @@ Reply with ONLY a JSON array, no prose:\n\
 \"evidence_refs\": [\"...\"], \"after_content\": \"<complete new file text>\"}]\n\n",
     );
     let mut evidence = Offered::new();
+    let mut offer = |kind: EvidenceKind, reference: &str, summary: String| {
+        evidence.insert(
+            reference.to_string(),
+            Evidence {
+                kind,
+                reference: reference.to_string(),
+                summary,
+            },
+        );
+    };
     let mut offered_skills = Vec::new();
     for pick in selected {
         let Some(current) = current_text(ctx, Surface::Skill, &pick.id) else {
@@ -393,14 +401,7 @@ Reply with ONLY a JSON array, no prose:\n\
         let stat_ref = format!("stat:{}", pick.id);
         let summary = stat_line(&facts.measures);
         text.push_str(&format!("{stat_ref}: {summary}\n"));
-        evidence.insert(
-            stat_ref.clone(),
-            Evidence {
-                kind: EvidenceKind::Stat,
-                reference: stat_ref,
-                summary,
-            },
-        );
+        offer(EvidenceKind::Stat, &stat_ref, summary);
         for finding in &facts.lint {
             let lint_ref = format!("lint:{}:{}", pick.id, finding.rule);
             text.push_str(&format!(
@@ -408,14 +409,7 @@ Reply with ONLY a JSON array, no prose:\n\
                 finding.severity.as_str(),
                 fence("lint", &finding.message)
             ));
-            evidence.insert(
-                lint_ref.clone(),
-                Evidence {
-                    kind: EvidenceKind::Finding,
-                    reference: lint_ref,
-                    summary: finding.message.clone(),
-                },
-            );
+            offer(EvidenceKind::Finding, &lint_ref, finding.message.clone());
         }
         let surface = format!("skill:{}", pick.id);
         for cut in papercuts.iter().filter(|p| p.surface == surface) {
@@ -431,14 +425,7 @@ Reply with ONLY a JSON array, no prose:\n\
                 cut.id,
                 fence("papercut", &body)
             ));
-            evidence.insert(
-                cut.id.clone(),
-                Evidence {
-                    kind: EvidenceKind::Papercut,
-                    reference: cut.id.clone(),
-                    summary: cut.got.clone(),
-                },
-            );
+            offer(EvidenceKind::Papercut, &cut.id, cut.got.clone());
         }
     }
 
@@ -453,14 +440,7 @@ Reply with ONLY a JSON array, no prose:\n\
             let note_ref = format!("note:{}", index + 1);
             let summary = crate::utils::truncate_bytes(note.summary.clone(), Some(MAX_NOTE_BYTES));
             text.push_str(&format!("{note_ref}:\n{}", fence("finding", &summary)));
-            evidence.insert(
-                note_ref.clone(),
-                Evidence {
-                    kind: EvidenceKind::Finding,
-                    reference: note_ref,
-                    summary,
-                },
-            );
+            offer(EvidenceKind::Finding, &note_ref, summary);
         }
         for (label, surface) in [
             ("CLAUDE.md", Surface::Instructions),
@@ -682,7 +662,7 @@ fn target_label(ctx: &ImproveCtx, draft: &Draft) -> String {
 }
 
 /// The whole run. `propose` is `None` when the model must not be called.
-pub fn run_pipeline(
+fn run_pipeline(
     ctx: &ImproveCtx,
     store: &Store,
     opts: &RunOptions,
@@ -844,15 +824,9 @@ pub fn execute(
         return Ok(0);
     }
     if args.json {
-        let text =
-            serde_json::to_string_pretty(&report).map_err(|e| Failure::Error(e.to_string()))?;
-        writeln!(writer, "{text}")?;
+        super::write_json(writer, &report)?;
     } else {
-        write!(
-            writer,
-            "{}",
-            crate::commands::workflow::verification::scrub_output(&report.render())
-        )?;
+        write!(writer, "{}", scrub_output(&report.render()))?;
     }
     Ok(0)
 }
@@ -1002,7 +976,7 @@ mod live {
         }
 
         fn sessions_seen(&self) -> u64 {
-            super::super::store::Store::open(self.ctx.state, self.ctx.repo).sessions_total()
+            super::Store::open(self.ctx.state, self.ctx.repo).sessions_total()
         }
     }
 

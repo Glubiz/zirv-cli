@@ -1,9 +1,9 @@
 //! What an applied skill change did: the apply-time baseline and the since-apply comparison.
 
 use super::ImproveCtx;
-use super::store::{LedgerKind, Proposal, Status, Store, TargetKind};
+use super::store::{LedgerKind, Proposal, Status, Store};
 use crate::commands::workflow::skill_stats::{
-    SkillMeasures, StatsWindow, load_stats_data, skill_snapshot,
+    Rate, SkillMeasures, StatsWindow, load_stats_data, skill_snapshot,
 };
 
 /// Both sides need this many samples before a change in a rate counts.
@@ -16,17 +16,10 @@ fn measures(ctx: &ImproveCtx, skill_id: &str, window: StatsWindow) -> Option<Ski
     Some(skill_snapshot(&data.input(&[]), window, skill_id))
 }
 
-fn is_skill(proposal: &Proposal) -> bool {
-    matches!(
-        proposal.target.kind,
-        TargetKind::RepoSkill | TargetKind::OperatorSkill | TargetKind::BuiltinSkill
-    )
-}
-
 /// The skill's measures over the last `improve.window_days`, stored on the proposal at apply
 /// time. `None` for any other surface, or when telemetry cannot be read.
 pub fn baseline_for(ctx: &ImproveCtx, proposal: &Proposal) -> Option<serde_json::Value> {
-    if !is_skill(proposal) {
+    if !proposal.target.kind.is_skill() {
         return None;
     }
     let window = StatsWindow::last_days(ctx.now, ctx.cfg.improve.window_days);
@@ -51,13 +44,13 @@ fn papercut_rate(measures: &SkillMeasures) -> (Option<f64>, usize) {
     )
 }
 
-fn percent(rate: &crate::commands::workflow::skill_stats::Rate) -> (Option<f64>, usize) {
-    (
-        rate.rate
-            .filter(|_| rate.n >= MIN_SAMPLES)
-            .map(|r| r * 100.0),
-        rate.n,
-    )
+/// The rate, or `None` below [`MIN_SAMPLES`].
+pub(super) fn sampled_rate(rate: &Rate) -> Option<f64> {
+    rate.rate.filter(|_| rate.n >= MIN_SAMPLES)
+}
+
+fn percent(rate: &Rate) -> (Option<f64>, usize) {
+    (sampled_rate(rate).map(|r| r * 100.0), rate.n)
 }
 
 fn describe(value: (Option<f64>, usize)) -> String {
@@ -130,7 +123,9 @@ pub fn compare(baseline: &SkillMeasures, since: &SkillMeasures, id: &str) -> Vec
 /// The "baseline vs since apply" block of `zirv improve show`; `None` when the proposal is not
 /// an applied skill change with a stored baseline.
 pub fn since_apply_report(ctx: &ImproveCtx, store: &Store, proposal: &Proposal) -> Option<String> {
-    if !matches!(proposal.status, Status::Applied | Status::AutoApplied) || !is_skill(proposal) {
+    if !matches!(proposal.status, Status::Applied | Status::AutoApplied)
+        || !proposal.target.kind.is_skill()
+    {
         return None;
     }
     let baseline: SkillMeasures =
@@ -162,7 +157,7 @@ pub fn since_apply_report(ctx: &ImproveCtx, store: &Store, proposal: &Proposal) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::workflow::skill_stats::Rate;
+    use crate::commands::improve::store::TargetKind;
 
     fn side(activations: usize, papercuts: usize, first: (usize, usize)) -> SkillMeasures {
         SkillMeasures {

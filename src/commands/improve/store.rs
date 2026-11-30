@@ -115,6 +115,13 @@ impl TargetKind {
         }
     }
 
+    pub fn is_skill(self) -> bool {
+        matches!(
+            self,
+            TargetKind::RepoSkill | TargetKind::OperatorSkill | TargetKind::BuiltinSkill
+        )
+    }
+
     /// Private surfaces every repository on this machine reads.
     pub fn is_global_private(self) -> bool {
         matches!(self, TargetKind::OperatorSkill | TargetKind::BuiltinSkill)
@@ -302,7 +309,7 @@ impl Store {
         self.papercuts_dir.join("papercuts.jsonl")
     }
 
-    pub fn proposals_dir(&self) -> PathBuf {
+    fn proposals_dir(&self) -> PathBuf {
         self.dir.join("proposals")
     }
 
@@ -332,10 +339,13 @@ impl Store {
     }
 
     fn load_sessions(&self) -> SessionsSeen {
-        std::fs::read_to_string(self.dir.join("sessions.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        read_json_or_default(&self.dir.join("sessions.json"))
+    }
+
+    fn write_in_dir(&self, name: &str, body: &str) -> CtxResult<()> {
+        create_private_dir_all(&self.dir)?;
+        write_private(&self.dir.join(name), body)?;
+        Ok(())
     }
 
     /// Counts `session` once. Writes only when it is new. The caller holds the store lock.
@@ -348,28 +358,16 @@ impl Store {
         seen.recent.push(session.to_string());
         let excess = seen.recent.len().saturating_sub(RECENT_SESSIONS_KEPT);
         seen.recent.drain(..excess);
-        create_private_dir_all(&self.dir)?;
-        write_private(
-            &self.dir.join("sessions.json"),
-            &serde_json::to_string(&seen)?,
-        )?;
+        self.write_in_dir("sessions.json", &serde_json::to_string(&seen)?)?;
         Ok(seen.total)
     }
 
     pub fn load_notice(&self) -> NoticeState {
-        std::fs::read_to_string(self.dir.join("notice.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        read_json_or_default(&self.dir.join("notice.json"))
     }
 
     pub fn save_notice(&self, notice: &NoticeState) -> CtxResult<()> {
-        create_private_dir_all(&self.dir)?;
-        write_private(
-            &self.dir.join("notice.json"),
-            &serde_json::to_string(notice)?,
-        )?;
-        Ok(())
+        self.write_in_dir("notice.json", &serde_json::to_string(notice)?)
     }
 
     /// The papercut directory's own lock: the store lock's directory is not worker-writable.
@@ -455,17 +453,19 @@ impl Store {
     }
 
     pub fn load_state(&self) -> RunState {
-        std::fs::read_to_string(self.state_path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        read_json_or_default(&self.state_path())
     }
 
     pub fn save_state(&self, state: &RunState) -> CtxResult<()> {
-        create_private_dir_all(&self.dir)?;
-        write_private(&self.state_path(), &serde_json::to_string_pretty(state)?)?;
-        Ok(())
+        self.write_in_dir("state.json", &serde_json::to_string_pretty(state)?)
     }
+}
+
+fn read_json_or_default<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// Rows of a JSON-lines file; a missing file or an unparseable line reads as nothing.

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::store::{LedgerKind, Proposal, Status, Store, TargetKind, content_hash};
 use super::target::{self, refuse_symlinked_components};
-use super::{Failure, ImproveCtx, STALE, papercut};
+use super::{Failure, ImproveCtx, STALE, papercut, write_json};
 use crate::commands::benchmark::eval::corpus::{
     self, Case, Overlay, OverlayTarget, resolve_surface_overlaid,
 };
@@ -155,11 +155,7 @@ fn no_coverage(
 ) -> Result<i32, Failure> {
     if json {
         let doc = json!({ "proposal": p.id, "verdict": "no-eval-coverage", "reason": reason });
-        writeln!(
-            writer,
-            "{}",
-            serde_json::to_string_pretty(&doc).unwrap_or_default()
-        )?;
+        write_json(writer, &doc)?;
     } else {
         writeln!(writer, "no eval coverage: {reason}")?;
     }
@@ -263,11 +259,7 @@ pub fn run_eval(
                 "proposal": p.id, "cases": ids, "samples_per_arm": args.samples,
                 "replays": replays, "max_usd": args.max_usd,
             });
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string_pretty(&doc).unwrap_or_default()
-            )?;
+            write_json(writer, &doc)?;
         } else {
             writeln!(
                 writer,
@@ -320,11 +312,7 @@ pub fn run_eval(
     store.save_proposal(&p)?;
     store.append_ledger(ctx.now, &p.id, LedgerKind::Evaluated, &summary(&result))?;
     if args.json {
-        writeln!(
-            writer,
-            "{}",
-            serde_json::to_string_pretty(&result).unwrap_or_default()
-        )?;
+        write_json(writer, &result)?;
     } else {
         writeln!(writer, "proposal {}: {}", p.id, summary(&result))?;
         if let Some(reason) = result["reason"].as_str() {

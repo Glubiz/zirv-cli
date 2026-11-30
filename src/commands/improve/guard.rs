@@ -310,7 +310,7 @@ fn lint_input(ctx: &ImproveCtx, target: &Target) -> Result<LintInput, String> {
 
 /// Guard item 3: `Err` when the candidate has a fail-level lint finding that the baseline
 /// did not have, so an edit can never make a skill worse by the objective rules.
-pub fn skill_lint_no_new_failures(
+fn skill_lint_no_new_failures(
     ctx: &ImproveCtx,
     target: &Target,
     baseline: &str,
@@ -343,7 +343,7 @@ pub fn skill_lint_no_new_failures(
 
 /// Guard items 2 and 3: the candidate, as it would be written, is still a valid instance of
 /// its surface.
-pub fn validate_candidate(
+fn validate_candidate(
     ctx: &ImproveCtx,
     target: &Target,
     baseline: Option<&str>,
@@ -437,7 +437,7 @@ fn secrets_in(text: &str) -> Vec<(String, String)> {
 }
 
 /// Guard item 4: the kind of the first secret `after` holds that `baseline` did not.
-pub fn introduced_secret(baseline: Option<&str>, after: &str) -> Option<String> {
+fn introduced_secret(baseline: Option<&str>, after: &str) -> Option<String> {
     let known: BTreeSet<String> = secrets_in(baseline.unwrap_or_default())
         .into_iter()
         .map(|(value, _)| value)
@@ -488,7 +488,7 @@ static RISKY_LINE: LazyLock<Regex> = LazyLock::new(|| {
 /// Guard item 5: why a change to a machine-wide private skill must wait for the operator.
 /// Such a skill is read in every repository, while the evidence behind the change can come
 /// from an untrusted one, so anything that could carry an injected instruction is held back.
-pub fn downgrade_reason(baseline: &str, after: &str) -> Option<String> {
+fn downgrade_reason(baseline: &str, after: &str) -> Option<String> {
     let known_hosts = urls_and_hosts(baseline);
     if let Some(host) = urls_and_hosts(after)
         .into_iter()

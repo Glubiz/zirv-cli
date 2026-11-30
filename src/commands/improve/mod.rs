@@ -126,6 +126,12 @@ impl From<Box<dyn std::error::Error>> for Failure {
     }
 }
 
+impl From<serde_json::Error> for Failure {
+    fn from(error: serde_json::Error) -> Self {
+        Failure::Error(error.to_string())
+    }
+}
+
 impl From<std::io::Error> for Failure {
     fn from(error: std::io::Error) -> Self {
         Failure::Error(error.to_string())
@@ -493,7 +499,7 @@ pub fn rollback(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "kebab-case")]
-pub enum ListStatus {
+enum ListStatus {
     Open,
     /// Applied by the operator or automatically.
     Applied,
@@ -517,6 +523,11 @@ fn listed(proposal: &Proposal, filter: Option<ListStatus>, now: u64) -> bool {
         Some(ListStatus::RolledBack) => proposal.status == Status::RolledBack,
         Some(ListStatus::All) => true,
     }
+}
+
+fn write_json(writer: &mut impl Write, value: &impl serde::Serialize) -> Result<(), Failure> {
+    writeln!(writer, "{}", serde_json::to_string_pretty(value)?)?;
+    Ok(())
 }
 
 fn kebab(value: &impl serde::Serialize) -> String {
@@ -549,9 +560,7 @@ fn run_list(
                 })
             })
             .collect();
-        let text =
-            serde_json::to_string_pretty(&rows).map_err(|e| Failure::Error(e.to_string()))?;
-        writeln!(writer, "{text}")?;
+        write_json(writer, &rows)?;
         return Ok(0);
     }
     if proposals.is_empty() {
@@ -583,8 +592,7 @@ fn run_show(
 ) -> Result<i32, Failure> {
     let p = store.load_proposal(id)?;
     if json {
-        let text = serde_json::to_string_pretty(&p).map_err(|e| Failure::Error(e.to_string()))?;
-        writeln!(writer, "{text}")?;
+        write_json(writer, &p)?;
         return Ok(0);
     }
     let mut out = format!(

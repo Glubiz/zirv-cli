@@ -12,7 +12,7 @@ use crate::commands::workflow::telemetry::TelemetryConfig;
 use crate::commands::workflow::verification::scrub_output;
 
 /// Cap on every free-text field, applied after redaction.
-pub const MAX_FIELD_BYTES: usize = 1024;
+const MAX_FIELD_BYTES: usize = 1024;
 const MAX_LABEL_BYTES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ fn is_label(value: &str) -> bool {
 }
 
 /// `skill:<id>`, `instructions`, `context`, `memory:<key>`, `tool:<name>` or `other`.
-pub fn validate_surface(surface: &str) -> Result<String, String> {
+fn validate_surface(surface: &str) -> Result<String, String> {
     let surface = surface.trim();
     let valid = match surface.split_once(':') {
         None => matches!(surface, "instructions" | "context" | "other"),
