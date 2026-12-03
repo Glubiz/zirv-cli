@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::super::state::{self, StateDir, now_secs};
-use super::{CtxResult, lock_beside};
+use super::{CtxResult, SUPERVISOR_OFF, lock_beside};
 
 const DIR: &str = "supervisor/rulings";
 const FILE: &str = "rulings.json";
@@ -76,10 +76,13 @@ pub struct Ruling {
     /// How many times the workflow gate has refused a step because of this ruling.
     #[serde(default)]
     pub refusals: u32,
+    /// When the operator overrode it, in nanoseconds since the epoch (0 when never or not recorded).
+    #[serde(default)]
+    pub overridden_at: u64,
 }
 
 /// Verdicts that bind until resolved or overridden; the rest are recorded as already resolved.
-fn binds(verdict: &str) -> bool {
+pub(super) fn binds(verdict: &str) -> bool {
     matches!(verdict, "revise" | "not_done" | "stop")
 }
 
@@ -96,10 +99,57 @@ fn after_label<'a>(head: &'a str, label: &str) -> Option<&'a str> {
         .then(|| rest.trim_start_matches(|c: char| is_mark(c) || c == ' '))
 }
 
+/// An option's own key: one ASCII letter before `:`, `.` or `)` (`A: keep` is `A`).
+fn option_key(option: &str) -> Option<&str> {
+    let option = option.trim().trim_start_matches(is_mark);
+    let key = &option[..option.find([':', '.', ')'])?];
+    (key.len() == 1 && key.chars().all(|c| c.is_ascii_alphabetic())).then_some(key)
+}
+
+/// Each option's key, when every option has one and they are all distinct (case-insensitive);
+/// otherwise `None`, and replies parse as they do for unkeyed options.
+fn option_keys(options: &[String]) -> Option<Vec<&str>> {
+    let keys = options
+        .iter()
+        .map(|option| option_key(option))
+        .collect::<Option<Vec<_>>>()?;
+    let distinct = keys.iter().enumerate().all(|(at, key)| {
+        !keys[..at]
+            .iter()
+            .any(|earlier| earlier.eq_ignore_ascii_case(key))
+    });
+    distinct.then_some(keys)
+}
+
+/// The option whose key opens `text` as a whole token (case-insensitive): its 0-based index and the rest.
+fn key_match<'a>(text: &'a str, keys: &[&str]) -> Option<(usize, &'a str)> {
+    keys.iter()
+        .enumerate()
+        .filter_map(|(at, key)| {
+            let (start, rest) = (text.get(..key.len())?, text.get(key.len()..)?);
+            let whole = !rest.chars().next().is_some_and(char::is_alphanumeric);
+            (start.eq_ignore_ascii_case(key) && whole).then_some((at, rest))
+        })
+        .max_by_key(|(at, _)| keys[*at].len())
+}
+
+/// A reply's first line that is only an option's key, or the key and a separator (`S`, `S:`, `S -`).
+fn key_head<'a>(line: &'a str, options: &[String]) -> Option<(usize, &'a str)> {
+    let keys = option_keys(options)?;
+    let (at, rest) = key_match(line.trim().trim_start_matches(is_mark), &keys)?;
+    let after = rest.trim_start_matches(is_mark);
+    let separated = after.is_empty()
+        || after.starts_with([':', '.', ')'])
+        || after.trim_start().starts_with(['-', '—', '–']);
+    separated.then_some((at + 1, rest))
+}
+
 /// One line as a choice verdict: `CHOICE: 2`, `Ruling: choice 2`, `Ruling: 2` or a letter
-/// (`Choice: B.`), with emphasis marks tolerated. Returns the 1-based option number and the text
+/// (`Choice: B.`), with emphasis marks tolerated. When the options carry their own keys
+/// (`A: ...`) the key is matched by text instead of by position (`Choice: C A can ...`). Returns the 1-based option number and the text
 /// after it; prose after the number is fine, but a second candidate (`1 or 2`, `1/2`) is not.
-fn choice_head(line: &str) -> Option<(usize, &str)> {
+fn choice_head<'a>(line: &'a str, options: &[String]) -> Option<(usize, &'a str)> {
+    let keys = option_keys(options);
     let line = line.trim().trim_matches(is_mark);
     let ruled = after_label(line, "RULING:");
     let line = ruled.unwrap_or(line);
@@ -111,6 +161,19 @@ fn choice_head(line: &str) -> Option<(usize, &str)> {
         .unwrap_or(after.len());
     let (number, tail) = match after[..digits].parse::<usize>() {
         Ok(number) => (number, &after[digits..]),
+        Err(_) if keys.is_some() => {
+            let keys = keys.as_deref()?;
+            let (at, tail) = key_match(after, keys)?;
+            // Prose after a key (`Choice: a hybrid`) only counts when the key is written as the option has it.
+            let prose = !tail
+                .trim_start()
+                .starts_with(['.', ':', ')', '-', '—', '–', '*', '_', '`'])
+                && !tail.trim().is_empty();
+            if prose && after[..keys[at].len()] != *keys[at] {
+                return None;
+            }
+            (at + 1, tail)
+        }
         Err(_) => {
             let letter = after.chars().next().filter(char::is_ascii_uppercase)?;
             let tail = &after[1..];
@@ -291,13 +354,14 @@ pub(crate) fn parse_reply(
                 line.is_empty() || line.starts_with("```")
             });
             let head_line = lines.next()?;
-            let (number, tail) = choice_head(head_line)
+            let (number, tail) = choice_head(head_line, options)
                 .or_else(|| option_label(head_line, options))
+                .or_else(|| key_head(head_line, options))
                 .or_else(|| numbered_head(head_line, options.len()))?;
             let following: Vec<&str> = lines.collect();
             if following
                 .iter()
-                .filter_map(|line| choice_head(line))
+                .filter_map(|line| choice_head(line, options))
                 .any(|(other, _)| other != number)
             {
                 return None;
@@ -354,8 +418,16 @@ fn with_store<T>(state: &StateDir, f: impl FnOnce(&mut Vec<Ruling>) -> T) -> Opt
     save(&path, &rulings).then_some(out)
 }
 
+/// Nanoseconds since the epoch: strictly ordered within a second, which `now_secs` is not.
+pub(crate) fn now_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
 /// Record a ruling. It supersedes any open ruling of the same kind for the same session and
 /// workflow, so a later `done` or a re-advanced plan lifts the earlier block.
+#[cfg(test)]
 pub(crate) fn record(
     state: &StateDir,
     session: &str,
@@ -363,6 +435,21 @@ pub(crate) fn record(
     kind: RulingKind,
     verdict: &str,
     reason: &str,
+) -> Option<Ruling> {
+    record_requested(state, session, workflow, kind, verdict, reason, 0)
+}
+
+/// `record` for a consult requested at `requested_at` (0 when unknown): when the operator overrode
+/// a ruling of the same session and kind at or after that, the answer is recorded non-binding and
+/// supersedes nothing, so a late consult cannot chase the override with a new block.
+pub(crate) fn record_requested(
+    state: &StateDir,
+    session: &str,
+    workflow: Option<&str>,
+    kind: RulingKind,
+    verdict: &str,
+    reason: &str,
+    requested_at: u64,
 ) -> Option<Ruling> {
     let ts = now_secs();
     let nanos = std::time::SystemTime::now()
@@ -388,8 +475,26 @@ pub(crate) fn record(
         override_reason: None,
         lapse_reason: None,
         refusals: 0,
+        overridden_at: 0,
     };
     with_store(state, |rulings| {
+        let overridden = rulings.iter().rev().find(|old| {
+            old.status == RulingStatus::Overridden
+                && old.kind == kind
+                && old.session == session
+                && requested_at > 0
+                && old.overridden_at >= requested_at
+        });
+        if let Some(overridden) = overridden {
+            let mut late = ruling.clone();
+            late.status = RulingStatus::Resolved;
+            late.reason = format!(
+                "{} (requested before operator override {})",
+                late.reason, overridden.id
+            );
+            rulings.push(late.clone());
+            return late;
+        }
         for old in rulings.iter_mut().filter(|old| {
             old.status == RulingStatus::Open
                 && old.kind == kind
@@ -445,6 +550,7 @@ pub fn override_ruling(state: &StateDir, id: &str, reason: Option<&str>) -> CtxR
         }
         ruling.status = RulingStatus::Overridden;
         ruling.override_reason = reason;
+        ruling.overridden_at = now_nanos();
         Some(Ok(ruling.clone()))
     });
     match outcome {
@@ -522,7 +628,7 @@ pub(crate) fn take_stop_block(state: &StateDir, session: &str) -> Option<String>
         ruling.blocks += 1;
         Some(format!(
             "Supervisor ruling {} (not done): {} The operator can lift this with `zirv ctx \
-             supervisor override {}`.",
+             supervisor override {}`. {SUPERVISOR_OFF}",
             ruling.id, ruling.reason, ruling.id
         ))
     })
@@ -875,5 +981,79 @@ mod tests {
             "approvals bind nothing"
         );
         assert!(open_rulings(&state, Some("s2")).is_empty());
+    }
+
+    /// #983: options led by a short key (`A: ...`, `C: ...`) are picked by that key, not by position.
+    #[test]
+    fn a_reply_naming_an_options_own_key_parses_as_that_option() {
+        let options = vec![
+            "A: keep the gate".to_string(),
+            "C: A can mark a real gap as done".to_string(),
+        ];
+        let parse = |text: &str| parse_reply(RulingKind::Choice, text, &options);
+        let (verdict, _) = parse("Choice: C A can mark a real, explicitly identified gap as done")
+            .expect("key then prose after a Choice label");
+        assert_eq!(verdict, options[1]);
+        let keyed = vec!["A: x".to_string(), "C: y".to_string(), "D: z".to_string()];
+        let (verdict, _) =
+            parse_reply(RulingKind::Choice, "Choice: C.", &keyed).expect("explicit key");
+        assert_eq!(
+            verdict, keyed[1],
+            "C is the second option's key, not the third letter"
+        );
+    }
+
+    /// A key that is only part of one option's prose must not turn keyed mode on: positional letters stay.
+    #[test]
+    fn options_that_are_not_all_one_letter_keyed_keep_positional_letters() {
+        let options = vec!["Fix. then ship".to_string(), "Revert".to_string()];
+        let (verdict, _) = parse_reply(RulingKind::Choice, "Choice: B.", &options).expect("B");
+        assert_eq!(verdict, "Revert");
+        let numbered = vec!["1: x".to_string(), "3: y".to_string()];
+        let (verdict, _) = parse_reply(RulingKind::Choice, "Choice: 2", &numbered).expect("2");
+        assert_eq!(verdict, "3: y");
+    }
+
+    /// An old store entry has no `overridden_at`: it loads, and a consult with a known request time
+    /// is still recorded binding.
+    #[test]
+    fn a_store_entry_without_overridden_at_loads_and_suppresses_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(dir.path().join("state"));
+        let old = r#"[{"id":"abcd1234","session":"s1","workflow":null,"kind":"done","verdict":"not_done","reason":"r","ts":1,"status":"overridden"}]"#;
+        let file = path(&state);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        std::fs::write(&file, old).expect("write");
+        assert_eq!(all(&state)[0].overridden_at, 0);
+        let ruling = record_requested(&state, "s1", None, RulingKind::Done, "not_done", "r2", 5)
+            .expect("record");
+        assert_eq!(ruling.status, RulingStatus::Open);
+    }
+
+    /// A lowercase key followed by prose is prose (`Choice: a hybrid`), not option A; a key written in
+    /// the option's own case still takes prose after it, and a separator always ends the key.
+    #[test]
+    fn a_lowercase_key_followed_by_prose_is_not_a_pick() {
+        let options = vec!["A: x".to_string(), "B: y".to_string()];
+        let parse = |text: &str| parse_reply(RulingKind::Choice, text, &options);
+        assert_eq!(parse("Choice: a hybrid of both"), None);
+        assert_eq!(parse("Choice: a.").expect("separator").0, options[0]);
+        assert_eq!(
+            parse("Choice: B because it is smaller")
+                .expect("exact case")
+                .0,
+            options[1]
+        );
+    }
+
+    /// #983: a bare first line that is only an option's key picks that option.
+    #[test]
+    fn a_bare_option_key_head_parses_as_that_option() {
+        let options = vec!["S: ship it".to_string(), "K: keep waiting".to_string()];
+        let (verdict, _) = parse_reply(RulingKind::Choice, "S", &options).expect("bare key");
+        assert_eq!(verdict, options[0]);
+        let (verdict, _) = parse_reply(RulingKind::Choice, "K: tests still red", &options)
+            .expect("key with separator");
+        assert_eq!(verdict, options[1]);
     }
 }

@@ -4261,6 +4261,7 @@ mod tests {
             override_reason: None,
             lapse_reason: None,
             refusals: 0,
+            overridden_at: 0,
         }
     }
 
