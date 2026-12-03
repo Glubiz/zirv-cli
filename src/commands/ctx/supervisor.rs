@@ -1082,10 +1082,20 @@ fn gate_check(
     Ok(())
 }
 
-/// Test seam for the Stop hook's own tests: an open `not_done` ruling for `session`.
+/// Test seam for the Stop hook's own tests: stands for a finished consult, an open `not_done`
+/// ruling for `session` with any in-flight consult mark settled.
 #[cfg(test)]
 pub(crate) fn record_for_test(state: &StateDir, session: &str, reason: &str) {
     rulings::record(state, session, None, RulingKind::Done, "not_done", reason);
+    let Some(path) = state_path(state, session) else {
+        return;
+    };
+    let mut loaded = load_state(&path);
+    if loaded.inflight == 0 {
+        return;
+    }
+    loaded.consult_settled();
+    save_state(&path, &loaded);
 }
 
 /// The Stop hook's block, for Claude and Codex alike: Codex continues the turn on a Stop hook's
