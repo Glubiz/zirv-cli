@@ -1236,21 +1236,22 @@ pub(super) fn dashboard_facts<'a>(
     sidebar_cols: u16,
     now: Instant,
 ) -> DashboardFacts<'a> {
+    let owner = cache.owner_facts(short);
     DashboardFacts {
         harness,
         short,
-        seat: cache.disk.pool_seat.as_deref(),
+        seat: owner.and_then(|o| o.pool_seat.as_deref()),
         state_dir: state.root().display().to_string(),
         uptime_secs: now.saturating_duration_since(launched_at).as_secs(),
         mouse,
         sidebar_cols,
         facts_age_secs: now.saturating_duration_since(cache.last_refresh).as_secs(),
         rows,
-        spend: cache.disk.spend,
+        spend: owner.and_then(|o| o.spend),
         usage: &cache.disk.usage,
         pool: &cache.disk.pool_harnesses,
         mail: cache.disk.mail,
-        workflow: cache.disk.workflow.as_ref(),
+        workflow: owner.and_then(|o| o.workflow.as_ref()),
         supervised: (panes.iter().filter(|p| p.reachable()).count(), panes.len()),
     }
 }

@@ -30,8 +30,6 @@ pub(super) struct DiskFacts {
     /// either itself, or a redraw could stall on a stale rollout file or the
     /// network.
     pub(super) usage: Vec<ui::HarnessUsage>,
-    /// Read the repository's active workflow on the throttled tick; absence and read failure both render as unavailable (#209).
-    pub(super) workflow: Option<workflow::ActiveWorkflowSummary>,
     /// Track unread mail per session because the aggregate mail count cannot drive the focused footer (#209).
     pub(super) mail_by_session: MailMap,
     /// Worker names by session short id, from the launch records (`zirv agent --name`).
@@ -41,18 +39,10 @@ pub(super) struct DiskFacts {
     /// Resolve each session's bound workflow on refresh; absence never implies
     /// a repo-wide workflow belongs to it.
     pub(super) workflow_by_session: HashMap<String, ui::SessionWorkflowFact>,
-    /// Read aggregate spend on the throttled tick; no ledger means unknown, not zero (#264).
-    pub(super) spend: Option<AggregateSpendFacts>,
     /// Build the configured provider pool strip on the background refresher because capacity snapshots scan session state (#358).
     pub(super) pool_harnesses: Vec<ui::HarnessStrip>,
-    /// This dashboard's own orchestrator seat's `"gen N"` label (`seat::
-    /// load`, keyed by `FactsOwner::session_short`), `None` until a seat is
-    /// registered for it.
-    pub(super) pool_seat: Option<String>,
-    /// Keep the full seat beside its generation label from the same throttled read.
-    pub(super) seat_full: Option<super::seat::Seat>,
-    /// Read rollover state beside the seat; `None` means no record for this seat.
-    pub(super) rollover_record: Option<super::rollover::runtime::Record>,
+    /// Per-seat facts, keyed by the seat's registry short id.
+    pub(super) owners: HashMap<String, OwnerFacts>,
     /// Refresh JEV on its own slower cadence; `None` hides it when all gates are off.
     pub(super) jev: Option<ui::JevSectionFact>,
     /// Load each live work group in the background, never on a render frame (#354).
@@ -62,6 +52,29 @@ pub(super) struct DiskFacts {
     pub(super) state_since: HashMap<String, (ui::RowState, u64)>,
     /// Cache one composed attention status per drawable row on refresh, never per frame; absent or corrupt status projects Unknown (#354).
     pub(super) attention: HashMap<String, super::attention::SessionStatus>,
+}
+
+/// The throttled disk reads scoped to one seat (a dashboard owner), keyed in
+/// [`DiskFacts::owners`] by [`FactsOwner::session_short`].
+#[derive(Default)]
+pub(super) struct OwnerFacts {
+    /// Read the repository's active workflow on the throttled tick; absence and read failure both render as unavailable (#209).
+    pub(super) workflow: Option<workflow::ActiveWorkflowSummary>,
+    /// Read aggregate spend on the throttled tick; no ledger means unknown, not zero (#264).
+    pub(super) spend: Option<AggregateSpendFacts>,
+    /// The seat's `"gen N"` label (`seat::load`), `None` until a seat is registered for it.
+    pub(super) pool_seat: Option<String>,
+    /// Keep the full seat beside its generation label from the same throttled read.
+    pub(super) seat_full: Option<super::seat::Seat>,
+    /// Read rollover state beside the seat; `None` means no record for this seat.
+    pub(super) rollover_record: Option<super::rollover::runtime::Record>,
+}
+
+/// One seat's inputs to [`FactsCache::refresh_seats_if_due`].
+pub(super) struct SeatFacts<'a> {
+    pub(super) owner: FactsOwner<'a>,
+    pub(super) cfg: &'a CtxConfig,
+    pub(super) panes: &'a [Pane],
 }
 
 /// Aggregate spend includes the seat transcript, native subagents and delegation ledger through the shared fold (#264, #457).
@@ -326,7 +339,7 @@ pub(super) struct FactsCache {
     /// grows or is appended to for a live session, so an unchanged
     /// fingerprint means unchanged content -- and re-reading and re-pricing
     /// megabytes of transcript once a second, forever, buys nothing.
-    spend_key: Option<super::session_spend::SpendFingerprint>,
+    spend_keys: HashMap<String, super::session_spend::SpendFingerprint>,
 }
 
 impl FactsCache {
@@ -339,8 +352,13 @@ impl FactsCache {
             disk: DiskFacts::default(),
             registry: Vec::new(),
             last_refresh: now.checked_sub(FACTS_THROTTLE).unwrap_or(now),
-            spend_key: None,
+            spend_keys: HashMap::new(),
         }
+    }
+
+    /// The facts read for one seat, by its registry short id.
+    pub(super) fn owner_facts(&self, key: &str) -> Option<&OwnerFacts> {
+        self.disk.owners.get(key)
     }
 
     /// A1-4/#457: folds `disk.spend` from THIS session's own delegation rows
@@ -363,10 +381,11 @@ impl FactsCache {
             super::session_spend::TranscriptFold,
         ),
     {
-        if self.spend_key == Some(fingerprint) {
+        if self.spend_keys.get(session_short) == Some(&fingerprint) {
             return;
         }
-        self.spend_key = Some(fingerprint);
+        self.spend_keys
+            .insert(session_short.to_string(), fingerprint);
         let (delegation_rows, transcript) = read();
         let table = super::price::resolve_table(cfg);
         // 2026-09-06: the footer renders this as "$<cost> this session", so
@@ -383,7 +402,11 @@ impl FactsCache {
             &table,
         );
         // Display unknown spend only when neither transcript nor delegation source exists (#457).
-        self.disk.spend = spend.cost_micros.map(|_| AggregateSpendFacts {
+        self.disk
+            .owners
+            .entry(session_short.to_string())
+            .or_default()
+            .spend = spend.cost_micros.map(|_| AggregateSpendFacts {
             failed: spend.delegation_failed,
         });
     }
@@ -409,12 +432,10 @@ impl FactsCache {
     }
 
     /// Swap background facts on every tick, independent of the disk throttle; refresh attention whenever facts change so rows and registry stay aligned (#354).
-    pub(super) fn refresh_if_due<F>(
+    pub(super) fn refresh_seats_if_due<F>(
         &mut self,
-        cfg: &CtxConfig,
         state: &StateDir,
-        owner: FactsOwner<'_>,
-        panes: &[Pane],
+        seats: &[SeatFacts<'_>],
         now: Instant,
         take_snapshot: F,
     ) -> bool
@@ -427,17 +448,19 @@ impl FactsCache {
         }
         self.last_refresh = now;
 
-        let FactsOwner {
-            repo,
-            agent_name: _,
-            session_short,
-        } = owner;
+        // The header strips and registry rows are machine-wide: they read the first seat's config and repo.
+        let Some(first) = seats.first() else {
+            return true;
+        };
+        let cfg = first.cfg;
+        let repo = first.owner.repo;
+        let all_panes = || seats.iter().flat_map(|seat| seat.panes.iter());
 
         // Update state-change time only when the row changes and prune entries for reaped panes (#354).
         self.disk
             .state_since
-            .retain(|short, _| panes.iter().any(|p| p.short() == short));
-        for pane in panes {
+            .retain(|short, _| all_panes().any(|p| p.short() == short));
+        for pane in all_panes() {
             let current = ui::row_state_for(&pane.state());
             let entry = self
                 .disk
@@ -448,8 +471,6 @@ impl FactsCache {
                 *entry = (current, super::state::now_secs());
             }
         }
-        // Read the dashboard repository's singleton workflow; worktree panes share this repository's session and state store (#119, #209).
-        self.disk.workflow = workflow::active_workflow_summary(state, repo);
 
         // Load one entry per enabled harness from files; refresh must never scan transcripts.
         let now_secs = super::state::now_secs();
@@ -479,31 +500,46 @@ impl FactsCache {
             })
             .collect();
 
-        // The dashboard's own orchestrator seat -- `FactsOwner::session_
-        // short` is this dashboard's own registry short id (D2's own
-        // "deliberately the dashboard's own identity" convention, the same
-        // field every other per-dashboard disk read on this tick keys off).
-        let loaded_seat = seat::load(state, session_short);
-        self.disk.pool_seat = loaded_seat
-            .as_ref()
-            .map(|s| format!("gen {}", s.generation));
-        // Read seat and rollover records on the throttled tick, never per frame.
-        self.disk.rollover_record = super::rollover::runtime::load(state, session_short);
-        self.disk.seat_full = loaded_seat;
+        // Each seat's own facts, keyed by `FactsOwner::session_short` (D2: the
+        // seat's own identity, never `panes.first()`'s). A closed seat drops out.
+        self.disk
+            .owners
+            .retain(|key, _| seats.iter().any(|seat| seat.owner.session_short == key));
+        for seat in seats {
+            let FactsOwner {
+                repo,
+                agent_name: _,
+                session_short,
+            } = seat.owner;
+            let loaded_seat = seat::load(state, session_short);
+            let owned = self
+                .disk
+                .owners
+                .entry(session_short.to_string())
+                .or_default();
+            // Read the seat's repository singleton workflow; worktree panes share this repository's session and state store (#119, #209).
+            owned.workflow = workflow::active_workflow_summary(state, repo);
+            owned.pool_seat = loaded_seat
+                .as_ref()
+                .map(|s| format!("gen {}", s.generation));
+            // Read seat and rollover records on the throttled tick, never per frame.
+            owned.rollover_record = super::rollover::runtime::load(state, session_short);
+            owned.seat_full = loaded_seat;
 
-        // Fold changed spend sources only; absence of every source renders unknown rather than a fabricated zero (#264, #457).
-        let transcript = super::session_spend::resolve_transcript(state, session_short);
-        self.refresh_spend_with(
-            super::session_spend::fingerprint(state, transcript.as_deref()),
-            cfg,
-            session_short,
-            || {
-                let delegation_rows = super::log::read_delegations(state, usize::MAX);
-                let transcript_fold =
-                    super::session_spend::session_transcript_usage(transcript.as_deref(), None);
-                (delegation_rows, transcript_fold)
-            },
-        );
+            // Fold changed spend sources only; absence of every source renders unknown rather than a fabricated zero (#264, #457).
+            let transcript = super::session_spend::resolve_transcript(state, session_short);
+            self.refresh_spend_with(
+                super::session_spend::fingerprint(state, transcript.as_deref()),
+                seat.cfg,
+                session_short,
+                || {
+                    let delegation_rows = super::log::read_delegations(state, usize::MAX);
+                    let transcript_fold =
+                        super::session_spend::session_transcript_usage(transcript.as_deref(), None);
+                    (delegation_rows, transcript_fold)
+                },
+            );
+        }
 
         // Rebuilt rather than updated in place: a reaped pane or a released
         // registry record must drop out of the map, not linger as a stale
@@ -511,9 +547,13 @@ impl FactsCache {
         // sidebar row is scored -- a view-only session's transcript is
         // readable by short id and repo just like a pane's.
         self.disk.scores.clear();
-        for pane in panes {
-            if let Some(score) = score::cached_score(state, repo, pane.session_id(), pane.agent()) {
-                self.disk.scores.insert(pane.short().to_string(), score);
+        for seat in seats {
+            for pane in seat.panes {
+                if let Some(score) =
+                    score::cached_score(state, seat.owner.repo, pane.session_id(), pane.agent())
+                {
+                    self.disk.scores.insert(pane.short().to_string(), score);
+                }
             }
         }
         for (record, liveness) in &self.registry {
@@ -540,13 +580,19 @@ impl FactsCache {
         // Rebuild mail counts for attached and registry sessions so reaped shorts cannot retain stale values (#209).
         self.disk.mail_by_session.clear();
         if cfg.mail.enabled {
-            for pane in panes {
-                if let Some(counts) =
-                    mail::unread_counts(state, repo, pane.agent(), pane.short(), true)
-                {
-                    self.disk
-                        .mail_by_session
-                        .insert(pane.short().to_string(), counts);
+            for seat in seats {
+                for pane in seat.panes {
+                    if let Some(counts) = mail::unread_counts(
+                        state,
+                        seat.owner.repo,
+                        pane.agent(),
+                        pane.short(),
+                        true,
+                    ) {
+                        self.disk
+                            .mail_by_session
+                            .insert(pane.short().to_string(), counts);
+                    }
                 }
             }
             for (record, liveness) in &self.registry {
@@ -568,7 +614,7 @@ impl FactsCache {
 
         // Rebuild stall latches for attached and registry sessions so cleared or reaped entries disappear (#310).
         self.disk.stalled.clear();
-        for pane in panes {
+        for pane in all_panes() {
             if sessions::stall_marker(state, pane.short()).is_some() {
                 self.disk.stalled.insert(pane.short().to_string());
             }
@@ -588,13 +634,15 @@ impl FactsCache {
         // Resolve each pane's bound workflow by session ID; the repo-wide active pointer can change independently.
         let now = super::state::now_secs();
         self.disk.workflow_by_session.clear();
-        for pane in panes {
-            if let Some(fact) = sessions::workflow_id_for(state, pane.short())
-                .and_then(|id| resolve_session_workflow(state, repo, &id, now))
-            {
-                self.disk
-                    .workflow_by_session
-                    .insert(pane.short().to_string(), fact);
+        for seat in seats {
+            for pane in seat.panes {
+                if let Some(fact) = sessions::workflow_id_for(state, pane.short())
+                    .and_then(|id| resolve_session_workflow(state, seat.owner.repo, &id, now))
+                {
+                    self.disk
+                        .workflow_by_session
+                        .insert(pane.short().to_string(), fact);
+                }
             }
         }
         for (record, liveness) in &self.registry {
@@ -656,7 +704,9 @@ mod tests {
         // 40 frames inside one throttle window -- the dashboard's own poll is
         // 10-50ms, so this is well under a second of real time.
         for _ in 0..40 {
-            if cache.refresh_if_due(&cfg, &state, owner(&repo), &[], start, || refresher.take()) {
+            if cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], start, || {
+                refresher.take()
+            }) {
                 cache.refresh_attention(&shorts, &counting);
             }
         }
@@ -671,7 +721,9 @@ mod tests {
         refresher.arm();
         let later = start + FACTS_THROTTLE + Duration::from_millis(1);
         for _ in 0..40 {
-            if cache.refresh_if_due(&cfg, &state, owner(&repo), &[], later, || refresher.take()) {
+            if cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], later, || {
+                refresher.take()
+            }) {
                 cache.refresh_attention(&shorts, &counting);
             }
         }
@@ -711,7 +763,7 @@ mod tests {
         // `window::load_for` reads, and a real one would have the refresher's
         // pool read (`fallback::capacity_snapshot` -> `pace::refresh_sources`)
         // store a provider window of its own into this very state dir first.
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || {
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
             Some(FactsSnapshot::default())
         });
 
@@ -787,7 +839,7 @@ mod tests {
         );
 
         let mut cache = FactsCache::new(now);
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || {
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
             Some(FactsSnapshot::default())
         });
 
@@ -840,7 +892,7 @@ mod tests {
         // `window::load_for` reads, and a real one would have the refresher's
         // pool read (`fallback::capacity_snapshot` -> `pace::refresh_sources`)
         // store a provider window of its own into this very state dir first.
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || {
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
             Some(FactsSnapshot::default())
         });
 
@@ -993,9 +1045,12 @@ mod tests {
         .expect("store");
 
         let mut cache = FactsCache::new(Instant::now());
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], Instant::now(), || {
-            snapshot(&state, &repo, &cfg)
-        });
+        cache.refresh_seats_if_due(
+            &state,
+            &[seat_facts(&cfg, owner(&repo))],
+            Instant::now(),
+            || snapshot(&state, &repo, &cfg),
+        );
 
         assert_eq!(
             cache.disk.mail_by_session.get(&short).copied(),
@@ -1085,7 +1140,9 @@ mod tests {
             },
         );
 
-        let spend = cache.disk.spend.expect("the owner's own row is not empty");
+        let spend = cache.disk.owners["orch0001"]
+            .spend
+            .expect("the owner's own row is not empty");
         assert_eq!(
             spend.failed, 0,
             "another session's failed delegation is not this footer's failure"
