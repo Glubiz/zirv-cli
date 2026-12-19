@@ -23,7 +23,7 @@ jobs:
       # ancestor with main actually present in history, which a depth-1
       # checkout of just the PR ref would not have.
       - name: Checkout Code
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -52,7 +52,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo Registry
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
@@ -60,7 +60,7 @@ jobs:
             ${{ runner.os }}-cargo-registry-
 
       - name: Cache Cargo Build
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v6.1.0
         with:
           path: target
           key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
@@ -99,7 +99,7 @@ jobs:
         run: ./target/debug/zirv verify --builtin --json
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2.87.20
+        uses: taiki-e/install-action@v2.91.5
         with:
           tool: cargo-nextest@0.9.143
 
@@ -152,7 +152,7 @@ jobs:
       checks: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v7.0.1
 
       - name: Audit Dependencies
         uses: rustsec/audit-check@v2.0.0
@@ -182,13 +182,13 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v7.0.1
 
       - name: Set Up Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo Registry
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
@@ -196,7 +196,7 @@ jobs:
             ${{ runner.os }}-cargo-registry-
 
       - name: Cache Cargo Build
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v6.1.0
         with:
           path: target
           key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
@@ -396,7 +396,7 @@ jobs:
       # gives two disconnected single commits with no common ancestor, so
       # the three-dot form can't resolve a merge base at all.
       - name: Checkout Code
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -466,7 +466,7 @@ jobs:
     continue-on-error: true
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -495,7 +495,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 

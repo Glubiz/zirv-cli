@@ -1,6 +1,6 @@
 [package]
 name = "zirv"
-version = "4.80.0"
+version = "4.80.1"
 edition = "2024"
 authors = ["Jonathan Solskov <josj@zirv.io>"]
 description = "A CLI tool for executing developer-defined YAML scripts with support for interactive commands and OS-specific execution."
@@ -11,30 +11,30 @@ keywords = ["cli", "yaml", "automation", "developer"]
 categories = ["development-tools"]
 
 [dependencies]
-clap = { version = "4.6.0", features = ["derive"] }
-serde = { version = "1.0.228", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
-serde_json = "1.0.149"
-toml = "1.0.6"
+serde_json = "1.0.157"
+toml = "1.2.3"
 toml_edit = "0.25"
-dirs = "6.0.0"
-console = "0.16.3"
-dialoguer = "0.12.0"
-tokio = { version = "1.50.0", features = ["macros", "rt-multi-thread", "time", "process"] }
-hashbrown = { version = "0.16.1", features = ["serde"] }
+dirs = "7.0.0"
+console = "0.16.8"
+dialoguer = "0.12.1"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "process"] }
+hashbrown = { version = "0.17.2", features = ["serde"] }
 regex = "1"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 portable-pty = "0.9.0"
-uuid = { version = "1.24.0", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 crossterm = "0.29"
 ratatui = "0.30"
 vt100 = "0.16"
 ureq = "3"
-unicode-width = "0.2.2"
+unicode-width = "0.2.3"
 # Local wall-clock time for the dashboard's limit reset times; already in
 # the tree transitively, so no new crates.
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "client", "transport-io", "transport-async-rw"] }
 cap-std = "4.0.3"
 
@@ -42,9 +42,9 @@ cap-std = "4.0.3"
 tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dependencies]
-flate2 = "1.1.9"
-libc = "0.2.183"
-tar = "0.4.44"
+flate2 = "1.1.11"
+libc = "0.2.191"
+tar = "0.4.47"
 
 # Already in the tree transitively (console, dirs-sys, mio, tempfile all pull
 # it); named here so `ctx wrap` can call the console-mode and named-pipe APIs
