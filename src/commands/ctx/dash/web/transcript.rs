@@ -12,7 +12,7 @@ use super::super::super::event::{SessionId, SessionRef};
 use super::super::super::graph_steps::codex_step;
 use super::super::super::sessions;
 use super::super::super::snapshot::redact_text;
-use super::super::tree_view::subagent_view::{block_text, brief_body, shorten_paths, tool_summary};
+use super::super::tree_view::subagent_view::{Kind, block_text, brief_body, walk_claude};
 use super::StateDir;
 
 /// One request reads at most this much of the transcript.
@@ -48,59 +48,15 @@ fn item(role: &'static str, text: &str) -> Option<Item> {
 /// Claude transcript rows, oldest first. Thinking and bookkeeping rows are not shown.
 pub(super) fn parse_claude(text: &str) -> Vec<Item> {
     let mut items = Vec::new();
-    let mut cwd = String::new();
-    for line in text.lines() {
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            continue;
+    walk_claude(text, true, |kind, text| {
+        let (role, text) = match kind {
+            Kind::User => ("user", brief_body(&text).to_string()),
+            Kind::Assistant => ("assistant", text),
+            Kind::Tool => ("tool", text),
+            Kind::Result => ("result", text),
         };
-        if let Some(dir) = row.get("cwd").and_then(Value::as_str) {
-            dir.clone_into(&mut cwd);
-        }
-        if row.get("isMeta").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let Some(content) = row.pointer("/message/content") else {
-            continue;
-        };
-        let kind = row.get("type").and_then(Value::as_str);
-        match (kind, content) {
-            (Some("user"), Value::String(text)) => {
-                items.extend(item("user", brief_body(text)));
-            }
-            (Some("user"), Value::Array(blocks)) => {
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("tool_result") => {
-                            let body = block.get("content").map(block_text).unwrap_or_default();
-                            items.extend(item("result", &shorten_paths(&body, &cwd)));
-                        }
-                        Some("text") => items.extend(item(
-                            "user",
-                            brief_body(block.get("text").and_then(Value::as_str).unwrap_or("")),
-                        )),
-                        _ => {}
-                    }
-                }
-            }
-            (Some("assistant"), Value::Array(blocks)) => {
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => items.extend(item(
-                            "assistant",
-                            block.get("text").and_then(Value::as_str).unwrap_or(""),
-                        )),
-                        Some("tool_use") => {
-                            let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                            let input = block.get("input").cloned().unwrap_or(Value::Null);
-                            items.extend(item("tool", &tool_summary(name, &input, &cwd)));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+        items.extend(item(role, &text));
+    });
     items
 }
 
