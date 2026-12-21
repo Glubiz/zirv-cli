@@ -672,9 +672,8 @@ pub(super) fn finish_pending_seats<'a>(
             ),
         };
         let gone = pending.remove(idx);
-        let (launch, said) = finished;
-        let mut said = said;
-        let opened = launch.map_err(|e| e.to_string()).and_then(|launch| {
+        let (launch, mut said) = finished;
+        let opened = launch.and_then(|launch| {
             DashSeat::open(
                 &launch.cfg,
                 &launch.repo,
@@ -705,20 +704,21 @@ pub(super) fn finish_pending_seats<'a>(
                 tree_view.reset_for_seat_switch();
                 facts_refresher.publish_owners(seats.iter().map(OwnerInputs::of).collect());
             }
-            Err(e)
-                if matches!(overlay, ui::Overlay::None)
-                    && edit_task_draft(&gone.repo, gone.agent.as_deref(), &e).is_some() =>
-            {
-                *overlay = ui::Overlay::NewSeat(
-                    edit_task_draft(&gone.repo, gone.agent.as_deref(), &e).unwrap_or_default(),
-                );
+            Err(e) => {
+                let draft = edit_task_draft(&gone.repo, gone.agent.as_deref(), &e)
+                    .filter(|_| matches!(overlay, ui::Overlay::None));
+                if let Some(draft) = draft {
+                    *overlay = ui::Overlay::NewSeat(draft);
+                } else if e.starts_with(super::super::chat::SEAT_CANCELLED) {
+                    push_notice(
+                        notices,
+                        Instant::now(),
+                        format!("new seat in {}: {e}", gone.repo.display()),
+                    );
+                } else {
+                    push_error(errors, format!("new seat in {}: {e}", gone.repo.display()));
+                }
             }
-            Err(e) if e.starts_with(super::super::chat::SEAT_CANCELLED) => push_notice(
-                notices,
-                Instant::now(),
-                format!("new seat in {}: {e}", gone.repo.display()),
-            ),
-            Err(e) => push_error(errors, format!("new seat in {}: {e}", gone.repo.display())),
         }
     }
 }
