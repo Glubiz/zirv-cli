@@ -30,6 +30,8 @@ crossterm = "0.29"
 ratatui = "0.30"
 vt100 = "0.16"
 ureq = "3"
+# The web UI's request parser; already in the tree through ureq.
+httparse = "1.10.1"
 unicode-width = "0.2.3"
 # Local wall-clock time for the dashboard's limit reset times; already in
 # the tree transitively, so no new crates.

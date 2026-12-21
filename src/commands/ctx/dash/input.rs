@@ -41,6 +41,8 @@ pub enum DashAction {
     /// `Ctrl+A w` / `Ctrl+A W` switch to the next / previous seat.
     NextSeat,
     PrevSeat,
+    /// `Ctrl+A U` copies the web UI's address (never its key) to the clipboard.
+    CopyWebUrl,
     Nudge,
     Mail,
     Memory,
@@ -456,6 +458,7 @@ pub fn filter_key(prefix_armed: bool, key: KeyEvent) -> (bool, InputVerdict) {
         KeyCode::Char('S') => Some(DashAction::NewSeat),
         KeyCode::Char('w') => Some(DashAction::NextSeat),
         KeyCode::Char('W') => Some(DashAction::PrevSeat),
+        KeyCode::Char('U') => Some(DashAction::CopyWebUrl),
         // Open the selected row's action menu (#354).
         KeyCode::Char('c') => Some(DashAction::ContextActions),
         KeyCode::Char('n') => Some(DashAction::Nudge),
@@ -1157,6 +1160,7 @@ mod tests {
         assert_eq!(armed('S'), InputVerdict::Dash(DashAction::NewSeat));
         assert_eq!(armed('w'), InputVerdict::Dash(DashAction::NextSeat));
         assert_eq!(armed('W'), InputVerdict::Dash(DashAction::PrevSeat));
+        assert_eq!(armed('U'), InputVerdict::Dash(DashAction::CopyWebUrl));
         // Unarmed, the keys belong to the child.
         assert!(matches!(
             filter_key(false, key(KeyCode::Char('S'), KeyModifiers::NONE)).1,

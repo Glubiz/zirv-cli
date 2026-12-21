@@ -729,6 +729,12 @@ pub(super) const ENV_MAP: &[(&str, &[&str], EnvKind)] = &[
         EnvKind::Int,
     ),
     ("ZIRV_CTX_DASH_MOUSE", &["dash", "mouse"], EnvKind::Bool),
+    ("ZIRV_CTX_DASH_WEB", &["dash", "web"], EnvKind::Bool),
+    (
+        "ZIRV_CTX_DASH_WEB_PORT",
+        &["dash", "web_port"],
+        EnvKind::Int,
+    ),
     (
         "ZIRV_CTX_DASH_IDLE_QUIET_MS",
         &["dash", "idle_quiet_ms"],
@@ -1918,6 +1924,8 @@ pub(super) const REPO_FORBIDDEN: &[(&[&str], &str)] = &[
     ),
     // Mouse capture displaces native terminal selection, so only the operator may choose it.
     (&["dash", "mouse"], "ZIRV_CTX_DASH_MOUSE"),
+    // The web UI's loopback port is also the host lock; a repo cannot move it.
+    (&["dash", "web_port"], "ZIRV_CTX_DASH_WEB_PORT"),
     // Repos cannot widen pane working-directory write authority.
     (&["dash", "workdir_roots"], "ZIRV_CTX_DASH_WORKDIR_ROOTS"),
     // Overage exemptions and active polling spend the operator's account; repos cannot set them.

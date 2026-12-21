@@ -20,6 +20,7 @@ pub mod pane;
 pub mod roster;
 pub mod spawnreq;
 pub mod ui;
+pub(crate) mod web;
 
 mod approvals_view;
 mod delivery;
@@ -339,6 +340,14 @@ fn run_dashboard_inner(
         ui::Overlay::Restore(build_restore_view(&seats[active].restore_candidates))
     };
     let mut facts_cache = FactsCache::new(Instant::now());
+    // The local web UI: hosted while a pane lives, dropped (port released) with the dashboard.
+    let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone());
+    let mut last_web_publish = Instant::now()
+        .checked_sub(WEB_PUBLISH_EVERY)
+        .unwrap_or_else(Instant::now);
+    // Watched panes whose screen changed since their last frame, and when each frame went out.
+    let mut web_screen_dirty: HashSet<String> = HashSet::new();
+    let mut web_screen_sent: HashMap<String, Instant> = HashMap::new();
     // The agent-tree view (#833): hidden by default, and then it computes nothing.
     let mut tree_view = tree_view::TreeView::default();
     // When the tree last drew: while it shows it redraws at its own cadence, not on every tick.
@@ -579,6 +588,37 @@ fn run_dashboard_inner(
             },
         );
         drain_rotation = drain_rotation.wrapping_add(1);
+        let watched = web.watched(Instant::now());
+        if !watched.is_empty() {
+            for &idx in &produced_output {
+                let (s, p) = slots[idx];
+                let short = seats[s].panes[p].short();
+                if watched.iter().any(|w| w == short) {
+                    web_screen_dirty.insert(short.to_string());
+                }
+            }
+            let frame_now = Instant::now();
+            for seat in &seats {
+                for pane in &seat.panes {
+                    let short = pane.short();
+                    if !watched.iter().any(|w| w == short) {
+                        continue;
+                    }
+                    let sent = web_screen_sent.get(short).copied();
+                    if sent.is_none() {
+                        web_screen_dirty.insert(short.to_string());
+                    }
+                    if !web_screen_dirty.contains(short)
+                        || sent.is_some_and(|at| !due(at, frame_now, WEB_SCREEN_EVERY))
+                    {
+                        continue;
+                    }
+                    web.publish_screen(short, web::screen::frame(pane.screen()));
+                    web_screen_dirty.remove(short);
+                    web_screen_sent.insert(short.to_string(), frame_now);
+                }
+            }
+        }
         for idx in produced_output {
             let (s, p) = slots[idx];
             // Cancel selection only when child output changes the selected grid rows.
@@ -750,6 +790,20 @@ fn run_dashboard_inner(
         if closed > 0 {
             facts_refresher.publish_owners(seats.iter().map(OwnerInputs::of).collect());
         }
+        // The web server lives exactly as long as a live pane in a seat that allows it.
+        let live_web_panes: usize = seats
+            .iter()
+            .filter(|seat| seat.cfg.dash.web)
+            .map(|seat| {
+                seat.panes
+                    .iter()
+                    .filter(|pane| !matches!(pane.state(), PaneState::Ended(_)))
+                    .count()
+            })
+            .sum();
+        if let Some(text) = web.tick(live_web_panes, Instant::now()) {
+            push_notice(&mut notices, Instant::now(), text);
+        }
 
         // H3: the disk-backed sweep and the nudge-marker claim run at most
         // once per `FACTS_THROTTLE`, not on every tick (the tick rate itself
@@ -917,6 +971,18 @@ fn run_dashboard_inner(
                 .flat_map(|seat| seat.panes.iter().filter_map(Pane::work_group_id))
                 .collect();
             facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
+        }
+        if web.is_hosting() && due(last_web_publish, facts_now, WEB_PUBLISH_EVERY) {
+            last_web_publish = facts_now;
+            web.publish(|| {
+                web::glue::overview_input(
+                    &seats,
+                    active,
+                    &facts_cache,
+                    approvals_hub.as_ref(),
+                    super::state::now_secs(),
+                )
+            });
         }
         let seat = &mut seats[active];
         let cfg = &seat.cfg;
@@ -2413,6 +2479,28 @@ fn run_dashboard_inner(
                                     InputVerdict::Dash(DashAction::NewSeat) => {
                                         overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
                                     }
+                                    InputVerdict::Dash(DashAction::CopyWebUrl) => {
+                                        match web.copy_text() {
+                                            None => push_notice(
+                                                &mut notices,
+                                                Instant::now(),
+                                                "web UI: not running (it starts with the first live pane)"
+                                                    .to_string(),
+                                            ),
+                                            Some(url) => match copy_to_host_clipboard(&url) {
+                                                Ok(()) => push_notice(
+                                                    &mut notices,
+                                                    Instant::now(),
+                                                    "copied the web address (the key stays in the header)"
+                                                        .to_string(),
+                                                ),
+                                                Err(e) => push_error(
+                                                    &mut errors,
+                                                    format!("clipboard: web address not copied: {e}"),
+                                                ),
+                                            },
+                                        }
+                                    }
                                     InputVerdict::Dash(DashAction::GotoSeat(index)) => {
                                         pending_seat_op = Some(seats::SeatOp::Switch(index));
                                     }
@@ -3089,6 +3177,7 @@ fn run_dashboard_inner(
             .as_ref()
             .map_or(0, super::approvals::Hub::count);
         facts.seats = seat_chips;
+        facts.web = web.header_label();
         // Build the focused pane's footer from this tick's cached sidebar row (#209).
         facts.tip = first_run_tip.then(|| ui::FIRST_RUN_TIP.as_str());
         facts.hints.alive = rows

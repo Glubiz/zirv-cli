@@ -48,6 +48,7 @@ pub enum ActionId {
     Spawn,
     NewSeat,
     SwitchSeat,
+    WebUrl,
     Memory,
     Errors,
     Zoom,
@@ -556,6 +557,16 @@ pub static ACTIONS: &[ActionDescriptor] = &[
         ],
     },
     ActionDescriptor {
+        id: ActionId::WebUrl,
+        chord: "^A U",
+        label: "web address",
+        description: "copy the web UI address (the key stays in the header)",
+        section: ActionSection::Dashboard,
+        availability: always,
+        menu: None,
+        checks: &[(ch('U'), DashAction::CopyWebUrl)],
+    },
+    ActionDescriptor {
         id: ActionId::Memory,
         chord: "^A M",
         label: "memory",
@@ -972,6 +983,7 @@ mod tests {
         new_seat: bool,
         next_seat: bool,
         prev_seat: bool,
+        copy_web_url: bool,
         nudge: bool,
         mail: bool,
         memory: bool,
@@ -1028,6 +1040,7 @@ mod tests {
                     DashAction::NewSeat => cov.new_seat = true,
                     DashAction::NextSeat => cov.next_seat = true,
                     DashAction::PrevSeat => cov.prev_seat = true,
+                    DashAction::CopyWebUrl => cov.copy_web_url = true,
                     DashAction::Nudge => cov.nudge = true,
                     DashAction::Mail => cov.mail = true,
                     DashAction::Memory => cov.memory = true,
@@ -1058,6 +1071,7 @@ mod tests {
                 && cov.new_seat
                 && cov.next_seat
                 && cov.prev_seat
+                && cov.copy_web_url
                 && cov.nudge
                 && cov.mail
                 && cov.memory

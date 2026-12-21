@@ -60,7 +60,7 @@ fn first_line(text: &str) -> String {
 
 /// A brief sent by a teammate arrives wrapped in a `<teammate-message ...>` tag, whose first line
 /// is attributes rather than the ask.
-fn brief_body(text: &str) -> &str {
+pub(in crate::commands::ctx::dash) fn brief_body(text: &str) -> &str {
     let text = text.trim_start();
     if !text.starts_with("<teammate-message") {
         return text;
@@ -114,7 +114,7 @@ fn tail(path: &str, n: usize) -> String {
 }
 
 /// `text` with every absolute path in it shortened by `short_path`.
-fn shorten_paths(text: &str, cwd: &str) -> String {
+pub(in crate::commands::ctx::dash) fn shorten_paths(text: &str, cwd: &str) -> String {
     let word = |w: &str| match w.starts_with('/') && w[1..].contains('/') {
         true => short_path(w, cwd),
         false => w.to_string(),
@@ -126,7 +126,7 @@ fn shorten_paths(text: &str, cwd: &str) -> String {
 }
 
 /// `Name(primary arg)` for a tool call; never the raw input JSON.
-fn tool_summary(name: &str, input: &Value, cwd: &str) -> String {
+pub(in crate::commands::ctx::dash) fn tool_summary(name: &str, input: &Value, cwd: &str) -> String {
     let field = |key: &str| input.get(key).and_then(Value::as_str);
     let primary = match name {
         "Bash" => field("command"),
@@ -176,7 +176,7 @@ fn tool_summary(name: &str, input: &Value, cwd: &str) -> String {
     }
 }
 
-fn block_text(value: &Value) -> String {
+pub(in crate::commands::ctx::dash) fn block_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks

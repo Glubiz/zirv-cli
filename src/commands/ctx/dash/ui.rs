@@ -73,6 +73,8 @@ pub struct HeaderFacts {
     pub tip: Option<&'static str>,
     /// One chip per seat, drawn only while the dashboard hosts two or more.
     pub seats: Vec<SeatChip>,
+    /// The web UI segment: the address, and the access key only on the dashboard that hosts it.
+    pub web: Option<String>,
 }
 
 /// One seat's chip in the header when the dashboard hosts two or more.
@@ -121,6 +123,35 @@ fn header_counts(facts: &HeaderFacts) -> Vec<(String, Style)> {
         ));
     }
     counts
+}
+
+/// The web segment (address, and the key on the hosting dashboard), only when it fits whole
+/// beside the unclipped chips: a partly drawn key is unreadable, so it is dropped instead and
+/// `^A U` still copies the address.
+fn web_segment(facts: &HeaderFacts, cols: usize) -> Option<String> {
+    let web = facts.web.as_ref()?;
+    let counts: usize = header_counts(facts)
+        .iter()
+        .map(|(text, _)| 3 + style::display_width(text))
+        .sum();
+    let chips: usize = if facts.seats.len() >= 2 {
+        1 + facts
+            .seats
+            .iter()
+            .enumerate()
+            .map(|(i, c)| chip_overhead(i, c) + style::display_width(&c.label))
+            .sum::<usize>()
+    } else {
+        0
+    };
+    let needed = CHIP_START
+        + chips
+        + counts
+        + 3
+        + style::display_width(web)
+        + header_hints_width(facts)
+        + GAP_BEFORE_HINTS;
+    (needed <= cols).then(|| web.clone())
 }
 
 /// The columns the seat chips may take: what is left of the row after the mark, the counts and
@@ -1300,7 +1331,11 @@ fn header_layout(facts: &HeaderFacts, area: Rect) -> (Vec<Span<'static>>, Vec<(R
             seat_chip_budget(facts, cols),
         )));
     }
-    for (text, style) in header_counts(facts) {
+    let mut counts = header_counts(facts);
+    if let Some(web) = web_segment(facts, cols) {
+        counts.push((web, Style::default().fg(Color::Cyan)));
+    }
+    for (text, style) in counts {
         left.push((" \u{b7} ".to_string(), style::tui::muted()));
         left.push((text, style));
     }
@@ -5503,6 +5538,7 @@ mod tests {
             notice: None,
             tip: None,
             seats: Vec::new(),
+            web: None,
         }
     }
 

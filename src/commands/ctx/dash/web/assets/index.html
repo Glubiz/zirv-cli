@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>zirv</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="brand"><span class="mark" aria-hidden="true"></span><strong>zirv</strong><span class="addr mono" id="addr"></span></div>
+  <nav aria-label="Main"><a href="#/" id="nav-sessions">Sessions</a></nav>
+  <div class="top-end"><span class="badge badge-warn" id="needs-badge" hidden></span><span class="conn" id="conn" role="status"></span></div>
+</header>
+<main id="main" tabindex="-1">
+  <p class="muted" id="boot">Loading</p>
+</main>
+<div class="sr-only" id="live" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

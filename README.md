@@ -660,6 +660,55 @@ confirmation. Only the dashboard's own keyboard loop opens a seat: a request
 dropped into any spawn channel can only ever add a pane to the seat that owns the
 channel, never a seat.
 
+##### Web UI
+
+While a dashboard has a live pane, it also serves a local web page on
+`http://127.0.0.1:7676/` (`dash.web_port`): a read-only view of **every session
+on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap`
+and headless sessions from the registry) with state, workflow progress, the
+current activity, the owner and the chat transcript (Claude and Codex, redacted,
+tool calls summarised). Panes of the hosting dashboard also get a live screen;
+foreign sessions never do. Nothing in the page can send input, approve or stop
+anything: answer in the terminal. Held approvals are listed so you can see them.
+
+- **Lifecycle.** The server starts with the first live pane and stops, releasing
+  the port, with the last (or when the dashboard exits). The port is the lock: a
+  second dashboard retries the bind about once a second, shows `hosted by another
+  dashboard` and takes over when the host stops (the page then asks for the new key).
+  A web failure is a dashboard notice, never a reason to stop the dashboard.
+- **Access key.** The hosting dashboard mints a typeable key in memory (15 symbols
+  without 0/O/1/I/L, about 74 bits, shown as `ABCDE-FGHJK-MNPQR`) and shows it only in
+  its own header. The page asks for it, keeps it in `sessionStorage` and sends it as
+  `Authorization: Bearer`; the event streams, which cannot set a header, pass it as
+  `?k=`. It is never put in a link, the clipboard (`^A U` copies the address only),
+  a cookie (no `Set-Cookie` is ever sent), a file, argv, a log or `zirv ctx status`. It exists only in the hosting dashboard's memory
+  and is served only on loopback. Comparison is constant time; after ten failed keys
+  in a minute every request answers 429.
+- **Self-check.** A dashboard binds the port and shows a key only if none of its
+  ancestors is an agent edge (a process that is not a zirv executable but whose
+  parent is one: an agent, hook or MCP child of a supervisor). A dashboard started
+  by an agent stays a follower: it never binds and never shows a key. A registry
+  pid can only refuse here, never grant. Ancestry is read with `proc_pidpath` on
+  macOS, `/proc` on Linux and the Toolhelp snapshot plus `QueryFullProcessImageNameW`
+  on Windows (the Windows reader compiles but is not run in CI).
+- **Requests.** Every request must carry `Host: 127.0.0.1:<port>` or
+  `localhost:<port>` (DNS rebinding); `/api/*` needs the key; a non-`GET` request needs
+  a matching `Origin` and is refused with 405 anyway in this version; `OPTIONS` is
+  405 and no CORS header is ever sent. Heads over 16 KiB, bodies over 64 KiB and
+  more than 32 connections or 8 streams are refused. Pages are served with
+  `Content-Security-Policy: default-src 'self'`, `nosniff`, `no-referrer` and
+  `no-store`; the page is vanilla JavaScript that only ever sets `textContent`.
+- **Endpoints.** `GET /api/overview`, `GET /api/session/<short>`,
+  `GET /api/session/<short>/chat?before=<offset>`, and the streams
+  `GET /api/events` (overview on change) and `GET /api/session/<short>/screen`
+  (this dashboard's own panes only).
+
+`[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
+set `web = false` for its own seat, never `true`, and a seat that turned it off does
+not count toward starting the server. `[dash] web_port` is operator-only
+(`ZIRV_CTX_DASH_WEB_PORT`). `zirv ctx status` prints a `web:` line with the address
+and the hosting pid, never the key.
+
 `Ctrl+A t` (also in the palette and the help overlay) swaps the dashboard for
 the **orchestrator dashboard** (issues #833, #843) and back. The classic
 dashboard stays the default view and panes keep running and receiving output
@@ -891,6 +940,8 @@ max_panes = 9                 # ZIRV_CTX_DASH_MAX_PANES
 mouse = true                  # ZIRV_CTX_DASH_MOUSE
 idle_quiet_ms = 10000          # ZIRV_CTX_DASH_IDLE_QUIET_MS -- repo-settable
 motion = "full"                # ZIRV_CTX_DASH_MOTION -- "full" | "reduced", repo-settable
+web = true                     # ZIRV_CTX_DASH_WEB -- a repo may only turn it off
+web_port = 7676                # ZIRV_CTX_DASH_WEB_PORT -- operator-only
 ```
 
 ### Harness proxy
@@ -5938,7 +5989,7 @@ enough to change what zirv executes. `<repo>/.zirv/ctx.toml` may not set
 `optimize.model`, `improve.auto_apply_private`, `improve.auto_run`, `improve.auto_run_every_sessions`, `improve.auto_run_cooldown_secs`, `improve.papercut_threshold`, `improve.max_model_targets`, `improve.max_auto_apply_per_run`, `improve.upstream_reports`, `sandbox.enabled`, `prompt.enabled`, `prompt.repo_layer`,
 `prompt.max_repo_bytes`, `prompt.harnesses`, `prompt.codex_orchestrator`, `prompt.skill_index_repo_filter`, `prompt.verbosity`, `chat.claude_permission_mode`, `mail.enabled`,
 `mail.max_delivered_bytes`, `mail.mid_turn`, `pr_watch.auto_register`, `pr_watch.interval_secs`, `pr_watch.no_checks_minutes`, `pr_watch.max_wakes` (a repo may set `pr_watch.enabled = false`, never true), any `supervisor.*` key, `chrome.events`, any `memory.*` key, any
-`dash.*` key, any `pace.*` key, any `price.*` key, any `models.*` key, any `proxy.*` key, any `jev.*` key, any `headless.*` key, `review`, `worker.claude`,
+`dash.*` key (a repo may set `dash.web = false`, never true), any `pace.*` key, any `price.*` key, any `models.*` key, any `proxy.*` key, any `jev.*` key, any `headless.*` key, `review`, `worker.claude`,
 `worker.codex`, `worker.codex_effort`, `worker.default_depth`, `worker.default_read_only`,
 `worker.bootstrap_timeout_secs`,
 `handover`, `obfuscate.mode`, `obfuscate.entropy`, `obfuscate.prompt`,
@@ -6087,6 +6138,7 @@ therefore has nothing to narrow here, and nothing to widen either.
 | `dash.max_panes` | `ZIRV_CTX_DASH_MAX_PANES` |
 | `dash.mouse` | `ZIRV_CTX_DASH_MOUSE` |
 | `dash.workdir_roots` | `ZIRV_CTX_DASH_WORKDIR_ROOTS` |
+| `dash.web_port` | `ZIRV_CTX_DASH_WEB_PORT` |
 | `supervise.max_heavy_workers` | `ZIRV_CTX_SUPERVISE_MAX_HEAVY_WORKERS` (deprecated alias for `max_heavy_operations`) |
 | `supervise.max_heavy_operations` | `ZIRV_CTX_SUPERVISE_MAX_HEAVY_OPERATIONS` |
 | `supervise.max_writers` | `ZIRV_CTX_SUPERVISE_MAX_WRITERS` |

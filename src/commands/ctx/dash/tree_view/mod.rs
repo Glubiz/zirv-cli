@@ -30,7 +30,7 @@ mod model;
 mod orch;
 mod plan;
 mod scene;
-mod subagent_view;
+pub(in crate::commands::ctx::dash) mod subagent_view;
 mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};

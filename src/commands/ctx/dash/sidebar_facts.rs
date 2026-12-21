@@ -586,6 +586,7 @@ pub(super) fn assemble_header_facts(
         // The event loop supplies action availability because it depends on current selection (#354).
         tip: None,
         seats: Vec::new(),
+        web: None,
     }
 }
 
@@ -963,6 +964,9 @@ pub(super) const FACTS_THROTTLE: Duration = Duration::from_secs(1);
 
 /// A 24h JEV rollup needs a slower cadence than [`FACTS_THROTTLE`].
 pub(super) const JEV_THROTTLE: Duration = Duration::from_secs(10);
+/// How often the web UI gets fresh overview inputs, and the least gap between two screen frames.
+pub(super) const WEB_PUBLISH_EVERY: Duration = Duration::from_secs(1);
+pub(super) const WEB_SCREEN_EVERY: Duration = Duration::from_millis(100);
 
 /// Keep sidebar JEV usage to 24h; the CLI status window is seven days.
 pub(super) const JEV_SECTION_WINDOW_SECS: u64 = 24 * 60 * 60;

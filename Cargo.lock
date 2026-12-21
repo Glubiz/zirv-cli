@@ -3132,6 +3132,7 @@ dependencies = [
  "dirs",
  "flate2",
  "hashbrown",
+ "httparse",
  "libc",
  "portable-pty",
  "ratatui",

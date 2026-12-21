@@ -389,7 +389,7 @@ pub(crate) fn kill_tree(pid: u32) -> bool {
 /// fixture's `sleep 1` loop can outlive a kill by up to a second. The
 /// kill-on-close job ([`JobGuard`]) is the backstop for those.
 #[cfg(windows)]
-mod native_tree {
+pub(super) mod native_tree {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
@@ -416,7 +416,7 @@ mod native_tree {
 
     /// `(pid, parent pid)` for every process in one snapshot, or `None` when
     /// no snapshot could be taken at all.
-    pub(super) fn parent_links() -> Option<Vec<(u32, u32)>> {
+    pub(in crate::commands::ctx) fn parent_links() -> Option<Vec<(u32, u32)>> {
         // SAFETY: the snapshot handle is checked before use and closed on the
         // only exit past that check; `entry` is a plain `#[repr(C)]` POD whose
         // `dwSize` is set before the first call, as the API requires.
@@ -435,6 +435,43 @@ mod native_tree {
             }
             CloseHandle(snapshot);
             (!links.is_empty()).then_some(links)
+        }
+    }
+
+    /// The creation time (100ns ticks) of `pid`, or `None` when it cannot be opened.
+    pub(in crate::commands::ctx) fn created(pid: u32) -> Option<u64> {
+        // SAFETY: the handle is checked for null and closed before returning; the FILETIMEs are live locals.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut times: [FILETIME; 4] = std::mem::zeroed();
+            let [created, exited, kernel, user] = &mut times;
+            let ok = GetProcessTimes(handle, created, exited, kernel, user) != 0;
+            CloseHandle(handle);
+            ok.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+        }
+    }
+
+    /// The full image path of `pid`, or `None` when it cannot be opened or read.
+    pub(in crate::commands::ctx) fn image_path(pid: u32) -> Option<String> {
+        use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+        // SAFETY: the handle is checked for null and closed before returning; `buf` outlives the call and `len` carries its capacity.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 32_768];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(handle);
+            if !ok {
+                return None;
+            }
+            let used = usize::try_from(len).ok()?;
+            Some(String::from_utf16_lossy(buf.get(..used)?))
         }
     }
 

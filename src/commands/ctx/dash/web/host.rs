@@ -1,0 +1,516 @@
+//! The web host's lifecycle inside one dashboard: it serves while the dashboard has a live pane
+//! whose seat allows the web UI, and releases the port the moment the last such pane ends. The
+//! loopback port is the lock between dashboards; a dashboard that fails the ancestry self-check
+//! never binds it and never learns a key.
+use std::io::ErrorKind;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::auth::Auth;
+use super::bridge::Bridge;
+use super::server::{Server, Shared};
+use super::view::OverviewInput;
+use super::{StateDir, endpoint_path};
+
+/// A follower retries the bind this often, so it takes over about a second after the host stops.
+const RETRY: Duration = Duration::from_secs(1);
+
+enum Mode {
+    Off,
+    Hosting {
+        server: Server,
+        shared: Arc<Shared>,
+    },
+    /// Another dashboard holds the port; this one only retries the bind.
+    Following,
+    /// The ancestry self-check failed: this dashboard never binds and never shows a key.
+    Tainted,
+    Failed(String),
+}
+
+pub(in crate::commands::ctx::dash) struct WebHost {
+    port: u16,
+    state: StateDir,
+    self_check: Box<dyn Fn() -> bool>,
+    verdict: Option<bool>,
+    mode: Mode,
+    last_try: Option<Instant>,
+}
+
+impl WebHost {
+    pub(in crate::commands::ctx::dash) fn live(port: u16, state: StateDir) -> Self {
+        Self::new(
+            port,
+            state,
+            Box::new(crate::commands::ctx::proc_tree::passes_self_check),
+        )
+    }
+
+    fn new(port: u16, state: StateDir, self_check: Box<dyn Fn() -> bool>) -> Self {
+        Self {
+            port,
+            state,
+            self_check,
+            verdict: None,
+            mode: Mode::Off,
+            last_try: None,
+        }
+    }
+
+    /// Starts, keeps or stops the server for `live_web_panes` (live panes whose seat allows the
+    /// web UI). Returns a one-line notice when something worth telling the operator changed.
+    pub(in crate::commands::ctx::dash) fn tick(
+        &mut self,
+        live_web_panes: usize,
+        now: Instant,
+    ) -> Option<String> {
+        if live_web_panes == 0 {
+            if matches!(self.mode, Mode::Off) {
+                return None;
+            }
+            self.release();
+            self.mode = Mode::Off;
+            self.last_try = None;
+            return None;
+        }
+        if let Mode::Hosting { server, .. } = &self.mode {
+            if server.is_running() {
+                return None;
+            }
+            self.release();
+            self.mode = Mode::Failed("the web server stopped unexpectedly".to_string());
+            return Some("web UI: the server stopped unexpectedly; retrying".to_string());
+        }
+        if matches!(self.mode, Mode::Tainted) {
+            return None;
+        }
+        if self
+            .last_try
+            .is_some_and(|at| now.saturating_duration_since(at) < RETRY)
+        {
+            return None;
+        }
+        self.last_try = Some(now);
+        let passes = match self.verdict {
+            Some(passes) => passes,
+            None => {
+                let passes = (self.self_check)();
+                self.verdict = Some(passes);
+                passes
+            }
+        };
+        if !passes {
+            self.mode = Mode::Tainted;
+            return Some(
+                "web UI: not hosted here (this dashboard runs under an agent, so it shows no key)"
+                    .to_string(),
+            );
+        }
+        let was_following = matches!(self.mode, Mode::Following);
+        match TcpListener::bind(("127.0.0.1", self.port)) {
+            Ok(listener) => match self.host(listener) {
+                Ok(()) => Some(if was_following {
+                    "web UI: took over hosting; reopen the page and enter the key".to_string()
+                } else {
+                    format!("web UI: http://127.0.0.1:{} (key in the header)", self.port)
+                }),
+                Err(reason) => self.fail(reason),
+            },
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                self.mode = Mode::Following;
+                None
+            }
+            Err(e) => self.fail(format!("cannot listen on 127.0.0.1:{}: {e}", self.port)),
+        }
+    }
+
+    fn fail(&mut self, reason: String) -> Option<String> {
+        let changed = !matches!(&self.mode, Mode::Failed(old) if *old == reason);
+        self.mode = Mode::Failed(reason.clone());
+        changed.then(|| format!("web UI: {reason}"))
+    }
+
+    fn host(&mut self, listener: TcpListener) -> Result<(), String> {
+        let shared = Arc::new(Shared::new(
+            Arc::new(Bridge::default()),
+            Auth::mint(),
+            self.port,
+            self.state.clone(),
+        ));
+        let server = Server::start(listener, Arc::clone(&shared))
+            .map_err(|e| format!("cannot start the server: {e}"))?;
+        super::glue::spawn_builder(Arc::clone(&shared.bridge), self.state.clone());
+        self.write_endpoint();
+        self.mode = Mode::Hosting { server, shared };
+        Ok(())
+    }
+
+    /// Display-only `{pid, port}`; never the key, never authority.
+    fn write_endpoint(&self) {
+        let path = endpoint_path(&self.state);
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let body = serde_json::json!({ "pid": std::process::id(), "port": self.port }).to_string();
+        let _ = std::fs::create_dir_all(dir);
+        let _ = write_private(&path, body.as_bytes());
+    }
+
+    /// Stops serving and releases the port; removes the endpoint record only if it is ours.
+    fn release(&mut self) {
+        if let Mode::Hosting { .. } = self.mode {
+            self.mode = Mode::Off;
+            let path = endpoint_path(&self.state);
+            let ours = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64))
+                == Some(u64::from(std::process::id()));
+            if ours {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn bridge(&self) -> Option<&Arc<Bridge>> {
+        match &self.mode {
+            Mode::Hosting { shared, .. } => Some(&shared.bridge),
+            _ => None,
+        }
+    }
+
+    /// Hands the loop's latest overview inputs to the server; a no-op unless hosting.
+    pub(in crate::commands::ctx::dash) fn publish(&self, input: impl FnOnce() -> OverviewInput) {
+        if let Some(bridge) = self.bridge() {
+            bridge.publish_input(input());
+        }
+    }
+
+    /// The panes a browser is watching right now: the only screens worth serialising.
+    pub(in crate::commands::ctx::dash) fn watched(&self, now: Instant) -> Vec<String> {
+        self.bridge().map(|b| b.watched(now)).unwrap_or_default()
+    }
+
+    pub(in crate::commands::ctx::dash) fn publish_screen(&self, short: &str, frame: String) {
+        if let Some(bridge) = self.bridge() {
+            bridge.publish_screen(short, frame);
+        }
+    }
+
+    /// The page address, with no key in it. A follower names the host's address; a tainted
+    /// dashboard only does so while a record shows a live host.
+    pub(in crate::commands::ctx::dash) fn url(&self) -> Option<String> {
+        let url = format!("http://127.0.0.1:{}/", self.port);
+        match self.mode {
+            Mode::Hosting { .. } | Mode::Following => Some(url),
+            Mode::Tainted => super::status_line(&self.state).map(|_| url),
+            Mode::Off | Mode::Failed(_) => None,
+        }
+    }
+
+    /// What `^A U` puts on the clipboard: the address alone. The clipboard is readable by every
+    /// process of this user, so it never carries the key.
+    pub(in crate::commands::ctx::dash) fn copy_text(&self) -> Option<String> {
+        self.url()
+    }
+
+    /// The header segment: the key only while this dashboard hosts.
+    pub(in crate::commands::ctx::dash) fn header_label(&self) -> Option<String> {
+        match &self.mode {
+            Mode::Hosting { shared, .. } => {
+                Some(format!("web :{} key {}", self.port, shared.auth.display()))
+            }
+            Mode::Following => Some(format!("web :{} (hosted by another dashboard)", self.port)),
+            Mode::Tainted => self
+                .url()
+                .map(|_| format!("web :{} (read-only here)", self.port)),
+            Mode::Off | Mode::Failed(_) => None,
+        }
+    }
+
+    pub(in crate::commands::ctx::dash) fn is_hosting(&self) -> bool {
+        matches!(self.mode, Mode::Hosting { .. })
+    }
+
+    #[cfg(test)]
+    fn key_for_test(&self) -> Option<String> {
+        match &self.mode {
+            Mode::Hosting { shared, .. } => Some(shared.auth.display()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    fn host(port: u16, state: &StateDir, passes: bool) -> WebHost {
+        WebHost::new(port, state.clone(), Box::new(move || passes))
+    }
+
+    fn state() -> (tempfile::TempDir, StateDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(dir.path().to_path_buf());
+        (dir, state)
+    }
+
+    #[test]
+    fn web_host_starts_with_the_first_live_pane_and_stops_with_the_last() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut web = host(port, &state, true);
+        let t0 = Instant::now();
+        assert!(web.tick(0, t0).is_none());
+        assert!(!web.is_hosting(), "no live pane, no server");
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "port untouched"
+        );
+
+        let notice = web.tick(1, t0);
+        assert!(web.is_hosting());
+        let key = web.key_for_test().expect("key");
+        assert!(notice.is_some_and(|n| n.contains(&port.to_string()) && !n.contains(&key)));
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the port is held"
+        );
+        assert!(endpoint_path(&state).exists());
+
+        assert!(web.tick(2, t0).is_none(), "more panes change nothing");
+        assert!(web.is_hosting());
+
+        web.tick(0, t0);
+        assert!(!web.is_hosting());
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the last pane ending frees the port"
+        );
+        assert!(
+            !endpoint_path(&state).exists(),
+            "the record goes with the host"
+        );
+    }
+
+    #[test]
+    fn a_follower_never_binds_while_the_host_listens_and_takes_over_after_it_stops() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut first = host(port, &state, true);
+        let mut second = host(port, &state, true);
+        let t0 = Instant::now();
+        first.tick(1, t0);
+        assert!(first.is_hosting());
+
+        second.tick(1, t0);
+        assert!(!second.is_hosting(), "the port is the lock");
+        assert!(second.header_label().is_some_and(|l| !l.contains("key")));
+        assert!(second.key_for_test().is_none());
+        assert!(
+            second.url().is_some(),
+            "a follower still names the read-only address"
+        );
+
+        first.tick(0, t0);
+        assert!(!second.is_hosting(), "not before its retry is due");
+        second.tick(1, t0 + Duration::from_millis(100));
+        assert!(!second.is_hosting(), "retries about once a second");
+        let notice = second.tick(1, t0 + RETRY + Duration::from_millis(100));
+        assert!(second.is_hosting(), "takes over once the host stopped");
+        assert!(notice.is_some_and(|n| n.contains("took over")));
+    }
+
+    #[test]
+    fn a_tainted_dashboard_never_binds_the_web_port() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut web = host(port, &state, false);
+        let t0 = Instant::now();
+        let notice = web.tick(1, t0);
+        assert!(!web.is_hosting());
+        assert!(notice.is_some_and(|n| n.contains("not hosted here")));
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "it never bound"
+        );
+        for step in 1..5 {
+            web.tick(1, t0 + RETRY * step);
+        }
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "and never retries"
+        );
+        assert!(web.bridge().is_none());
+    }
+
+    #[test]
+    fn the_key_is_never_displayed_by_a_supervisor_that_fails_its_self_check() {
+        let (_dir, state) = state();
+        let port = free_port();
+        // A real host elsewhere holds the port and has a key.
+        let mut real = host(port, &state, true);
+        real.tick(1, Instant::now());
+        let key = real.key_for_test().expect("host key");
+        for label in [host(port, &state, false).header_label(), {
+            let mut tainted = host(port, &state, false);
+            tainted.tick(1, Instant::now());
+            tainted.header_label()
+        }] {
+            let shown = label.unwrap_or_default();
+            assert!(!shown.contains(&key), "{shown}");
+            assert!(!shown.contains("key "), "{shown}");
+        }
+        assert!(real.header_label().is_some_and(|l| l.contains(&key)));
+    }
+
+    #[test]
+    fn the_host_key_is_never_written_under_the_state_dir() {
+        let (dir, state) = state();
+        let port = free_port();
+        let mut web = host(port, &state, true);
+        web.tick(1, Instant::now());
+        let key = web.key_for_test().expect("key");
+        let plain = key.replace('-', "");
+        let mut files = 0;
+        let mut stack = vec![dir.path().to_path_buf()];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).expect("dir").flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                files += 1;
+                let text = String::from_utf8_lossy(&std::fs::read(&p).expect("read")).into_owned();
+                assert!(
+                    !text.contains(&key) && !text.contains(&plain),
+                    "{}",
+                    p.display()
+                );
+            }
+        }
+        assert!(files >= 1, "the endpoint record exists and was scanned");
+        let endpoint = std::fs::read_to_string(endpoint_path(&state)).expect("endpoint");
+        assert!(endpoint.contains(&port.to_string()));
+    }
+
+    #[test]
+    fn status_shows_the_web_url_without_the_key() {
+        let (_dir, state) = state();
+        assert!(
+            super::super::status_line(&state).is_none(),
+            "no host, no line"
+        );
+        let port = free_port();
+        let mut web = host(port, &state, true);
+        web.tick(1, Instant::now());
+        let key = web.key_for_test().expect("key");
+        let line = super::super::status_line(&state).expect("a line while hosting");
+        assert!(line.contains(&format!("http://127.0.0.1:{port}")), "{line}");
+        assert!(
+            !line.contains(&key) && !line.contains(&key.replace('-', "")),
+            "{line}"
+        );
+        web.tick(0, Instant::now());
+        assert!(super::super::status_line(&state).is_none());
+    }
+
+    #[test]
+    fn ctrl_a_u_copies_no_secret() {
+        let (_dir, state) = state();
+        let mut web = host(free_port(), &state, true);
+        assert!(web.copy_text().is_none(), "nothing to copy while off");
+        web.tick(1, Instant::now());
+        let key = web.key_for_test().expect("key");
+        let copied = web.copy_text().expect("an address");
+        assert_eq!(copied, format!("http://127.0.0.1:{}/", web.port));
+        assert!(!copied.contains(&key) && !copied.contains(&key.replace('-', "")));
+        assert!(
+            !copied.contains('#') && !copied.contains('?'),
+            "no fragment or query"
+        );
+    }
+
+    #[test]
+    fn a_hosted_dashboard_serves_the_published_overview_and_frees_the_port() {
+        use std::io::{Read, Write};
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut web = host(port, &state, true);
+        web.tick(1, Instant::now());
+        let key = web.key_for_test().expect("key");
+        web.publish(|| OverviewInput {
+            host_pid: std::process::id(),
+            now: 5,
+            seats: vec![super::super::view::SeatIn {
+                key: "orch0001".to_string(),
+                name: "demo".to_string(),
+                agent: "claude".to_string(),
+                active: true,
+                panes: Vec::new(),
+            }],
+            ..OverviewInput::default()
+        });
+        let ask = |auth: &str| {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream
+                .write_all(
+                    format!("GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}\r\n")
+                        .as_bytes(),
+                )
+                .expect("write");
+            let mut out = String::new();
+            let _ = stream.read_to_string(&mut out);
+            out
+        };
+        assert!(ask("").starts_with("HTTP/1.1 401"), "no key, no data");
+        let bearer = format!("Authorization: Bearer {key}\r\n");
+        let mut answer = String::new();
+        for _ in 0..100 {
+            answer = ask(&bearer);
+            if answer.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("\"name\":\"demo\""), "{answer}");
+        web.tick(0, Instant::now());
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the port is free once the host stops"
+        );
+    }
+
+    #[test]
+    fn a_pane_less_dashboard_is_off_and_names_no_url() {
+        let (_dir, state) = state();
+        let web = host(free_port(), &state, true);
+        assert!(web.url().is_none() && web.header_label().is_none());
+    }
+}
