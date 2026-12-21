@@ -175,9 +175,31 @@ pub(super) fn collect_facts_snapshot(
     let FactsInputs { state, cfg } = inputs;
     let registry = sessions::list_with_retention(state, cfg.dash.roster_max_age_secs);
     let pid = std::process::id();
+    // This dashboard's own records, each assigned to the first seat whose repo family holds its
+    // cwd, or to the first seat when none does (the single-seat behaviour). One git lookup per
+    // distinct path, not per record per seat.
+    let mut git_family: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut family = |path: &Path| {
+        git_family
+            .entry(path.to_path_buf())
+            .or_insert_with(|| adapters::git_common_dir(path))
+            .clone()
+    };
+    let mut assigned: Vec<usize> = Vec::with_capacity(registry.len());
+    for (record, _) in &registry {
+        let home = owners.iter().position(|owner| {
+            super::spawn_policy::same_directory(&record.repo, &owner.repo)
+                || matches!(
+                    (family(&record.repo), family(&owner.repo)),
+                    (Some(a), Some(b)) if a == b
+                )
+        });
+        assigned.push(home.unwrap_or(0));
+    }
     let owners = owners
         .iter()
-        .map(|owner| {
+        .enumerate()
+        .map(|(index, owner)| {
             let slug = super::state::repo_slug(&owner.repo);
             let snapshot = OwnerSnapshot {
                 mail: mail::unread_counts(
@@ -190,11 +212,9 @@ pub(super) fn collect_facts_snapshot(
                 memory_count: memory::list(state, &slug).map(|v| v.len()).unwrap_or(0),
                 registry: registry
                     .iter()
-                    .filter(|(record, _)| {
-                        record.owner_pid == Some(pid)
-                            && accepted_spawn_cwd(&record.repo, &owner.repo).is_some()
-                    })
-                    .cloned()
+                    .zip(&assigned)
+                    .filter(|((record, _), home)| record.owner_pid == Some(pid) && **home == index)
+                    .map(|(row, _)| row.clone())
                     .collect(),
             };
             (owner.short.clone(), snapshot)
@@ -481,11 +501,16 @@ impl FactsCache {
     /// property that matters here is stated in one place: a tick that finds
     /// nothing waiting keeps the facts it already had, at whatever age they
     /// are, rather than blanking the sidebar while the refresher catches up.
-    pub(super) fn apply_snapshot(&mut self, latest: Option<FactsSnapshot>) -> bool {
+    pub(super) fn apply_snapshot(
+        &mut self,
+        latest: Option<FactsSnapshot>,
+        is_open: impl Fn(&str) -> bool,
+    ) -> bool {
         let Some(snapshot) = latest else {
             return false;
         };
-        for (key, owned) in snapshot.owners {
+        // A snapshot can predate a seat closing; its entry must not come back.
+        for (key, owned) in snapshot.owners.into_iter().filter(|(key, _)| is_open(key)) {
             let facts = self.disk.owners.entry(key).or_default();
             facts.mail = owned.mail;
             facts.memory_count = owned.memory_count;
@@ -508,7 +533,9 @@ impl FactsCache {
     where
         F: FnOnce() -> Option<FactsSnapshot>,
     {
-        let swapped = self.apply_snapshot(take_snapshot());
+        let swapped = self.apply_snapshot(take_snapshot(), |key| {
+            seats.iter().any(|seat| seat.owner.session_short == key)
+        });
         if !due(self.last_refresh, now, FACTS_THROTTLE) {
             return swapped;
         }
@@ -564,6 +591,8 @@ impl FactsCache {
         // seat's own identity, never `panes.first()`'s). A closed seat drops out.
         self.disk
             .owners
+            .retain(|key, _| seats.iter().any(|seat| seat.owner.session_short == key));
+        self.spend_keys
             .retain(|key, _| seats.iter().any(|seat| seat.owner.session_short == key));
         for seat in seats {
             let FactsOwner {
@@ -1036,7 +1065,7 @@ mod tests {
             },
         );
         assert!(
-            !cache.apply_snapshot(refresher.take_latest(Instant::now())),
+            !cache.apply_snapshot(refresher.take_latest(Instant::now()), |_| true),
             "a refresher mid-cycle has published nothing to swap in"
         );
         assert_eq!(
@@ -1047,7 +1076,7 @@ mod tests {
 
         release.store(true, Ordering::Relaxed);
         publisher.join().expect("the publisher finishes");
-        assert!(cache.apply_snapshot(refresher.take_latest(Instant::now())));
+        assert!(cache.apply_snapshot(refresher.take_latest(Instant::now()), |_| true));
         assert_eq!(
             owned(&cache),
             Some((Some((3, 0)), 7)),
@@ -1285,6 +1314,88 @@ mod tests {
             guards,
             shorts,
         }
+    }
+
+    #[test]
+    fn a_record_in_no_seats_repo_family_goes_to_the_first_seat() {
+        let seats = two_seats();
+        let elsewhere = seats._tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir");
+        let stray = sessions::Record::new(
+            "5c0d0c01-4444-4222-8333-555555555555",
+            "claude",
+            &elsewhere,
+            sessions::Verb::Chat,
+        );
+        let stray_short = stray.short.clone();
+        let _guard = sessions::SessionGuard::register(&seats.state, stray);
+
+        let snapshot = collect_facts_snapshot(
+            &FactsInputs {
+                state: seats.state.clone(),
+                cfg: CtxConfig::default(),
+            },
+            &seats.owners,
+            &[],
+        );
+
+        let holds = |key: &str, short: &str| {
+            snapshot.owners[key]
+                .registry
+                .iter()
+                .any(|(record, _)| record.short == short)
+        };
+        assert!(
+            holds("seat000a", &stray_short),
+            "single-seat parity: shown on the first seat"
+        );
+        assert!(!holds("seat000b", &stray_short));
+        assert!(
+            holds("seat000b", &seats.shorts.1),
+            "a matching record still goes to its own seat"
+        );
+        assert!(!holds("seat000a", &seats.shorts.1));
+    }
+
+    #[test]
+    fn a_stale_snapshot_never_recreates_a_closed_seats_entry() {
+        let seats = two_seats();
+        let snapshot = collect_facts_snapshot(
+            &FactsInputs {
+                state: seats.state.clone(),
+                cfg: CtxConfig::default(),
+            },
+            &seats.owners,
+            &[],
+        );
+        let mut cache = FactsCache::new(Instant::now());
+        cache.apply_snapshot(Some(snapshot), |key| key == "seat000a");
+        assert!(cache.owner_facts("seat000a").is_some());
+        assert!(
+            cache.owner_facts("seat000b").is_none(),
+            "the closed seat's entry stays gone"
+        );
+    }
+
+    #[test]
+    fn closing_a_seat_prunes_its_spend_fingerprint() {
+        let seats = two_seats();
+        let cfg = CtxConfig::default();
+        let now = Instant::now();
+        let mut cache = FactsCache::new(now);
+        cache
+            .spend_keys
+            .insert("seat000b".to_string(), Default::default());
+        let facts = [SeatFacts {
+            owner: FactsOwner {
+                repo: &seats.repo_a,
+                session_short: "seat000a",
+            },
+            cfg: &cfg,
+            panes: &[],
+        }];
+        cache.refresh_seats_if_due(&seats.state, &facts, now, || None);
+        assert!(!cache.spend_keys.contains_key("seat000b"));
     }
 
     #[test]

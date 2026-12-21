@@ -501,6 +501,7 @@ fn run_dashboard_inner(
                 &mut tree_view,
                 &facts_refresher,
                 (main.width.max(1), main.height.max(1)),
+                intake_reply.is_some(),
             );
         }
         // One dialog at a time, and never over another overlay: a question waits its turn.
@@ -524,6 +525,8 @@ fn run_dashboard_inner(
                 &mut intake_reply,
                 &mut pending_seats,
                 render_tick,
+                state,
+                &mut errors,
             );
             continue 'main;
         }
@@ -731,7 +734,9 @@ fn run_dashboard_inner(
         let closed = seats::close_empty_seats(
             &mut seats,
             &mut active,
-            matches!(overlay, ui::Overlay::Restore(_)),
+            &mut overlay,
+            &mut tree_view,
+            &mut notices,
             state,
             &mut errors,
         );
@@ -1332,7 +1337,8 @@ fn run_dashboard_inner(
                                         );
                                     }
                                     ui::Overlay::NewSeat(draft) => {
-                                        let (next, effect) = new_seat_overlay_reduce(draft, key);
+                                        let (next, effect) =
+                                            new_seat_overlay_reduce(draft, key, &seat.repo);
                                         overlay = match next {
                                             Some(d) => ui::Overlay::NewSeat(d),
                                             None => ui::Overlay::None,
@@ -3569,7 +3575,14 @@ fn run_dashboard_inner(
         }
     };
 
-    seats::cancel_pending_intakes(&mut pending_seats, &mut intake_reply, &mut overlay);
+    seats::cancel_pending_intakes(
+        &mut pending_seats,
+        &mut intake_reply,
+        &mut overlay,
+        state,
+        seats::INTAKE_EXIT_WAIT,
+        &mut errors,
+    );
     teardown_terminal(keyboard_enhancement_pushed);
     restore_panic_hook(&previous_panic_hook);
     // Print teardown messages after leaving the alternate screen so they remain in shell scrollback.
@@ -3958,6 +3971,8 @@ fn wait_for_pending_seat(
     intake_reply: &mut Option<mpsc::Sender<super::chat::intake::IntakeAnswer>>,
     pending: &mut Vec<seats::PendingSeat>,
     tick: usize,
+    state: &StateDir,
+    errors: &mut ErrorLog,
 ) {
     let waiting_on = pending
         .first()
@@ -3984,7 +3999,14 @@ fn wait_for_pending_seat(
     }
     let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
     if key.code == KeyCode::Esc || ctrl_c {
-        seats::cancel_pending_intakes(pending, intake_reply, overlay);
+        seats::cancel_pending_intakes(
+            pending,
+            intake_reply,
+            overlay,
+            state,
+            seats::INTAKE_EXIT_WAIT,
+            errors,
+        );
     }
 }
 

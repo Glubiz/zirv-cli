@@ -296,10 +296,12 @@ pub enum NewSeatEffect {
 
 /// Pure: one keystroke against the new-seat dialog (`Ctrl+A S`). Tab and the arrows move
 /// between the repo, agent and task fields; `Enter` opens the seat once the repo names an
-/// existing directory, and otherwise keeps the dialog open with a notice so nothing typed is lost.
+/// existing directory (`~` and paths relative to `base`, the active seat's repo, are resolved
+/// first), and otherwise keeps the dialog open with a notice so nothing typed is lost.
 pub fn new_seat_overlay_reduce(
     mut draft: ui::NewSeatDraft,
     key: KeyEvent,
+    base: &Path,
 ) -> (Option<ui::NewSeatDraft>, Option<NewSeatEffect>) {
     const FIELDS: usize = 3;
     match key.code {
@@ -318,11 +320,19 @@ pub fn new_seat_overlay_reduce(
                 let note = "new seat: type the repo directory first".to_string();
                 return (Some(draft), Some(NewSeatEffect::Notice(note)));
             }
-            let repo = match typed.strip_prefix("~/") {
-                Some(rest) => {
-                    crate::utils::home_dir().map_or_else(|_| PathBuf::from(typed), |h| h.join(rest))
-                }
+            let home = |rest: &str| {
+                crate::utils::home_dir().map_or_else(|_| PathBuf::from(typed), |h| h.join(rest))
+            };
+            let expanded = match typed.strip_prefix("~/") {
+                Some(rest) => home(rest),
+                None if typed == "~" => home(""),
                 None => PathBuf::from(typed),
+            };
+            // A relative path means "next to what this dashboard is looking at", never the process cwd.
+            let repo = if expanded.is_absolute() {
+                expanded
+            } else {
+                base.join(expanded)
             };
             if !repo.is_dir() {
                 let note = format!("new seat: {} is not a directory", repo.display());
@@ -2182,19 +2192,50 @@ mod tests {
     // F11: the spawn dialog's own reducer.
 
     #[test]
+    fn new_seat_overlay_expands_a_bare_tilde_and_resolves_relative_paths_against_the_active_repo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let base = tmp.path().join("active-repo");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(base.join("sibling")).expect("sibling");
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&home);
+        let submit = |typed: &str| {
+            let draft = typed.chars().fold(ui::NewSeatDraft::default(), |draft, c| {
+                new_seat_overlay_reduce(draft, press(c), &base)
+                    .0
+                    .expect("still open")
+            });
+            new_seat_overlay_reduce(draft, key(KeyCode::Enter, KeyModifiers::NONE), &base).1
+        };
+        let repo_of = |effect| match effect {
+            Some(NewSeatEffect::Submit { repo, .. }) => repo,
+            other => panic!("expected a submit, got {other:?}"),
+        };
+        assert_eq!(repo_of(submit("~")), home, "a bare ~ is the home directory");
+        assert_eq!(repo_of(submit("sibling")), base.join("sibling"));
+        match submit("missing") {
+            Some(NewSeatEffect::Notice(note)) => assert!(
+                note.contains(&base.join("missing").display().to_string()),
+                "the notice names the resolved path: {note}"
+            ),
+            other => panic!("expected a notice, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn new_seat_overlay_rejects_a_missing_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing = tmp.path().join("nowhere");
         let type_into = |draft: ui::NewSeatDraft, text: &str| {
             text.chars().fold(draft, |draft, c| {
-                new_seat_overlay_reduce(draft, press(c))
+                new_seat_overlay_reduce(draft, press(c), tmp.path())
                     .0
                     .expect("still open")
             })
         };
         let draft = type_into(ui::NewSeatDraft::default(), &missing.display().to_string());
         let (next, effect) =
-            new_seat_overlay_reduce(draft, key(KeyCode::Enter, KeyModifiers::NONE));
+            new_seat_overlay_reduce(draft, key(KeyCode::Enter, KeyModifiers::NONE), tmp.path());
         let next = next.expect("the dialog stays open so nothing typed is lost");
         assert_eq!(next.repo, missing.display().to_string());
         match effect {
@@ -2208,10 +2249,14 @@ mod tests {
             ui::NewSeatDraft::default(),
             &tmp.path().display().to_string(),
         );
-        let (tab, _) = new_seat_overlay_reduce(existing, key(KeyCode::Tab, KeyModifiers::NONE));
+        let (tab, _) =
+            new_seat_overlay_reduce(existing, key(KeyCode::Tab, KeyModifiers::NONE), tmp.path());
         let with_agent = type_into(tab.expect("open"), "claude");
-        let (_, effect) =
-            new_seat_overlay_reduce(with_agent, key(KeyCode::Enter, KeyModifiers::NONE));
+        let (_, effect) = new_seat_overlay_reduce(
+            with_agent,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            tmp.path(),
+        );
         assert_eq!(
             effect,
             Some(NewSeatEffect::Submit {

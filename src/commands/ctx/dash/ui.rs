@@ -85,6 +85,137 @@ pub struct SeatChip {
     pub needs_you: bool,
 }
 
+/// Columns the header's own text takes before the seat chips: the `zirv` mark and its gap.
+const CHIP_START: usize = 6;
+const GAP_BEFORE_HINTS: usize = 2;
+
+fn header_hints_width(facts: &HeaderFacts) -> usize {
+    let hints = header_hints(&facts.hints);
+    hints
+        .iter()
+        .map(|(k, l)| k.len() + l.len() + 1)
+        .sum::<usize>()
+        + hints.len().saturating_sub(1) * 2
+}
+
+/// The header's count segments (`3 sessions`, `1 working`, ...), each drawn after a ` \u{b7} `.
+fn header_counts(facts: &HeaderFacts) -> Vec<(String, Style)> {
+    let mut counts: Vec<(String, Style)> =
+        vec![(format!("{} sessions", facts.sessions), style::tui::muted())];
+    if facts.working > 0 {
+        counts.push((
+            format!("{} working", facts.working),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    if facts.needs_you > 0 {
+        counts.push((
+            format!("{} needs you", facts.needs_you),
+            style::tui::warning(),
+        ));
+    }
+    if facts.approvals > 0 {
+        counts.push((
+            format!("\u{2691} {} approvals", facts.approvals),
+            style::tui::warning().add_modifier(Modifier::BOLD),
+        ));
+    }
+    counts
+}
+
+/// The columns the seat chips may take: what is left of the row after the mark, the counts and
+/// the hints, so chips never push anything out of the header.
+fn seat_chip_budget(facts: &HeaderFacts, cols: usize) -> usize {
+    let counts: usize = header_counts(facts)
+        .iter()
+        .map(|(text, _)| 3 + style::display_width(text))
+        .sum();
+    cols.saturating_sub(CHIP_START + counts + header_hints_width(facts) + GAP_BEFORE_HINTS)
+}
+
+fn chip_overhead(index: usize, chip: &SeatChip) -> usize {
+    (index + 1).to_string().len() + 3 + if chip.needs_you { 2 } else { 0 }
+}
+
+/// Largest label width such that every label clipped to it fits in `budget`.
+fn largest_label_cap(widths: &[usize], budget: usize) -> usize {
+    let longest = widths.iter().copied().max().unwrap_or(0);
+    (1..=longest)
+        .rev()
+        .find(|cap| widths.iter().map(|w| (*w).min(*cap)).sum::<usize>() <= budget)
+        .unwrap_or(1)
+}
+
+/// The chips that fit in `budget` columns, with labels clipped by an ellipsis. The active chip
+/// keeps its whole label (the standing model disclosure) while the others can still show at
+/// least one cell; chips that cannot show even that are dropped from the right.
+fn fit_seat_chips(seats: &[SeatChip], budget: usize) -> Vec<SeatChip> {
+    let width =
+        |i: usize, chip: &SeatChip| chip_overhead(i, chip) + style::display_width(&chip.label);
+    if seats
+        .iter()
+        .enumerate()
+        .map(|(i, c)| width(i, c))
+        .sum::<usize>()
+        <= budget
+    {
+        return seats.to_vec();
+    }
+    let mut keep = seats.len();
+    while keep > 0
+        && seats[..keep]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| chip_overhead(i, c) + 1)
+            .sum::<usize>()
+            > budget
+    {
+        keep -= 1;
+    }
+    let chips = &seats[..keep];
+    let overhead: usize = chips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| chip_overhead(i, c))
+        .sum();
+    let labels = budget.saturating_sub(overhead);
+    let widths: Vec<usize> = chips
+        .iter()
+        .map(|c| style::display_width(&c.label))
+        .collect();
+    let active = chips.iter().position(|c| c.active);
+    let others: Vec<usize> = widths
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != active)
+        .map(|(_, w)| *w)
+        .collect();
+    let (active_cap, other_cap) = match active {
+        Some(a) if labels >= widths[a] + others.len() => {
+            (widths[a], largest_label_cap(&others, labels - widths[a]))
+        }
+        _ => {
+            let cap = largest_label_cap(&widths, labels);
+            (cap, cap)
+        }
+    };
+    chips
+        .iter()
+        .enumerate()
+        .map(|(i, chip)| {
+            let cap = if Some(i) == active {
+                active_cap
+            } else {
+                other_cap
+            };
+            SeatChip {
+                label: style::truncate_display_ellipsis(&chip.label, cap).into_owned(),
+                ..chip.clone()
+            }
+        })
+        .collect()
+}
+
 /// The chips as styled segments: `1 zirv-cli claude (opus)  2 workuum claude !`.
 fn seat_chip_segments(seats: &[SeatChip]) -> Vec<(String, Style)> {
     let mut out = Vec::new();
@@ -184,7 +315,8 @@ pub fn seat_chip_regions(area: Rect, facts: &HeaderFacts) -> Vec<(Rect, usize)> 
     }
     let mut column = 6usize;
     let mut regions = Vec::new();
-    for (index, chip) in facts.seats.iter().enumerate() {
+    let fitted = fit_seat_chips(&facts.seats, seat_chip_budget(facts, area.width as usize));
+    for (index, chip) in fitted.iter().enumerate() {
         let width = style::display_width(&format!(" {} {} ", index + 1, chip.label))
             + if chip.needs_you { 2 } else { 0 };
         let start = area.x.saturating_add(column.min(u16::MAX as usize) as u16);
@@ -1153,12 +1285,8 @@ fn header_layout(facts: &HeaderFacts, area: Rect) -> (Vec<Span<'static>>, Vec<(R
     let cols = area.width as usize;
 
     let hints = header_hints(&facts.hints);
-    let hints_w = hints
-        .iter()
-        .map(|(k, l)| k.len() + l.len() + 1)
-        .sum::<usize>()
-        + hints.len().saturating_sub(1) * 2;
-    let gap_before_hints = 2usize;
+    let hints_w = header_hints_width(facts);
+    let gap_before_hints = GAP_BEFORE_HINTS;
 
     // Always show session count; omit zero working and needs-you segments.
     let mut left: Vec<(String, Style)> = vec![
@@ -1167,29 +1295,12 @@ fn header_layout(facts: &HeaderFacts, area: Rect) -> (Vec<Span<'static>>, Vec<(R
     ];
     if facts.seats.len() >= 2 {
         left.push((" ".to_string(), Style::default()));
-        left.extend(seat_chip_segments(&facts.seats));
+        left.extend(seat_chip_segments(&fit_seat_chips(
+            &facts.seats,
+            seat_chip_budget(facts, cols),
+        )));
     }
-    let mut counts: Vec<(String, Style)> =
-        vec![(format!("{} sessions", facts.sessions), style::tui::muted())];
-    if facts.working > 0 {
-        counts.push((
-            format!("{} working", facts.working),
-            Style::default().fg(Color::Cyan),
-        ));
-    }
-    if facts.needs_you > 0 {
-        counts.push((
-            format!("{} needs you", facts.needs_you),
-            style::tui::warning(),
-        ));
-    }
-    if facts.approvals > 0 {
-        counts.push((
-            format!("\u{2691} {} approvals", facts.approvals),
-            style::tui::warning().add_modifier(Modifier::BOLD),
-        ));
-    }
-    for (text, style) in counts {
+    for (text, style) in header_counts(facts) {
         left.push((" \u{b7} ".to_string(), style::tui::muted()));
         left.push((text, style));
     }
@@ -1293,7 +1404,7 @@ pub fn render_header_tabs(
     let gap_before_hints = 2usize;
     let chip_w = style::display_width(&chip_text);
     let seat_segments = if facts.seats.len() >= 2 {
-        seat_chip_segments(&facts.seats)
+        seat_chip_segments(&fit_seat_chips(&facts.seats, seat_chip_budget(facts, cols)))
     } else {
         Vec::new()
     };
@@ -4179,8 +4290,11 @@ fn render_new_seat_dialog(f: &mut Frame, area: Rect, draft: &NewSeatDraft) {
     .iter()
     .enumerate()
     .map(|(i, (label, text))| {
-        let marker = if i == draft.field { '>' } else { ' ' };
-        format!("{marker} {label} {text}")
+        if i == draft.field {
+            format!("> {label} {text}\u{2588}")
+        } else {
+            format!("  {label} {text}")
+        }
     })
     .collect();
     lines.push("Tab next field, Enter to open, Esc to cancel".to_string());
@@ -7752,9 +7866,6 @@ mod tests {
         );
     }
 
-    /// Every overlay variant, in a shape that has something to draw, so the
-    /// degenerate-area tests below exercise the full rendering path rather
-    /// than an early "nothing to show" branch.
     fn seat_chips_facts() -> HeaderFacts {
         let mut facts = base_facts();
         facts.seats = vec![
@@ -7810,6 +7921,78 @@ mod tests {
             style_at("2 beta"),
             "the active seat's chip is styled apart from the others"
         );
+    }
+
+    /// Every overlay variant, in a shape that has something to draw, so the
+    /// degenerate-area tests below exercise the full rendering path rather
+    /// than an early "nothing to show" branch.
+    #[test]
+    fn seat_chips_never_overflow_into_the_hints_and_keep_the_active_model() {
+        let mut facts = base_facts();
+        facts.hints.alive = true;
+        facts.sessions = 12;
+        facts.working = 3;
+        facts.seats = [
+            "alpha claude (opus)",
+            "beta codex (gpt-long-model-name)",
+            "gamma claude (sonnet)",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, label)| SeatChip {
+            label: label.to_string(),
+            active: i == 0,
+            needs_you: i == 1,
+        })
+        .collect();
+        let hints = header_hints(&facts.hints);
+        let (key, label) = hints.last().copied().expect("a hint");
+        let last_hint = format!("{key} {label}");
+        for width in 100..=240u16 {
+            let area = Rect::new(0, 0, width, 1);
+            let text = render_and_capture_text(area, |f, area| render_header(f, area, &facts));
+            assert!(
+                text.trim_end().ends_with(&last_hint),
+                "width {width}: the hints must stay whole: {text:?}"
+            );
+            let hint_start = header_hint_regions(area, &facts)
+                .iter()
+                .map(|(rect, _)| rect.x)
+                .min()
+                .expect("hint regions");
+            for (rect, _) in seat_chip_regions(area, &facts) {
+                assert!(
+                    rect.right() <= hint_start,
+                    "width {width}: chip {rect:?} reaches the hints"
+                );
+            }
+        }
+        let wide = render_and_capture_text(Rect::new(0, 0, 220, 1), |f, area| {
+            render_header(f, area, &facts)
+        });
+        assert!(wide.contains("alpha claude (opus)"), "{wide:?}");
+        let tight = render_and_capture_text(Rect::new(0, 0, 90, 1), |f, area| {
+            render_header(f, area, &facts)
+        });
+        assert!(
+            tight.contains('\u{2026}'),
+            "clipped labels end in an ellipsis: {tight:?}"
+        );
+    }
+
+    #[test]
+    fn the_new_seat_dialog_shows_a_caret_in_the_focused_field_only() {
+        let draft = NewSeatDraft {
+            repo: "/r".to_string(),
+            agent: String::new(),
+            task: "fix".to_string(),
+            field: 2,
+        };
+        let text = render_and_capture_text(Rect::new(0, 0, 60, 12), |f, area| {
+            render_overlay(f, area, &Overlay::NewSeat(draft.clone()), 0)
+        });
+        assert_eq!(text.matches('\u{2588}').count(), 1, "{text}");
+        assert!(text.contains("fix\u{2588}"), "{text}");
     }
 
     fn every_overlay() -> Vec<Overlay> {

@@ -419,17 +419,20 @@ pub(super) fn dashboard_is_done(seats: &[DashSeat<'_>], pending: &[PendingSeat])
 
 /// Closes every seat that has no panes and no pending restore, writing its roster and
 /// removing only its own request directory. The dashboard exits when `seats` ends up empty.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn close_empty_seats(
     seats: &mut Vec<DashSeat<'_>>,
     active: &mut usize,
-    restore_pending_on_active: bool,
+    overlay: &mut ui::Overlay,
+    tree_view: &mut tree_view::TreeView,
+    notices: &mut Vec<Notice>,
     state: &StateDir,
     errors: &mut ErrorLog,
 ) -> usize {
     let mut closed = 0;
     let mut idx = 0;
     while idx < seats.len() {
-        let restore_pending = restore_pending_on_active && idx == *active;
+        let restore_pending = matches!(overlay, ui::Overlay::Restore(_)) && idx == *active;
         if !should_exit_empty(seats[idx].panes.len(), restore_pending) {
             idx += 1;
             continue;
@@ -439,11 +442,36 @@ pub(super) fn close_empty_seats(
         gone.shutdown(errors);
         if idx < *active {
             *active -= 1;
+        } else if idx == *active {
+            tree_view.reset_for_seat_switch();
+            if overlay_is_seat_bound(overlay) {
+                *overlay = ui::Overlay::None;
+                push_notice(
+                    notices,
+                    Instant::now(),
+                    format!("closed a dialog with its seat in {}", gone.repo.display()),
+                );
+            }
         }
         closed += 1;
     }
     *active = (*active).min(seats.len().saturating_sub(1));
     closed
+}
+
+/// Whether an overlay acts on the active seat's panes, repo or roster, so it cannot outlive that
+/// seat or follow `active` to another one.
+fn overlay_is_seat_bound(overlay: &ui::Overlay) -> bool {
+    !matches!(
+        overlay,
+        ui::Overlay::None
+            | ui::Overlay::QuitConfirm(_)
+            | ui::Overlay::NewSeat(_)
+            | ui::Overlay::SeatIntake(_)
+            | ui::Overlay::Errors(_)
+            | ui::Overlay::JevErrors(_)
+            | ui::Overlay::Approvals(_)
+    )
 }
 
 /// Writes every seat's roster and shuts its panes down: `^A q` ends the whole dashboard.
@@ -627,12 +655,20 @@ pub(super) fn drive_intake_dialog(
     *overlay = ui::Overlay::None;
 }
 
+/// How long quitting waits for intake threads that were already past their last question.
+pub(super) const INTAKE_EXIT_WAIT: Duration = Duration::from_secs(3);
+
 /// Cancels every intake still running: the open dialog is answered with a cancel and the pending
-/// seats are dropped, so a question asked later is cancelled too. The dashboard quits through here.
+/// seats are dropped, so a question asked later is cancelled too. An intake that already finished
+/// (or finishes within `wait`) has its workflow and proxy profile closed, because its seat will
+/// never open. The dashboard quits through here.
 pub(super) fn cancel_pending_intakes(
     pending: &mut Vec<PendingSeat>,
     reply: &mut Option<mpsc::Sender<IntakeAnswer>>,
     overlay: &mut ui::Overlay,
+    state: &StateDir,
+    wait: Duration,
+    errors: &mut ErrorLog,
 ) {
     if let Some(reply) = reply.take() {
         let _ = reply.send(IntakeAnswer::Cancel);
@@ -640,7 +676,21 @@ pub(super) fn cancel_pending_intakes(
     if matches!(overlay, ui::Overlay::SeatIntake(_)) {
         *overlay = ui::Overlay::None;
     }
-    pending.clear();
+    // Dropping each seat's question channel makes any later question a cancel.
+    let results: Vec<_> = pending.drain(..).map(|seat| seat.result).collect();
+    let deadline = Instant::now() + wait;
+    for result in results {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Ok((Ok(launch), _)) = result.recv_timeout(left) {
+            super::super::chat::abandon_dash_seat(
+                launch.workflow_id.as_deref(),
+                &launch.repo,
+                &launch.spec.session_id,
+                state,
+                |text| push_error(errors, text),
+            );
+        }
+    }
 }
 
 /// Opens every seat whose intake has finished; a failed intake becomes an error, never a seat.
@@ -657,9 +707,15 @@ pub(super) fn finish_pending_seats<'a>(
     tree_view: &mut tree_view::TreeView,
     facts_refresher: &FactsRefresher,
     size: (u16, u16),
+    intake_open: bool,
 ) {
     let mut idx = 0;
     while idx < pending.len() {
+        // Overlay handlers act on the active seat and carry no seat identity, so a finished seat
+        // waits (unread) until no dialog is open and no intake is waiting on an answer.
+        if intake_open || !matches!(overlay, ui::Overlay::None) {
+            return;
+        }
         let finished = match pending[idx].result.try_recv() {
             Ok(done) => done,
             Err(mpsc::TryRecvError::Empty) => {
@@ -674,6 +730,11 @@ pub(super) fn finish_pending_seats<'a>(
         let gone = pending.remove(idx);
         let (launch, mut said) = finished;
         let opened = launch.and_then(|launch| {
+            let (workflow_id, repo, session) = (
+                launch.workflow_id.clone(),
+                launch.repo.clone(),
+                launch.spec.session_id.clone(),
+            );
             DashSeat::open(
                 &launch.cfg,
                 &launch.repo,
@@ -688,7 +749,16 @@ pub(super) fn finish_pending_seats<'a>(
                 errors,
                 &mut |line| said.push(line),
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                super::super::chat::abandon_dash_seat(
+                    workflow_id.as_deref(),
+                    &repo,
+                    &session,
+                    state,
+                    |text| said.push(text),
+                );
+                e.to_string()
+            })
         });
         for line in said {
             push_notice(notices, Instant::now(), line);
@@ -723,6 +793,15 @@ pub(super) fn finish_pending_seats<'a>(
     }
 }
 
+/// Two paths name one repo when they are equal or resolve to the same directory.
+fn same_repo(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (a.canonicalize(), b.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
 /// Applies a seat operation queued by the input handler. Failures are reported as notices and
 /// errors; nothing here ever touches the terminal.
 #[allow(clippy::too_many_arguments)]
@@ -737,8 +816,11 @@ pub(super) fn apply_seat_op<'a>(
 ) -> Option<String> {
     match op {
         SeatOp::Cycle(step) => {
-            *active = cycle_seat(*active, seats.len(), step);
-            tree_view.reset_for_seat_switch();
+            let next = cycle_seat(*active, seats.len(), step);
+            if next != *active {
+                *active = next;
+                tree_view.reset_for_seat_switch();
+            }
             None
         }
         SeatOp::Switch(index) => {
@@ -759,6 +841,29 @@ pub(super) fn apply_seat_op<'a>(
             found.map(|_| short)
         }
         SeatOp::Open { repo, agent, task } => {
+            if let Some(idx) = seats.iter().position(|seat| same_repo(&seat.repo, &repo)) {
+                push_notice(
+                    notices,
+                    Instant::now(),
+                    format!(
+                        "{} is already open as a seat; switched to it",
+                        repo.display()
+                    ),
+                );
+                if idx != *active {
+                    *active = idx;
+                    tree_view.reset_for_seat_switch();
+                }
+                return None;
+            }
+            if pending.iter().any(|seat| same_repo(&seat.repo, &repo)) {
+                push_notice(
+                    notices,
+                    Instant::now(),
+                    format!("a seat in {} is already opening", repo.display()),
+                );
+                return None;
+            }
             push_notice(
                 notices,
                 Instant::now(),
@@ -810,6 +915,393 @@ mod tests {
             &mut |_| {},
         )
         .expect("open a seat")
+    }
+
+    fn close(
+        seats: &mut Vec<DashSeat<'_>>,
+        active: &mut usize,
+        overlay: &mut ui::Overlay,
+        state: &StateDir,
+        errors: &mut ErrorLog,
+    ) -> usize {
+        close_empty_seats(
+            seats,
+            active,
+            overlay,
+            &mut tree_view::TreeView::default(),
+            &mut Vec::new(),
+            state,
+            errors,
+        )
+    }
+
+    fn git_repo(path: &Path) {
+        std::fs::create_dir_all(path).expect("mkdir");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(path.join("README.md"), "hello\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+    }
+
+    fn start_workflow(state: &StateDir, repo: &Path) -> String {
+        use crate::commands::ctx::proxy::launch::{WorkflowStart, start_named_workflow};
+        use crate::commands::workflow::classify::{Complexity, RiskBand};
+        let started = start_named_workflow(
+            Some("bugfix".to_string()),
+            Some((Complexity::Trivial, RiskBand::Low)),
+            state.root(),
+            repo,
+            "fix a database retry bug",
+            None,
+        )
+        .expect("starts");
+        let WorkflowStart::Started { id } = started else {
+            panic!("expected a started workflow: {started:?}");
+        };
+        id
+    }
+
+    fn workflow_status(
+        state: &StateDir,
+        repo: &Path,
+        id: &str,
+    ) -> crate::commands::workflow::engine::WorkflowStatus {
+        crate::commands::workflow::engine::load(state, repo, id)
+            .expect("on disk")
+            .status
+    }
+
+    fn launch_for(
+        repo: &Path,
+        session_id: &str,
+        workflow_id: Option<String>,
+        argv: Vec<String>,
+    ) -> super::super::super::chat::DashSeatLaunch {
+        super::super::super::chat::DashSeatLaunch {
+            cfg: CtxConfig::default(),
+            repo: repo.to_path_buf(),
+            spec: PaneSpec {
+                agent_name: "test-agent".to_string(),
+                argv,
+                role: prompt::PromptRole::Orchestrator,
+                verb: sessions::Verb::Dash,
+                session_id: session_id.to_string(),
+                title: "orch".to_string(),
+            },
+            workflow_id,
+            proxy_decided: true,
+        }
+    }
+
+    /// A pending seat whose job has already finished with `result`.
+    fn finished_seat(
+        repo: &Path,
+        result: Result<super::super::super::chat::DashSeatLaunch, String>,
+    ) -> PendingSeat {
+        let (done_tx, done) = mpsc::channel();
+        let seat = PendingSeat::start_with(
+            repo.to_path_buf(),
+            None,
+            Box::new(move |_, _| {
+                let _ = done_tx.send(());
+                result
+            }),
+        );
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the job ran");
+        std::thread::sleep(Duration::from_millis(100));
+        seat
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish<'a>(
+        pending: &mut Vec<PendingSeat>,
+        seats: &mut Vec<DashSeat<'a>>,
+        active: &mut usize,
+        env: EnvLookup<'a>,
+        state: &StateDir,
+        overlay: &mut ui::Overlay,
+        intake_open: bool,
+    ) -> (ErrorLog, Vec<Notice>) {
+        let (mut errors, mut notices) = (ErrorLog::default(), Vec::new());
+        finish_pending_seats(
+            pending,
+            seats,
+            active,
+            env,
+            state,
+            &mut errors,
+            &mut notices,
+            overlay,
+            &mut tree_view::TreeView::default(),
+            &FactsRefresher::spawn(state, Vec::new(), &CtxConfig::default()),
+            (80, 24),
+            intake_open,
+        );
+        (errors, notices)
+    }
+
+    #[test]
+    fn a_finished_seat_never_replaces_an_open_intake_dialog() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (repo_a, repo_b) = two_repos(tmp.path());
+        let env = |_: &str| None::<String>;
+        let question = IntakeQuestion::Clarify {
+            question: "Which part?".to_string(),
+        };
+        let dialog = ui::Overlay::SeatIntake(IntakeDialog::new(&question));
+        let mut overlay = dialog.clone();
+        let mut pending = vec![finished_seat(&repo_b, Err("boom".to_string()))];
+        let mut seats = vec![open_seat(&state, &env, &repo_a, SEAT_A)];
+        let mut active = 0;
+
+        let (errors, _) = finish(
+            &mut pending,
+            &mut seats,
+            &mut active,
+            &env,
+            &state,
+            &mut overlay,
+            true,
+        );
+
+        assert_eq!(overlay, dialog, "the open dialog is untouched");
+        assert_eq!(pending.len(), 1, "the finished seat waits unread");
+        assert!(errors.entries.is_empty());
+        // The dialog answered and closed: now the result is processed.
+        overlay = ui::Overlay::None;
+        let (errors, _) = finish(
+            &mut pending,
+            &mut seats,
+            &mut active,
+            &env,
+            &state,
+            &mut overlay,
+            false,
+        );
+        assert!(pending.is_empty());
+        assert!(
+            !errors.entries.is_empty(),
+            "the failed seat is reported once it is read"
+        );
+        seats[0].shutdown(&mut ErrorLog::default());
+    }
+
+    #[test]
+    fn a_finished_seat_waits_until_no_overlay_is_open_before_switching() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (repo_a, repo_b) = two_repos(tmp.path());
+        let env = |_: &str| None::<String>;
+        let launch = launch_for(&repo_b, SEAT_B, None, long_lived_argv());
+        let mut pending = vec![finished_seat(&repo_b, Ok(launch))];
+        let mut seats = vec![open_seat(&state, &env, &repo_a, SEAT_A)];
+        let mut active = 0;
+        let mut overlay = ui::Overlay::Spawn(ui::SpawnDraft::default());
+
+        finish(
+            &mut pending,
+            &mut seats,
+            &mut active,
+            &env,
+            &state,
+            &mut overlay,
+            false,
+        );
+        assert_eq!(
+            (seats.len(), active),
+            (1, 0),
+            "a spawn dialog stays on its own seat"
+        );
+        assert!(matches!(overlay, ui::Overlay::Spawn(_)));
+
+        overlay = ui::Overlay::None;
+        finish(
+            &mut pending,
+            &mut seats,
+            &mut active,
+            &env,
+            &state,
+            &mut overlay,
+            false,
+        );
+        assert_eq!(
+            (seats.len(), active),
+            (2, 1),
+            "now the new seat opens and is shown"
+        );
+        for seat in seats.iter_mut() {
+            seat.shutdown(&mut ErrorLog::default());
+        }
+    }
+
+    #[test]
+    fn closing_the_active_seat_closes_its_seat_bound_overlay() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (repo_a, repo_b) = two_repos(tmp.path());
+        let env = |_: &str| None::<String>;
+        let mut errors = ErrorLog::default();
+        let mut first = open_seat(&state, &env, &repo_a, SEAT_A);
+        first.shutdown(&mut errors);
+        first.panes.clear();
+        first.nudge_queues.clear();
+        let mut seats = vec![first, open_seat(&state, &env, &repo_b, SEAT_B)];
+        let mut active = 0;
+        let mut overlay = ui::Overlay::Spawn(ui::SpawnDraft::default());
+        let mut notices = Vec::new();
+
+        close_empty_seats(
+            &mut seats,
+            &mut active,
+            &mut overlay,
+            &mut tree_view::TreeView::default(),
+            &mut notices,
+            &state,
+            &mut errors,
+        );
+
+        assert_eq!(
+            overlay,
+            ui::Overlay::None,
+            "the dialog of the closed seat is gone"
+        );
+        assert_eq!(notices.len(), 1, "and says so");
+        assert_eq!(seats.len(), 1);
+
+        // A seat-independent overlay survives its neighbour closing.
+        let mut second = open_seat(&state, &env, &repo_a, SEAT_A);
+        second.shutdown(&mut errors);
+        second.panes.clear();
+        second.nudge_queues.clear();
+        seats.insert(0, second);
+        active = 0;
+        let mut quit = ui::Overlay::QuitConfirm(vec!["x".into()]);
+        close(&mut seats, &mut active, &mut quit, &state, &mut errors);
+        assert!(matches!(quit, ui::Overlay::QuitConfirm(_)));
+        seats[0].shutdown(&mut errors);
+    }
+
+    #[test]
+    fn a_seat_that_fails_to_open_after_intake_closes_its_workflow() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let repo = tmp.path().join("repo-a");
+        git_repo(&repo);
+        let env = |_: &str| None::<String>;
+        let id = start_workflow(&state, &repo);
+        let launch = launch_for(
+            &repo,
+            SEAT_A,
+            Some(id.clone()),
+            vec!["/nonexistent/zirv-test-binary".to_string()],
+        );
+        let mut pending = vec![finished_seat(&repo, Ok(launch))];
+        let (mut seats, mut active) = (Vec::new(), 0);
+        let mut overlay = ui::Overlay::None;
+
+        finish(
+            &mut pending,
+            &mut seats,
+            &mut active,
+            &env,
+            &state,
+            &mut overlay,
+            false,
+        );
+
+        assert!(seats.is_empty(), "the seat never opened");
+        assert_eq!(
+            workflow_status(&state, &repo, &id),
+            crate::commands::workflow::engine::WorkflowStatus::Closed,
+            "the workflow its intake started was closed"
+        );
+    }
+
+    #[test]
+    fn exiting_with_a_seat_past_its_last_question_leaves_no_workflow_open() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let repo = tmp.path().join("repo-a");
+        git_repo(&repo);
+        let job_state = state.clone();
+        let job_repo = repo.clone();
+        let (started_tx, started) = mpsc::channel();
+        let mut pending = vec![PendingSeat::start_with(
+            repo.clone(),
+            None,
+            Box::new(move |_, _| {
+                std::thread::sleep(Duration::from_millis(200));
+                let id = start_workflow(&job_state, &job_repo);
+                let _ = started_tx.send(id.clone());
+                Ok(launch_for(&job_repo, SEAT_A, Some(id), long_lived_argv()))
+            }),
+        )];
+
+        cancel_pending_intakes(
+            &mut pending,
+            &mut None,
+            &mut ui::Overlay::None,
+            &state,
+            Duration::from_secs(20),
+            &mut ErrorLog::default(),
+        );
+
+        let id = started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a workflow was started");
+        assert_eq!(
+            workflow_status(&state, &repo, &id),
+            crate::commands::workflow::engine::WorkflowStatus::Closed
+        );
+    }
+
+    #[test]
+    fn opening_an_already_open_repo_switches_to_its_seat() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (repo_a, repo_b) = two_repos(tmp.path());
+        let env = |_: &str| None::<String>;
+        let mut seats = vec![
+            open_seat(&state, &env, &repo_a, SEAT_A),
+            open_seat(&state, &env, &repo_b, SEAT_B),
+        ];
+        let mut active = 0;
+        let (mut notices, mut pending) = (Vec::new(), Vec::new());
+
+        // The same directory spelled another way still counts.
+        let alias = repo_b.join(".");
+        apply_seat_op(
+            SeatOp::Open {
+                repo: alias,
+                agent: None,
+                task: None,
+            },
+            &mut seats,
+            &mut active,
+            &state,
+            &mut notices,
+            &mut tree_view::TreeView::default(),
+            &mut pending,
+        );
+
+        assert_eq!(active, 1, "the existing seat is shown");
+        assert!(pending.is_empty(), "no second seat is started");
+        assert!(notices.iter().any(|n| n.text.contains("already open")));
+        for seat in seats.iter_mut() {
+            seat.shutdown(&mut ErrorLog::default());
+        }
     }
 
     fn two_repos(tmp: &Path) -> (PathBuf, PathBuf) {
@@ -971,7 +1463,13 @@ mod tests {
         let mut seats = vec![gone, kept];
         let mut active = 0;
 
-        let closed = close_empty_seats(&mut seats, &mut active, false, &state, &mut errors);
+        let closed = close(
+            &mut seats,
+            &mut active,
+            &mut ui::Overlay::None,
+            &state,
+            &mut errors,
+        );
 
         assert_eq!(closed, 1);
         assert_eq!(seats.len(), 1);
@@ -1006,7 +1504,13 @@ mod tests {
         let mut seats = vec![first, second];
         let mut active = 1;
 
-        close_empty_seats(&mut seats, &mut active, false, &state, &mut errors);
+        close(
+            &mut seats,
+            &mut active,
+            &mut ui::Overlay::None,
+            &state,
+            &mut errors,
+        );
         assert_eq!(seats.len(), 1, "one empty seat does not end the dashboard");
         assert_eq!(active, 0, "and the active index follows the surviving seat");
 
@@ -1017,9 +1521,16 @@ mod tests {
         second.nudge_queues.clear();
         let mut seats = vec![second];
         let mut active = 0;
-        close_empty_seats(&mut seats, &mut active, true, &state, &mut errors);
+        let mut restoring = ui::Overlay::Restore(build_restore_view(&[]));
+        close(&mut seats, &mut active, &mut restoring, &state, &mut errors);
         assert_eq!(seats.len(), 1, "a pending restore keeps the last seat open");
-        close_empty_seats(&mut seats, &mut active, false, &state, &mut errors);
+        close(
+            &mut seats,
+            &mut active,
+            &mut ui::Overlay::None,
+            &state,
+            &mut errors,
+        );
         assert!(seats.is_empty(), "the last empty seat ends the dashboard");
     }
 
@@ -1134,7 +1645,14 @@ mod tests {
         let mut overlay = ui::Overlay::SeatIntake(IntakeDialog::new(&ask.question));
         let mut reply = Some(ask.reply);
 
-        cancel_pending_intakes(&mut pending, &mut reply, &mut overlay);
+        cancel_pending_intakes(
+            &mut pending,
+            &mut reply,
+            &mut overlay,
+            &StateDir::from_root(std::env::temp_dir().join("zirv-seat-cancel-test")),
+            Duration::from_secs(1),
+            &mut ErrorLog::default(),
+        );
 
         assert_eq!(overlay, ui::Overlay::None);
         assert!(pending.is_empty() && reply.is_none());
@@ -1157,13 +1675,15 @@ mod tests {
             open_seat(&state, &env, &repo_b, SEAT_B),
         ];
         // The test harness never answers a quit request, so each pane lasts the whole window.
-        let grace = Duration::from_millis(600);
+        let grace = Duration::from_millis(1500);
         let started = Instant::now();
         shutdown_seats(&mut seats, grace, &mut errors);
         let elapsed = started.elapsed();
         assert!(elapsed >= grace, "the window was waited out: {elapsed:?}");
+        // A serial wait would take two windows (3s); the bound leaves half a window of slack
+        // over the one shared window, far more than the force-and-reap overhead.
         assert!(
-            elapsed < grace * 2,
+            elapsed < grace * 3 / 2,
             "two seats must share one window, not wait one each: {elapsed:?}"
         );
         for seat in seats.iter_mut() {

@@ -1188,6 +1188,26 @@ pub(crate) fn adopt_session_id(session: &str) {
     }
 }
 
+thread_local! {
+    /// The session this thread's Jev calls are attributed to while [`with_session`] runs.
+    static THREAD_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with this thread's Jev calls attributed to `session`, ahead of the environment and the
+/// process-wide session, so concurrent callers (one intake thread per dashboard seat) never see
+/// each other's attribution. The previous value is restored when `f` ends, even by a panic.
+pub(crate) fn with_session<T>(session: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_SESSION.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = THREAD_SESSION.with(|slot| slot.borrow_mut().replace(session.to_string()));
+    let _restore = Restore(previous);
+    f()
+}
+
 /// This process's own `(session, principal)` -- `ZIRV_CTX_SESSION`/
 /// `ZIRV_PRINCIPAL`, falling back to `"proxy"`/`"root"` only when unset, the
 /// same "root session, no inherited envelope" convention `agent::
@@ -1195,8 +1215,9 @@ pub(crate) fn adopt_session_id(session: &str) {
 /// the two spend-adjacent recorders never drift on what an absent value
 /// means.
 pub(crate) fn session_and_principal() -> (String, String) {
-    let session = std::env::var(adapters::SESSION_ENV)
-        .ok()
+    let session = THREAD_SESSION
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| std::env::var(adapters::SESSION_ENV).ok())
         .filter(|value| !value.trim().is_empty())
         .or_else(|| PROCESS_SESSION.lock().ok().and_then(|s| s.clone()))
         .unwrap_or_else(|| "proxy".to_string());

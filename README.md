@@ -652,7 +652,7 @@ is a dialog with the terminal card's own choices (arrows or Tab and Enter; "a
 different model" opens a model list); Esc in either cancels the seat before
 anything starts, and quitting the dashboard cancels the same way. One dialog is
 open at a time, over whatever seat is active, and the dashboard stays up while
-a seat is still opening. A repo configured for the native runtime is refused with a notice.
+a seat is still opening; a seat that finishes while a dialog is open waits for it to close. The new-seat dialog takes `~` and paths relative to the active seat's repo, and a repo that is already a seat is switched to instead of opened twice. A repo configured for the native runtime is refused with a notice.
 Later seats never wait at the pacing gate: a soft limit opens the seat with a
 notice, the hard ceiling refuses it. A seat closes when its last pane ends, the
 dashboard exits when no seat is left, and `Ctrl+A q` quits every seat after one

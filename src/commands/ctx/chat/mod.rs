@@ -467,6 +467,21 @@ fn start_proxy_workflow(
     }
 }
 
+/// A seat launch that will never open still owns what its intake started: its workflow and its
+/// saved proxy profile.
+pub(crate) fn abandon_dash_seat(
+    workflow_id: Option<&str>,
+    repo: &Path,
+    session: &str,
+    state: &StateDir,
+    announce: impl FnMut(String),
+) {
+    let _ = close_proxy_workflow_on_failure(workflow_id, state, repo, announce, || {
+        CtxResult::<()>::Err("the seat did not open".to_string().into())
+    });
+    proxy::store::remove(state.root(), session);
+}
+
 /// Close started workflows only on final launch failure; runtime-attempt failures must leave them live for fallback.
 fn close_proxy_workflow_on_failure<T>(
     started_id: Option<&str>,
@@ -1130,16 +1145,11 @@ fn prepare_dash_seat_with(
     let advise = |announce: &mut dyn FnMut(String), text: String| {
         announce(announcer.render(&super::announce::Event::ProxyAdvisory { text }));
     };
-    // Known before intake so its Jev call is attributed to the session this seat will use. The
-    // attribution is process-global, so it is held only for the sizing call itself and never
-    // while a dialog waits on the operator.
+    // Known before intake so its Jev call is attributed to the session this seat will use, on
+    // this intake thread only: other seats sizing at the same time keep their own.
     let session = SessionId::new_v4();
     let sized_as_this_seat = |cfg: &CtxConfig, request: &str| {
-        let previous_session = super::jev::session_and_principal().0;
-        super::jev::adopt_session_id(session.as_str());
-        let sized = size(cfg, request);
-        super::jev::adopt_session_id(&previous_session);
-        sized
+        super::jev::with_session(session.as_str(), || size(cfg, request))
     };
     let intake = dash_seat_intake(&cfg, repo, task, &sized_as_this_seat, ask)?;
     let mut requested_agent = agent.map(str::to_string);
@@ -2321,6 +2331,55 @@ mod tests {
             state_files(&state),
             before,
             "no workflow was started or left open"
+        );
+    }
+
+    /// Two seats sizing at once each see their own session, and neither leaves its session behind
+    /// for the rest of the process (or for the other seat).
+    #[test]
+    fn concurrent_seat_sizing_never_leaves_another_sessions_attribution() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let before = crate::commands::ctx::jev::session_and_principal().0;
+        let both_sizing = std::sync::Barrier::new(2);
+        let seen = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for name in ["one", "two"] {
+                let (dir, both_sizing, seen) = (tmp.path(), &both_sizing, &seen);
+                scope.spawn(move || {
+                    let state = StateDir::from_root(dir.join(format!("state-{name}")));
+                    let repo = dir.join(format!("repo-{name}"));
+                    std::fs::create_dir_all(&repo).expect("mkdir");
+                    prepare_dash_seat_with(
+                        &repo,
+                        &|_| None,
+                        &state,
+                        Some("claude"),
+                        Some("map the billing module"),
+                        &mut |_| {},
+                        &adapters::everything_installed(),
+                        &|_, _| {
+                            both_sizing.wait();
+                            seen.lock()
+                                .expect("lock")
+                                .push(crate::commands::ctx::jev::session_and_principal().0);
+                            both_sizing.wait();
+                            Err("proxy: disabled".to_string())
+                        },
+                        &mut |_| panic!("no decision, so no question"),
+                    )
+                    .expect("a seat launch");
+                });
+            }
+        });
+        let seen = seen.into_inner().expect("lock");
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1], "each seat sizes as itself: {seen:?}");
+        assert!(!seen.contains(&before), "and not as the process: {seen:?}");
+        assert_eq!(
+            crate::commands::ctx::jev::session_and_principal().0,
+            before,
+            "nothing is left behind"
         );
     }
 
