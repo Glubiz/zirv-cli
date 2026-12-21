@@ -283,6 +283,79 @@ pub fn spawn_overlay_reduce(
     }
 }
 
+/// What confirming the new-seat dialog asks the caller to do: open a seat in `repo`, or say why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewSeatEffect {
+    Submit {
+        repo: PathBuf,
+        agent: Option<String>,
+        task: Option<String>,
+    },
+    Notice(String),
+}
+
+/// Pure: one keystroke against the new-seat dialog (`Ctrl+A S`). Tab and the arrows move
+/// between the repo, agent and task fields; `Enter` opens the seat once the repo names an
+/// existing directory, and otherwise keeps the dialog open with a notice so nothing typed is lost.
+pub fn new_seat_overlay_reduce(
+    mut draft: ui::NewSeatDraft,
+    key: KeyEvent,
+) -> (Option<ui::NewSeatDraft>, Option<NewSeatEffect>) {
+    const FIELDS: usize = 3;
+    match key.code {
+        KeyCode::Esc => (None, None),
+        KeyCode::Tab | KeyCode::Down => {
+            draft.field = (draft.field + 1) % FIELDS;
+            (Some(draft), None)
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            draft.field = (draft.field + FIELDS - 1) % FIELDS;
+            (Some(draft), None)
+        }
+        KeyCode::Enter => {
+            let typed = draft.repo.trim();
+            if typed.is_empty() {
+                let note = "new seat: type the repo directory first".to_string();
+                return (Some(draft), Some(NewSeatEffect::Notice(note)));
+            }
+            let repo = match typed.strip_prefix("~/") {
+                Some(rest) => {
+                    crate::utils::home_dir().map_or_else(|_| PathBuf::from(typed), |h| h.join(rest))
+                }
+                None => PathBuf::from(typed),
+            };
+            if !repo.is_dir() {
+                let note = format!("new seat: {} is not a directory", repo.display());
+                return (Some(draft), Some(NewSeatEffect::Notice(note)));
+            }
+            let optional = |text: &str| Some(text.trim().to_string()).filter(|t| !t.is_empty());
+            let effect = NewSeatEffect::Submit {
+                repo,
+                agent: optional(&draft.agent),
+                task: optional(&draft.task),
+            };
+            (None, Some(effect))
+        }
+        KeyCode::Backspace => {
+            new_seat_field(&mut draft).pop();
+            (Some(draft), None)
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            new_seat_field(&mut draft).push(c);
+            (Some(draft), None)
+        }
+        _ => (Some(draft), None),
+    }
+}
+
+fn new_seat_field(draft: &mut ui::NewSeatDraft) -> &mut String {
+    match draft.field {
+        0 => &mut draft.repo,
+        1 => &mut draft.agent,
+        _ => &mut draft.task,
+    }
+}
+
 /// Pure: the same shape as `mail_overlay_reduce`, for the memory bank. `r`
 /// (remember) seeds the edit buffer with the selected entry's current body
 /// so the operator edits rather than retypes; `d`/`v` (forget/verify) act on
@@ -1250,7 +1323,7 @@ pub(super) fn dashboard_facts<'a>(
         spend: owner.and_then(|o| o.spend),
         usage: &cache.disk.usage,
         pool: &cache.disk.pool_harnesses,
-        mail: cache.disk.mail,
+        mail: owner.and_then(|o| o.mail),
         workflow: owner.and_then(|o| o.workflow.as_ref()),
         supervised: (panes.iter().filter(|p| p.reachable()).count(), panes.len()),
     }
@@ -2107,6 +2180,47 @@ mod tests {
     }
 
     // F11: the spawn dialog's own reducer.
+
+    #[test]
+    fn new_seat_overlay_rejects_a_missing_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("nowhere");
+        let type_into = |draft: ui::NewSeatDraft, text: &str| {
+            text.chars().fold(draft, |draft, c| {
+                new_seat_overlay_reduce(draft, press(c))
+                    .0
+                    .expect("still open")
+            })
+        };
+        let draft = type_into(ui::NewSeatDraft::default(), &missing.display().to_string());
+        let (next, effect) =
+            new_seat_overlay_reduce(draft, key(KeyCode::Enter, KeyModifiers::NONE));
+        let next = next.expect("the dialog stays open so nothing typed is lost");
+        assert_eq!(next.repo, missing.display().to_string());
+        match effect {
+            Some(NewSeatEffect::Notice(note)) => {
+                assert!(note.contains("is not a directory"), "{note}")
+            }
+            other => panic!("expected a notice, got {other:?}"),
+        }
+
+        let existing = type_into(
+            ui::NewSeatDraft::default(),
+            &tmp.path().display().to_string(),
+        );
+        let (tab, _) = new_seat_overlay_reduce(existing, key(KeyCode::Tab, KeyModifiers::NONE));
+        let with_agent = type_into(tab.expect("open"), "claude");
+        let (_, effect) =
+            new_seat_overlay_reduce(with_agent, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            effect,
+            Some(NewSeatEffect::Submit {
+                repo: tmp.path().to_path_buf(),
+                agent: Some("claude".to_string()),
+                task: None,
+            })
+        );
+    }
 
     fn type_line(line: &str) -> ui::SpawnDraft {
         let mut draft = ui::SpawnDraft::default();

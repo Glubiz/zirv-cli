@@ -585,6 +585,7 @@ pub(super) fn assemble_header_facts(
         notice,
         // The event loop supplies action availability because it depends on current selection (#354).
         tip: None,
+        seats: Vec::new(),
     }
 }
 
@@ -2213,7 +2214,11 @@ mod tests {
             cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || None),
             "the throttled block still ran"
         );
-        assert_eq!(cache.disk.memory_count, 0, "nothing was published yet");
+        assert_eq!(
+            cache.owner_facts("sess0000").map_or(0, |o| o.memory_count),
+            0,
+            "nothing was published yet"
+        );
 
         // 10ms later -- nowhere near due -- the refresher's first snapshot
         // finally lands.
@@ -2221,7 +2226,14 @@ mod tests {
         assert!(
             cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], soon, || Some(
                 FactsSnapshot {
-                    memory_count: 9,
+                    owners: HashMap::from([(
+                        "sess0000".to_string(),
+                        OwnerSnapshot {
+                            mail: None,
+                            memory_count: 9,
+                            registry: Vec::new(),
+                        },
+                    )]),
                     ..FactsSnapshot::default()
                 }
             )),
@@ -2229,7 +2241,8 @@ mod tests {
              have to be re-keyed to the registry that came with it"
         );
         assert_eq!(
-            cache.disk.memory_count, 9,
+            cache.owner_facts("sess0000").map_or(0, |o| o.memory_count),
+            9,
             "swapped in on the very next tick, not held back for the next window"
         );
 
@@ -2382,7 +2395,7 @@ mod tests {
             refresher.take()
         });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((0, 0)),
             "the refresher's first cycle lands on the first tick that asks"
         );
@@ -2410,7 +2423,7 @@ mod tests {
             refresher.take()
         });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((0, 0)),
             "with no new cycle published, the cached counts stand"
         );
@@ -2420,7 +2433,7 @@ mod tests {
             refresher.take()
         });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((0, 0)),
             "and a due tick changes nothing either: the tick has no mail read \
              of its own left to make"
@@ -2433,7 +2446,7 @@ mod tests {
             refresher.take()
         });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((1, 0)),
             "the published counts land on the next tick that asks"
         );

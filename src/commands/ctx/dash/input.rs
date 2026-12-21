@@ -18,6 +18,8 @@ pub enum DashAction {
     /// Right-click on a sidebar row: open the context menu for *that* row,
     /// which is not necessarily the selected one.
     ContextMenu(hit::RowId),
+    /// Click on a header seat chip: switch to that seat, as `Ctrl+A w` does. Mouse-only.
+    GotoSeat(usize),
     /// `Ctrl+A c`, or the header's `actions` hint: the same menu for the
     /// selected row.
     ContextActions,
@@ -34,6 +36,11 @@ pub enum DashAction {
     SelectUp,
     SelectDown,
     Spawn,
+    /// `Ctrl+A S` opens the new-seat dialog: another repo's orchestrator in this dashboard.
+    NewSeat,
+    /// `Ctrl+A w` / `Ctrl+A W` switch to the next / previous seat.
+    NextSeat,
+    PrevSeat,
     Nudge,
     Mail,
     Memory,
@@ -179,6 +186,9 @@ pub(super) fn route_mouse(
         (Hit::SidebarRow(id), MouseEventKind::Down(MouseButton::Left)) => MouseRoute::Select(id),
         (Hit::SidebarRow(id), MouseEventKind::Down(MouseButton::Right)) => {
             MouseRoute::Action(DashAction::ContextMenu(id))
+        }
+        (Hit::SeatChip(index), MouseEventKind::Down(MouseButton::Left)) => {
+            MouseRoute::Action(DashAction::GotoSeat(index))
         }
         (Hit::SidebarSummary, MouseEventKind::Down(MouseButton::Left)) => MouseRoute::Summary,
         (Hit::GroupToggle(id), MouseEventKind::Down(MouseButton::Left)) => MouseRoute::Toggle(id),
@@ -443,6 +453,9 @@ pub fn filter_key(prefix_armed: bool, key: KeyEvent) -> (bool, InputVerdict) {
             Some(DashAction::Switch((c as u8 - b'1') as usize))
         }
         KeyCode::Char('s') => Some(DashAction::Spawn),
+        KeyCode::Char('S') => Some(DashAction::NewSeat),
+        KeyCode::Char('w') => Some(DashAction::NextSeat),
+        KeyCode::Char('W') => Some(DashAction::PrevSeat),
         // Open the selected row's action menu (#354).
         KeyCode::Char('c') => Some(DashAction::ContextActions),
         KeyCode::Char('n') => Some(DashAction::Nudge),
@@ -637,6 +650,8 @@ pub(super) fn overlay_name(overlay: &ui::Overlay) -> &'static str {
         ui::Overlay::None => "none",
         ui::Overlay::QuitConfirm(_) => "quit-confirm",
         ui::Overlay::Spawn(_) => "spawn",
+        ui::Overlay::NewSeat(_) => "new-seat",
+        ui::Overlay::SeatIntake(_) => "seat-intake",
         ui::Overlay::Nudge(_) => "nudge",
         ui::Overlay::Handover(_) => "handover",
         ui::Overlay::Mail(_) => "mail",
@@ -1091,6 +1106,62 @@ mod tests {
             encode_key(key(KeyCode::Char('\u{01}'), KeyModifiers::NONE)),
             vec![0x01]
         );
+    }
+
+    #[test]
+    fn clicking_a_seat_chip_switches_seat() {
+        let mut facts = assemble_header_facts(2, 0, 0, 0, None, None);
+        facts.seats = vec![
+            ui::SeatChip {
+                label: "alpha claude".into(),
+                active: true,
+                needs_you: false,
+            },
+            ui::SeatChip {
+                label: "beta codex".into(),
+                active: false,
+                needs_you: true,
+            },
+        ];
+        let header = Rect::new(0, 0, 120, 1);
+        let snap = hit::FrameSnapshot {
+            frame: Rect::new(0, 0, 120, 40),
+            seat_chips: ui::seat_chip_regions(header, &facts),
+            ..Default::default()
+        };
+        let click_at = |column: u16| event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (first, second) = (snap.seat_chips[0].0, snap.seat_chips[1].0);
+        assert_eq!(
+            route_mouse(&snap, click_at(second.x + 1), true, false, false),
+            MouseRoute::Action(DashAction::GotoSeat(1))
+        );
+        assert_eq!(
+            route_mouse(&snap, click_at(first.x), true, false, false),
+            MouseRoute::Action(DashAction::GotoSeat(0))
+        );
+        assert_eq!(
+            first.right(),
+            second.x,
+            "the chips tile the header without a gap"
+        );
+    }
+
+    #[test]
+    fn prefix_capital_s_opens_new_seat_and_w_cycles_seats() {
+        let armed = |c: char| filter_key(true, key(KeyCode::Char(c), KeyModifiers::NONE)).1;
+        assert_eq!(armed('S'), InputVerdict::Dash(DashAction::NewSeat));
+        assert_eq!(armed('w'), InputVerdict::Dash(DashAction::NextSeat));
+        assert_eq!(armed('W'), InputVerdict::Dash(DashAction::PrevSeat));
+        // Unarmed, the keys belong to the child.
+        assert!(matches!(
+            filter_key(false, key(KeyCode::Char('S'), KeyModifiers::NONE)).1,
+            InputVerdict::ToChild(_)
+        ));
     }
 
     #[test]

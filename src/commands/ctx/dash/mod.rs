@@ -182,14 +182,6 @@ fn run_dashboard_inner(
     // Start uptime before setup so it includes startup work (#354).
     let launched_at = Instant::now();
 
-    // Reclaim worktrees owned by dead sessions at startup without blocking dashboard launch (#319).
-    let _ = super::worktree::gc(
-        state,
-        launch_repo,
-        &sessions::is_alive,
-        launch_cfg.worktree.idle_ttl_secs,
-    );
-
     // Keep terminal geometry current for zoom and pane resizing.
     let (mut term_cols, mut term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
     // Dash refresh PR1: below 100 total columns the session column hides
@@ -223,8 +215,9 @@ fn run_dashboard_inner(
         first_pane,
         size,
         &mut errors,
+        &mut |_| {},
     )?]);
-    let active = 0usize;
+    let mut active = 0usize;
     // Approvals inbox (#840): off unless the operator turned it on; then this dashboard serves its hooks' held requests.
     let mut approvals_hub = if launch_cfg.approvals.inbox {
         match super::approvals::Hub::bind(state) {
@@ -355,11 +348,7 @@ fn run_dashboard_inner(
     // Refresh machine-wide facts off the UI thread because registry and provider scans can block.
     let facts_refresher = FactsRefresher::spawn(
         state,
-        FactsOwner {
-            repo: &seats[active].repo,
-            agent_name: &seats[active].agent_name,
-            session_short: &seats[active].short,
-        },
+        seats.iter().map(OwnerInputs::of).collect(),
         &seats[active].cfg,
     );
     // Keep transient confirmations separate from sticky errors so successful actions do not pin a warning.
@@ -441,24 +430,14 @@ fn run_dashboard_inner(
             ),
         );
     }
-    // Throttle disk-backed mail sweep outside the fast input tick.
-    let mut last_mail_sweep = Instant::now()
-        .checked_sub(FACTS_THROTTLE)
-        .unwrap_or_else(Instant::now);
-    // The spawn-request intake's own (much tighter) cadence, seeded the same
-    // way so the first tick reads immediately -- see `SPAWN_REQUEST_POLL`.
-    let mut last_spawn_intake = Instant::now()
-        .checked_sub(SPAWN_REQUEST_POLL)
-        .unwrap_or_else(Instant::now);
-    // Run transcript budget parsing on a throttled disk cadence, not the render tick.
-    let mut last_budget_sweep = Instant::now()
-        .checked_sub(FACTS_THROTTLE)
-        .unwrap_or_else(Instant::now);
-    // 2026-09-06: the wall-clock sweep beside it, on the same cadence and
-    // seeded the same way.
-    let mut last_deadline_sweep = Instant::now()
-        .checked_sub(FACTS_THROTTLE)
-        .unwrap_or_else(Instant::now);
+    // A seat opened or switched by the input handler, applied at the top of the next tick.
+    let mut pending_seat_op: Option<seats::SeatOp> = None;
+    // Seats whose intake is still running off the loop thread; each shows as an opening chip.
+    let mut pending_seats: Vec<seats::PendingSeat> = Vec::new();
+    // Where the open intake dialog's answer goes: back to the pending seat's waiting thread.
+    let mut intake_reply: Option<mpsc::Sender<super::chat::intake::IntakeAnswer>> = None;
+    // The pane an approval's `g` named in another seat, selected once that seat's rows exist.
+    let mut goto_after_switch: Option<String> = None;
     // Task B: per-pane dedup for the orchestrator mail advisory
     // (`advise_one_pane`), keyed by a pane's own zirv session id. Lives for
     // the whole dashboard run, not just one tick, so an unchanged inbox is
@@ -478,9 +457,76 @@ fn run_dashboard_inner(
     let mut quiet_lifecycle: HashMap<String, super::attention::Lifecycle> = HashMap::new();
 
     let exit_code: i32 = 'main: loop {
-        let seat = &mut seats[active];
-        let cfg = &seat.cfg;
-        let repo = seat.repo.as_path();
+        // A seat is opened or switched here, between ticks, so no seat borrow is live yet.
+        match pending_seat_op.take() {
+            Some(seats::SeatOp::Quit) => {
+                let working: Vec<String> = seats
+                    .iter()
+                    .flat_map(|seat| seat.panes.iter())
+                    .filter(|p| matches!(p.state(), PaneState::Working))
+                    .map(|p| p.title().to_string())
+                    .collect();
+                if working.is_empty() {
+                    let pane_count = seats.iter().map(|seat| seat.panes.len()).sum();
+                    seats::quit_all_seats(&mut seats, active, &overlay, state, &mut errors);
+                    render_shutting_down(&mut terminal, pane_count);
+                    break 0;
+                }
+                overlay = ui::Overlay::QuitConfirm(working);
+            }
+            Some(op) => {
+                goto_after_switch = seats::apply_seat_op(
+                    op,
+                    &mut seats,
+                    &mut active,
+                    state,
+                    &mut notices,
+                    &mut tree_view,
+                    &mut pending_seats,
+                );
+            }
+            None => {}
+        }
+        if !pending_seats.is_empty() {
+            let main = effective_main(Rect::new(0, 0, term_cols, term_rows), sidebar_cols, zoomed);
+            seats::finish_pending_seats(
+                &mut pending_seats,
+                &mut seats,
+                &mut active,
+                env,
+                state,
+                &mut errors,
+                &mut notices,
+                &mut overlay,
+                &mut tree_view,
+                &facts_refresher,
+                (main.width.max(1), main.height.max(1)),
+            );
+        }
+        // One dialog at a time, and never over another overlay: a question waits its turn.
+        if intake_reply.is_none()
+            && matches!(overlay, ui::Overlay::None)
+            && let Some(ask) = seats::next_intake_ask(&pending_seats)
+        {
+            overlay =
+                ui::Overlay::SeatIntake(super::chat::intake::IntakeDialog::new(&ask.question));
+            intake_reply = Some(ask.reply);
+        }
+        if seats.is_empty() {
+            // The last seat ended while another is still opening: stay up until it finishes.
+            if seats::dashboard_is_done(&seats, &pending_seats) {
+                all_panes_ended = true;
+                break empty_exit_code(&reaped_codes);
+            }
+            wait_for_pending_seat(
+                &mut terminal,
+                &mut overlay,
+                &mut intake_reply,
+                &mut pending_seats,
+                render_tick,
+            );
+            continue 'main;
+        }
         // Log only changed loop state each tick.
         let tick_started = Instant::now();
         let previous_tick = tick_started.saturating_duration_since(last_tick_started);
@@ -490,11 +536,11 @@ fn run_dashboard_inner(
                 LoopState {
                     prefix_armed,
                     overlay: overlay_name(&overlay),
-                    panes: seat.panes.len(),
-                    focused: seat.focused,
-                    focused_alt: seat
+                    panes: seats[active].panes.len(),
+                    focused: seats[active].focused,
+                    focused_alt: seats[active]
                         .panes
-                        .get(seat.focused)
+                        .get(seats[active].focused)
                         .is_some_and(Pane::alternate_screen),
                 },
                 previous_tick,
@@ -502,42 +548,56 @@ fn run_dashboard_inner(
         }
         // Snapshot selected text before draining output so cancellation compares the affected rows.
         let selection_before = selection.as_ref().and_then(|sel| {
-            seat.panes
+            seats
                 .iter()
+                .flat_map(|seat| seat.panes.iter())
                 .find(|pane| pane.short() == sel.pane_short)
                 .and_then(|pane| selection_snapshot(pane.screen(), sel))
         });
-        // Share one vt100 byte budget across all panes, focused first with rotating unfocused order (#330).
+        // Share one vt100 byte budget across every seat's panes, the active seat's focused pane first, rotating the rest (#330).
+        let slots: Vec<(usize, usize)> = seats
+            .iter()
+            .enumerate()
+            .flat_map(|(s, seat)| (0..seat.panes.len()).map(move |p| (s, p)))
+            .collect();
+        let focused_slot = slots
+            .iter()
+            .position(|&slot| slot == (active, seats[active].focused))
+            .unwrap_or(slots.len());
         let produced_output = drain_shared_budget(
-            seat.panes.len(),
-            seat.focused,
+            slots.len(),
+            focused_slot,
             drain_rotation,
             pane::DRAIN_BUDGET_BYTES,
             |idx, remaining| {
-                let (any, _more, used) = seat.panes[idx].drain_with_budget(remaining);
+                let (s, p) = slots[idx];
+                let (any, _more, used) = seats[s].panes[p].drain_with_budget(remaining);
                 (any, used)
             },
         );
         drain_rotation = drain_rotation.wrapping_add(1);
         for idx in produced_output {
+            let (s, p) = slots[idx];
             // Cancel selection only when child output changes the selected grid rows.
             if let Some(sel) = selection.as_ref()
-                && output_cancels_selection(sel, seat.panes[idx].short())
+                && output_cancels_selection(sel, seats[s].panes[p].short())
             {
                 let unchanged = selection_before.as_ref().is_some_and(|before| {
-                    selection_snapshot(seat.panes[idx].screen(), sel).as_ref() == Some(before)
+                    selection_snapshot(seats[s].panes[p].screen(), sel).as_ref() == Some(before)
                 });
                 if !unchanged {
                     selection = None;
                 }
             }
         }
-        for pane in seat.panes.iter_mut() {
-            pane.on_turn_signal();
-            pane.auto_compact(cfg);
-        }
-        // Read native multi-agent UI facts from durable runtime records (#490).
-        {
+        for seat in seats.iter_mut() {
+            let cfg = &seat.cfg;
+            let repo = seat.repo.as_path();
+            for pane in seat.panes.iter_mut() {
+                pane.on_turn_signal();
+                pane.auto_compact(cfg);
+            }
+            // Read native multi-agent UI facts from durable runtime records (#490).
             let now = super::state::now_secs();
             for pane in seat.panes.iter_mut() {
                 if let Some(native) = pane.native_mut()
@@ -546,63 +606,67 @@ fn run_dashboard_inner(
                     native.refresh_records(cfg, env, now);
                 }
             }
-        }
-        // Settle before shutdown or reap can forget the seat, or abort cannot
-        // restore a dead successor. Keep settling even if auto-rollover is disabled
-        // mid-transaction; the switch only stops new preparations (#440, #780).
-        settle_pending_rollover(
-            &mut seat.panes,
-            cfg,
-            repo,
-            state,
-            &mut seat.pending_rollover,
-            &mut errors,
-        );
-        enforce_pane_token_budgets(
-            &mut seat.panes,
-            cfg,
-            &mut errors,
-            &mut last_budget_sweep,
-            Instant::now(),
-        );
-        enforce_pane_deadlines(
-            &mut seat.panes,
-            cfg,
-            &mut errors,
-            &mut last_deadline_sweep,
-            Instant::now(),
-        );
-        // Remove exited panes after releasing their registry and socket state.
-        confirm_pane_submissions(
-            &mut seat.panes,
-            state,
-            cfg,
-            &mut errors,
-            &mut notices,
-            Instant::now(),
-        );
-        let reap_confirmations = reap_ended_panes(
-            &mut seat.panes,
-            &mut seat.nudge_queues,
-            cfg,
-            state,
-            repo,
-            &mut seat.focused,
-            &mut seat.selected,
-            &mut errors,
-            &mut reaped_codes,
-            &mut reaped_recent,
-            &mut last_exited,
-            &mut seat.retained_ended,
-            &mut seat.kept_requests,
-        );
-        for line in reap_confirmations {
-            push_notice(&mut notices, Instant::now(), line);
+            // Settle before shutdown or reap can forget the seat, or abort cannot
+            // restore a dead successor. Keep settling even if auto-rollover is disabled
+            // mid-transaction; the switch only stops new preparations (#440, #780).
+            settle_pending_rollover(
+                &mut seat.panes,
+                cfg,
+                repo,
+                state,
+                &mut seat.pending_rollover,
+                &mut errors,
+            );
+            enforce_pane_token_budgets(
+                &mut seat.panes,
+                cfg,
+                &mut errors,
+                &mut seat.last_budget_sweep,
+                Instant::now(),
+            );
+            enforce_pane_deadlines(
+                &mut seat.panes,
+                cfg,
+                &mut errors,
+                &mut seat.last_deadline_sweep,
+                Instant::now(),
+            );
+            // Remove exited panes after releasing their registry and socket state.
+            confirm_pane_submissions(
+                &mut seat.panes,
+                state,
+                cfg,
+                &mut errors,
+                &mut notices,
+                Instant::now(),
+            );
+            let reap_confirmations = reap_ended_panes(
+                &mut seat.panes,
+                &mut seat.nudge_queues,
+                cfg,
+                state,
+                repo,
+                &mut seat.focused,
+                &mut seat.selected,
+                &mut errors,
+                &mut reaped_codes,
+                &mut reaped_recent,
+                &mut last_exited,
+                &mut seat.retained_ended,
+                &mut seat.kept_requests,
+            );
+            for line in reap_confirmations {
+                push_notice(&mut notices, Instant::now(), line);
+            }
         }
 
         // Approvals inbox (#840): drain requests, then give the strip its rows (none while nothing is pending).
         if let Some(hub) = approvals_hub.as_mut() {
-            hub.poll(&|short| seat.panes.iter().any(|pane| pane.short() == short));
+            hub.poll(&|short| {
+                seats
+                    .iter()
+                    .any(|seat| seat.panes.iter().any(|pane| pane.short() == short))
+            });
             // A pane answer, allow or deny, leaves a tool_result in the transcript; no hook need fire for it.
             hub.drop_answered_released();
             // A released request stays while its prompt is open, latched or still unconfirmed (#864).
@@ -638,38 +702,48 @@ fn run_dashboard_inner(
             (m.width.max(1), m.height.max(1))
         };
         // Drain pending spawn requests before deciding that an empty dashboard should exit.
-        let panes_before_requests = seat.panes.len();
-        // ...on its own `SPAWN_REQUEST_POLL` cadence rather than every tick:
-        // the directory reads are what cost, and they must not sit between
-        // the operator's keystroke and the `event::poll` below.
-        let intake_now = Instant::now();
-        if spawn_intake_due(last_spawn_intake, intake_now, seat.panes.is_empty()) {
-            last_spawn_intake = intake_now;
-            handle_spawn_requests(
-                &seat.requests_dir,
-                &mut seat.panes,
-                &mut seat.nudge_queues,
-                cfg,
-                state,
-                repo,
-                pane_size,
-                &mut errors,
-                &mut notices,
-                &mut seat.kept_requests,
-            );
+        for seat in seats.iter_mut() {
+            let panes_before_requests = seat.panes.len();
+            // ...on its own `SPAWN_REQUEST_POLL` cadence rather than every tick:
+            // the directory reads are what cost, and they must not sit between
+            // the operator's keystroke and the `event::poll` below.
+            let intake_now = Instant::now();
+            if spawn_intake_due(seat.last_spawn_intake, intake_now, seat.panes.is_empty()) {
+                seat.last_spawn_intake = intake_now;
+                handle_spawn_requests(
+                    &seat.requests_dir,
+                    &mut seat.panes,
+                    &mut seat.nudge_queues,
+                    &seat.cfg,
+                    state,
+                    &seat.repo,
+                    pane_size,
+                    &mut errors,
+                    &mut notices,
+                    &mut seat.kept_requests,
+                );
+            }
+            // Shift view-only row selection when a new pane is appended.
+            seat.selected = insert_fixup(panes_before_requests, seat.panes.len(), seat.selected);
         }
-        // Shift view-only row selection when a new pane is appended.
-        seat.selected = insert_fixup(panes_before_requests, seat.panes.len(), seat.selected);
 
-        // Quit when no panes remain to supervise, draw or receive input.
-        if should_exit_empty(seat.panes.len(), matches!(overlay, ui::Overlay::Restore(_))) {
-            seat.save_roster(
-                unoffered_candidates(&overlay, &seat.restore_candidates),
-                state,
-            );
-            seat.shutdown(&mut errors);
-            all_panes_ended = true;
-            break empty_exit_code(&reaped_codes);
+        // A seat with no panes left is closed; the dashboard quits once every seat is.
+        let closed = seats::close_empty_seats(
+            &mut seats,
+            &mut active,
+            matches!(overlay, ui::Overlay::Restore(_)),
+            state,
+            &mut errors,
+        );
+        if seats.is_empty() {
+            if seats::dashboard_is_done(&seats, &pending_seats) {
+                all_panes_ended = true;
+                break empty_exit_code(&reaped_codes);
+            }
+            continue 'main;
+        }
+        if closed > 0 {
+            facts_refresher.publish_owners(seats.iter().map(OwnerInputs::of).collect());
         }
 
         // H3: the disk-backed sweep and the nudge-marker claim run at most
@@ -678,32 +752,36 @@ fn run_dashboard_inner(
         // drain below stays every tick: it is cheap and delivers an
         // operator's queued nudge the moment its pane goes idle.
         let sweep_now = Instant::now();
-        if due(last_mail_sweep, sweep_now, FACTS_THROTTLE) {
-            last_mail_sweep = sweep_now;
-            latch_codex_approval(&mut seat.panes, state);
-            mail_sweep(
-                &mut seat.panes,
-                cfg,
-                state,
-                repo,
-                &mut advised_mail,
-                &mut errors,
-            );
-            claim_pane_nudges(&seat.panes, state, &mut notices, sweep_now);
-            // Run the one-shot report reminder on the mail sweep cadence (#115).
-            report_back_reminder_sweep(&mut seat.panes, state, &mut errors);
-            let slug = super::state::repo_slug(repo);
-            for pane in &mut seat.panes {
-                report_idle_unread_mail(
-                    pane,
-                    state,
+        for seat in seats.iter_mut() {
+            let cfg = &seat.cfg;
+            let repo = seat.repo.as_path();
+            if due(seat.last_mail_sweep, sweep_now, FACTS_THROTTLE) {
+                seat.last_mail_sweep = sweep_now;
+                latch_codex_approval(&mut seat.panes, state);
+                mail_sweep(
+                    &mut seat.panes,
                     cfg,
-                    &slug,
+                    state,
+                    repo,
+                    &mut advised_mail,
                     &mut errors,
-                    &mut notices,
-                    super::state::now_secs(),
-                    facts_cache.disk.mail_by_session.get(pane.short()).copied(),
                 );
+                claim_pane_nudges(&seat.panes, state, &mut notices, sweep_now);
+                // Run the one-shot report reminder on the mail sweep cadence (#115).
+                report_back_reminder_sweep(&mut seat.panes, state, &mut errors);
+                let slug = super::state::repo_slug(repo);
+                for pane in &mut seat.panes {
+                    report_idle_unread_mail(
+                        pane,
+                        state,
+                        cfg,
+                        &slug,
+                        &mut errors,
+                        &mut notices,
+                        super::state::now_secs(),
+                        facts_cache.disk.mail_by_session.get(pane.short()).copied(),
+                    );
+                }
             }
         }
         // Dash refresh PR2: the JEV sidebar section, on its own coarser
@@ -711,8 +789,11 @@ fn run_dashboard_inner(
         // (the section only ever needs 24h-rollup freshness).
         if due(last_jev_refresh, sweep_now, JEV_THROTTLE) {
             last_jev_refresh = sweep_now;
-            let jev_sessions = jev_session_snapshot(&mut jev_dashboard_sessions, &seat.panes);
-            facts_cache.disk.jev = jev_section_fact(cfg, state, &jev_sessions);
+            let mut jev_sessions = BTreeSet::new();
+            for seat in &seats {
+                jev_sessions = jev_session_snapshot(&mut jev_dashboard_sessions, &seat.panes);
+            }
+            facts_cache.disk.jev = jev_section_fact(&seats[active].cfg, state, &jev_sessions);
             let last_now = facts_cache.disk.jev.as_ref().and_then(|fact| match fact {
                 ui::JevSectionFact::Active { last, .. } => {
                     last.as_ref().map(|l| (l.site.clone(), l.age_secs))
@@ -731,37 +812,41 @@ fn run_dashboard_inner(
             jev_last_seen = last_now;
         }
         // Evaluate rollover on a slower cadence but check an open transaction for readiness each tick (#358).
-        if seat.pending_rollover.is_none() {
-            let eval_due = due_advancing(
-                &mut seat.last_rollover_eval,
-                sweep_now,
-                super::rollover::evaluate_interval(cfg, seat.reactive_pending),
-            );
-            if eval_due && seat.auto_rollover.is_enabled() {
-                let live_cfg = seat.auto_rollover.patched(cfg);
-                rollover_sweep(
-                    &mut seat.panes,
-                    &live_cfg,
-                    repo,
-                    state,
-                    &mut seat.pending_rollover,
-                    &mut errors,
-                    &mut seat.seat_headroom_pct,
+        for seat in seats.iter_mut() {
+            let cfg = &seat.cfg;
+            let repo = seat.repo.as_path();
+            if seat.pending_rollover.is_none() {
+                let eval_due = due_advancing(
+                    &mut seat.last_rollover_eval,
+                    sweep_now,
+                    super::rollover::evaluate_interval(cfg, seat.reactive_pending),
                 );
-                seat.reactive_pending = seat
-                    .panes
-                    .iter()
-                    .find(|pane| pane.role() == prompt::PromptRole::Orchestrator)
-                    .and_then(|pane| super::seat::load(state, pane.short()))
-                    .and_then(|seat| seat.pending)
-                    .is_some_and(|pending| {
-                        matches!(pending.cause, super::seat::Cause::Reactive { .. })
-                    });
+                if eval_due && seat.auto_rollover.is_enabled() {
+                    let live_cfg = seat.auto_rollover.patched(cfg);
+                    rollover_sweep(
+                        &mut seat.panes,
+                        &live_cfg,
+                        repo,
+                        state,
+                        &mut seat.pending_rollover,
+                        &mut errors,
+                        &mut seat.seat_headroom_pct,
+                    );
+                    seat.reactive_pending = seat
+                        .panes
+                        .iter()
+                        .find(|pane| pane.role() == prompt::PromptRole::Orchestrator)
+                        .and_then(|pane| super::seat::load(state, pane.short()))
+                        .and_then(|seat| seat.pending)
+                        .is_some_and(|pending| {
+                            matches!(pending.cause, super::seat::Cause::Reactive { .. })
+                        });
+                }
             }
+            deliver_queued_nudges(&mut seat.panes, &mut seat.nudge_queues, &mut errors);
+            // Drain deferred submit deadlines every tick so carriage returns do not wait for the mail cadence.
+            drain_pending_submits(&mut seat.panes, &mut errors, state, cfg, &mut notices);
         }
-        deliver_queued_nudges(&mut seat.panes, &mut seat.nudge_queues, &mut errors);
-        // Drain deferred submit deadlines every tick so carriage returns do not wait for the mail cadence.
-        drain_pending_submits(&mut seat.panes, &mut errors, state, cfg, &mut notices);
 
         // Build rows before input: nudge routing and selection clamps must use
         // this tick's rows, not a snapshot drawn after the keystroke.
@@ -789,20 +874,48 @@ fn run_dashboard_inner(
         let facts_now = Instant::now();
         // Snapshot prior mail counts before refresh to detect only newly increased counts.
         let mail_before_refresh = facts_cache.disk.mail_by_session.clone();
-        let facts_refreshed = facts_cache.refresh_seats_if_due(
-            state,
-            &[SeatFacts {
+        let seat_facts: Vec<SeatFacts<'_>> = seats
+            .iter()
+            .map(|seat| SeatFacts {
                 owner: FactsOwner {
-                    repo,
-                    agent_name: &seat.agent_name,
+                    repo: &seat.repo,
                     session_short: &seat.short,
                 },
-                cfg,
+                cfg: &seat.cfg,
                 panes: &seat.panes,
-            }],
-            facts_now,
-            || facts_refresher.take_latest(facts_now),
+            })
+            .collect();
+        let facts_refreshed =
+            facts_cache.refresh_seats_if_due(state, &seat_facts, facts_now, || {
+                facts_refresher.take_latest(facts_now)
+            });
+        drop(seat_facts);
+        // What the refresher's next cycle should load groups for: every seat's live panes, deduped.
+        // One lock per throttled tick, held for a `Vec` swap and nothing else.
+        let seat_chips = seats::seat_chips(
+            &seats,
+            active,
+            &pending_seats,
+            &facts_cache.disk.attention,
+            &approvals_hub
+                .as_ref()
+                .map(super::approvals::Hub::shorts)
+                .unwrap_or_default(),
         );
+        let all_pane_shorts: Vec<String> = seats
+            .iter()
+            .flat_map(|seat| seat.panes.iter().map(|p| p.short().to_string()))
+            .collect();
+        if facts_refreshed {
+            let group_ids: HashSet<&str> = seats
+                .iter()
+                .flat_map(|seat| seat.panes.iter().filter_map(Pane::work_group_id))
+                .collect();
+            facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
+        }
+        let seat = &mut seats[active];
+        let cfg = &seat.cfg;
+        let repo = seat.repo.as_path();
         tree_view.poll();
         if let Some(why) = tree_view.drive_focus(&mut seat.panes, Instant::now()) {
             push_notice(&mut notices, Instant::now(), why);
@@ -827,19 +940,11 @@ fn run_dashboard_inner(
             });
         }
         if facts_refreshed {
-            // What the refresher's next cycle should load groups for: this
-            // tick's live panes, deduped. One lock per throttled tick, held
-            // for a `Vec` swap and nothing else.
-            let group_ids: HashSet<&str> =
-                seat.panes.iter().filter_map(Pane::work_group_id).collect();
-            facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
             // Exactly the rows the sidebar can draw, and only on the tick the
             // rest of the facts were re-read: the glyph column must never put
             // a file read on a frame.
-            let pane_shorts: Vec<String> =
-                seat.panes.iter().map(|p| p.short().to_string()).collect();
             let shorts = attention_row_shorts(
-                &pane_shorts,
+                &all_pane_shorts,
                 &seat.retained_ended,
                 &facts_cache.registry,
                 std::process::id(),
@@ -916,7 +1021,9 @@ fn run_dashboard_inner(
                 .any(|(record, _)| &record.short == short)
         });
         let visible_registry: Vec<(sessions::Record, sessions::Liveness)> = facts_cache
-            .registry
+            .owner_facts(&seat.short)
+            .map(|owner| owner.registry.as_slice())
+            .unwrap_or_default()
             .iter()
             .filter(|(record, _)| !reaped_recent.contains(&record.short))
             .cloned()
@@ -941,6 +1048,12 @@ fn run_dashboard_inner(
         );
         let total_rows = rows.len();
         seat.selected = seat.selected.min(total_rows.saturating_sub(1));
+        if let Some(short) = goto_after_switch.take() {
+            reveal_sidebar = true;
+            chrome_selection = None;
+            (seat.selected, seat.focused) = select_row(&short, &rows, seat.selected, seat.focused);
+            tree_view.open_chat();
+        }
 
         // Drain a bounded batch of queued input after the first poll, then run maintenance and redraw.
         let mut drained = 0usize;
@@ -1197,10 +1310,42 @@ fn run_dashboard_inner(
                                             // dialog pending: it *is* the open overlay.
                                             // `deferred_restore` (G3) is independent of
                                             // that and still owed regardless.
-                                            seat.save_roster(&[], state);
-                                            render_shutting_down(&mut terminal, seat.panes.len());
-                                            seat.shutdown(&mut errors);
+                                            let pane_count =
+                                                seats.iter().map(|s| s.panes.len()).sum();
+                                            seats::quit_all_seats(
+                                                &mut seats,
+                                                active,
+                                                &overlay,
+                                                state,
+                                                &mut errors,
+                                            );
+                                            render_shutting_down(&mut terminal, pane_count);
                                             break 'main 0;
+                                        }
+                                    }
+                                    ui::Overlay::SeatIntake(dialog) => {
+                                        overlay = ui::Overlay::SeatIntake(dialog);
+                                        seats::drive_intake_dialog(
+                                            &mut overlay,
+                                            &mut intake_reply,
+                                            key,
+                                        );
+                                    }
+                                    ui::Overlay::NewSeat(draft) => {
+                                        let (next, effect) = new_seat_overlay_reduce(draft, key);
+                                        overlay = match next {
+                                            Some(d) => ui::Overlay::NewSeat(d),
+                                            None => ui::Overlay::None,
+                                        };
+                                        match effect {
+                                            Some(NewSeatEffect::Notice(note)) => {
+                                                push_notice(&mut notices, Instant::now(), note);
+                                            }
+                                            Some(NewSeatEffect::Submit { repo, agent, task }) => {
+                                                pending_seat_op =
+                                                    Some(seats::SeatOp::Open { repo, agent, task });
+                                            }
+                                            None => {}
                                         }
                                     }
                                     ui::Overlay::Spawn(draft) => {
@@ -2257,24 +2402,19 @@ fn run_dashboard_inner(
                                         tree_view.chord_toggle()
                                     }
                                     InputVerdict::Dash(DashAction::Quit) => {
-                                        let working: Vec<String> = seat
-                                            .panes
-                                            .iter()
-                                            .filter(|p| matches!(p.state(), PaneState::Working))
-                                            .map(|p| p.title().to_string())
-                                            .collect();
-                                        if working.is_empty() {
-                                            // Reached only with no overlay open (this
-                                            // arm is the no-overlay branch), so there
-                                            // is nothing unoffered to hand back --
-                                            // `deferred_restore` (G3) aside, which is
-                                            // still owed regardless of overlay state.
-                                            seat.save_roster(&[], state);
-                                            render_shutting_down(&mut terminal, seat.panes.len());
-                                            seat.shutdown(&mut errors);
-                                            break 'main 0;
-                                        }
-                                        overlay = ui::Overlay::QuitConfirm(working);
+                                        pending_seat_op = Some(seats::SeatOp::Quit);
+                                    }
+                                    InputVerdict::Dash(DashAction::NewSeat) => {
+                                        overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
+                                    }
+                                    InputVerdict::Dash(DashAction::GotoSeat(index)) => {
+                                        pending_seat_op = Some(seats::SeatOp::Switch(index));
+                                    }
+                                    InputVerdict::Dash(DashAction::NextSeat) => {
+                                        pending_seat_op = Some(seats::SeatOp::Cycle(1));
+                                    }
+                                    InputVerdict::Dash(DashAction::PrevSeat) => {
+                                        pending_seat_op = Some(seats::SeatOp::Cycle(-1));
                                     }
                                     // Opens the corresponding overlay seam Task 4
                                     // defined. Spawn's own reducer is Task 10/11's;
@@ -2364,17 +2504,29 @@ fn run_dashboard_inner(
                                         if let Some(next) = outcome.overlay {
                                             overlay = next;
                                         }
-                                        if let Some(short) = outcome.goto {
-                                            reveal_sidebar = true;
-                                            chrome_selection = None;
-                                            (seat.selected, seat.focused) = select_row(
-                                                &short,
-                                                &rows,
-                                                seat.selected,
-                                                seat.focused,
-                                            );
-                                            // From the tree the pane opens as a chat, not as the dashboard.
-                                            tree_view.open_chat();
+                                        match outcome.goto {
+                                            // The pane lives in another seat: switch there first.
+                                            Some(short)
+                                                if !seat
+                                                    .panes
+                                                    .iter()
+                                                    .any(|p| p.short() == short) =>
+                                            {
+                                                pending_seat_op = Some(seats::SeatOp::Goto(short));
+                                            }
+                                            Some(short) => {
+                                                reveal_sidebar = true;
+                                                chrome_selection = None;
+                                                (seat.selected, seat.focused) = select_row(
+                                                    &short,
+                                                    &rows,
+                                                    seat.selected,
+                                                    seat.focused,
+                                                );
+                                                // From the tree the pane opens as a chat, not as the dashboard.
+                                                tree_view.open_chat();
+                                            }
+                                            None => {}
                                         }
                                     }
                                     InputVerdict::Dash(DashAction::ShowJevErrors) => {
@@ -2787,12 +2939,9 @@ fn run_dashboard_inner(
                 "dashboard: the input stream stopped answering; quitting".to_string(),
             );
             // Return unanswered restore candidates to the next roster on exit.
-            seat.save_roster(
-                unoffered_candidates(&overlay, &seat.restore_candidates),
-                state,
-            );
-            render_shutting_down(&mut terminal, seat.panes.len());
-            seat.shutdown(&mut errors);
+            let pane_count = seats.iter().map(|s| s.panes.len()).sum();
+            seats::quit_all_seats(&mut seats, active, &overlay, state, &mut errors);
+            render_shutting_down(&mut terminal, pane_count);
             break 0;
         }
 
@@ -2933,6 +3082,7 @@ fn run_dashboard_inner(
         facts.approvals = approvals_hub
             .as_ref()
             .map_or(0, super::approvals::Hub::count);
+        facts.seats = seat_chips;
         // Build the focused pane's footer from this tick's cached sidebar row (#209).
         facts.tip = first_run_tip.then(|| ui::FIRST_RUN_TIP.as_str());
         facts.hints.alive = rows
@@ -3419,6 +3569,7 @@ fn run_dashboard_inner(
         }
     };
 
+    seats::cancel_pending_intakes(&mut pending_seats, &mut intake_reply, &mut overlay);
     teardown_terminal(keyboard_enhancement_pushed);
     restore_panic_hook(&previous_panic_hook);
     // Print teardown messages after leaving the alternate screen so they remain in shell scrollback.
@@ -3799,6 +3950,44 @@ fn abort_setup(panes: &mut [Pane], cfg: &CtxConfig, requests_dir: &Path) {
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Draw shutdown progress best-effort before pane teardown.
+/// One tick with no seat open and a seat still opening: draws the wait (and the intake dialog, if
+/// the opening seat asked one) and takes the keys that answer or cancel it.
+fn wait_for_pending_seat(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    overlay: &mut ui::Overlay,
+    intake_reply: &mut Option<mpsc::Sender<super::chat::intake::IntakeAnswer>>,
+    pending: &mut Vec<seats::PendingSeat>,
+    tick: usize,
+) {
+    let waiting_on = pending
+        .first()
+        .map(|seat| seat.repo.display().to_string())
+        .unwrap_or_default();
+    let message = format!("opening a seat in {waiting_on}\u{2026} (esc cancels)");
+    let _ = terminal.draw(|f| {
+        let area = f.area();
+        ui::render_center_message(f, area, &message);
+        ui::render_overlay(f, area, overlay, tick);
+    });
+    if !event::poll(Duration::from_millis(50)).unwrap_or(false) {
+        return;
+    }
+    let Ok(Event::Key(key)) = event::read() else {
+        return;
+    };
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+    if matches!(overlay, ui::Overlay::SeatIntake(_)) {
+        seats::drive_intake_dialog(overlay, intake_reply, key);
+        return;
+    }
+    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+    if key.code == KeyCode::Esc || ctrl_c {
+        seats::cancel_pending_intakes(pending, intake_reply, overlay);
+    }
+}
+
 fn render_shutting_down(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, pane_count: usize) {
     let msg = format!("shutting down {pane_count} pane(s)\u{2026}");
     let _ = terminal.draw(|f| {
@@ -3810,22 +3999,40 @@ fn render_shutting_down(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, p
 /// Ask every pane to quit before waiting on one shared grace window;
 /// serial per-pane waits could hold the alternate screen for N timeouts.
 fn shutdown_all(panes: &mut [Pane], cfg: &CtxConfig, errors: &mut ErrorLog) {
-    for pane in panes.iter_mut() {
-        let quit_sequence = adapters::select(Some(pane.agent()), &[], cfg)
-            .map(|adapter| adapter.quit_sequence())
-            .unwrap_or("");
-        pane.request_quit(quit_sequence);
+    shutdown_groups(&mut [(panes, cfg)], SHUTDOWN_GRACE, errors);
+}
+
+/// [`shutdown_all`] over several groups of panes (one per seat, each with its own config): every
+/// pane is asked to quit first, then ONE `grace` window covers all of them, then stragglers are forced.
+fn shutdown_groups(
+    groups: &mut [(&mut [Pane], &CtxConfig)],
+    grace: Duration,
+    errors: &mut ErrorLog,
+) {
+    for (panes, cfg) in groups.iter_mut() {
+        for pane in panes.iter_mut() {
+            let quit_sequence = adapters::select(Some(pane.agent()), &[], cfg)
+                .map(|adapter| adapter.quit_sequence())
+                .unwrap_or("");
+            pane.request_quit(quit_sequence);
+        }
     }
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        if panes.iter_mut().all(|pane| pane.try_exited()) {
+        let mut all_exited = true;
+        for (panes, _) in groups.iter_mut() {
+            all_exited &= panes.iter_mut().all(|pane| pane.try_exited());
+        }
+        if all_exited {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    for pane in panes.iter_mut() {
-        if let Err(e) = pane.finish_shutdown() {
-            push_error(errors, format!("shutdown {}: {e}", pane.short()));
+    for (panes, _) in groups.iter_mut() {
+        for pane in panes.iter_mut() {
+            if let Err(e) = pane.finish_shutdown() {
+                push_error(errors, format!("shutdown {}: {e}", pane.short()));
+            }
         }
     }
 }
@@ -3892,7 +4099,6 @@ mod tests {
     pub(super) fn owner(repo: &Path) -> FactsOwner<'_> {
         FactsOwner {
             repo,
-            agent_name: "claude",
             session_short: "sess0000",
         }
     }
@@ -3910,12 +4116,14 @@ mod tests {
         Some(collect_facts_snapshot(
             &FactsInputs {
                 state: state.clone(),
-                repo: repo.to_path_buf(),
-                agent_name: owner.agent_name.to_string(),
-                session_short: owner.session_short.to_string(),
-                mail_enabled: cfg.mail.enabled,
                 cfg: cfg.clone(),
             },
+            &[OwnerInputs {
+                short: owner.session_short.to_string(),
+                repo: repo.to_path_buf(),
+                agent_name: "claude".to_string(),
+                mail_enabled: cfg.mail.enabled,
+            }],
             &[],
         ))
     }

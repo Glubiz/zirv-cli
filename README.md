@@ -630,6 +630,36 @@ shows recent errors, `t` switches to the agent tree (below), `?`/`h` shows
 help, and `q` quits. On quit, the dashboard writes a restore roster so a next
 launch can offer to reopen the same panes.
 
+**Seats.** One dashboard process can host several orchestrators, one per
+repository. `Ctrl+A S` opens the new-seat dialog (repo path, optional agent,
+optional first task); `Tab` moves between the fields and a path that is not a
+directory is rejected with the dialog left open. `Ctrl+A w` / `Ctrl+A W` move to the
+next / previous seat, an approval's `g` switches to the seat that owns the pane,
+and from two seats up the header shows one chip per seat (repo, harness and the
+configured model, so a repo-set `chat.model` stays disclosed), marking the active
+seat and `!` any seat with a pane waiting on you. Each seat loads its own repo's
+config, with the same repo-config narrowing rules as a terminal launch, and has
+its own pane cap, spawn channel (a request directory owned by this process),
+session roster, restore dialog, sidebar rows (a view-only registry row is listed
+only for the seat whose repo family it belongs to) and workflow footer. A seat
+opened with a task runs the same intake as a terminal launch (the harness proxy's
+decision, its workflow auto-start and prompt layer) on a worker thread, so the
+dashboard never waits on it; the header shows the seat as `opening…` meanwhile (clicking a finished seat's chip
+switches to it), and the intake's output arrives as notices, never on the terminal. The task typed in the
+dialog replaces the intake's prompt step. A decision that needs a clarifying answer
+asks it in a dialog (Enter answers, Tab skips and plans anyway), and the plan card
+is a dialog with the terminal card's own choices (arrows or Tab and Enter; "a
+different model" opens a model list); Esc in either cancels the seat before
+anything starts, and quitting the dashboard cancels the same way. One dialog is
+open at a time, over whatever seat is active, and the dashboard stays up while
+a seat is still opening. A repo configured for the native runtime is refused with a notice.
+Later seats never wait at the pacing gate: a soft limit opens the seat with a
+notice, the hard ceiling refuses it. A seat closes when its last pane ends, the
+dashboard exits when no seat is left, and `Ctrl+A q` quits every seat after one
+confirmation. Only the dashboard's own keyboard loop opens a seat: a request
+dropped into any spawn channel can only ever add a pane to the seat that owns the
+channel, never a seat.
+
 `Ctrl+A t` (also in the palette and the help overlay) swaps the dashboard for
 the **orchestrator dashboard** (issues #833, #843) and back. The classic
 dashboard stays the default view and panes keep running and receiving output

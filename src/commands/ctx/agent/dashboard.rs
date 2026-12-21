@@ -502,14 +502,21 @@ fn join_targets_in_order<'a>(
         matches!(c.status, super::super::dash::CandidateStatus::Live { .. })
     };
     let mut ordered: Vec<&'a super::super::dash::DashCandidate> = Vec::new();
-    if let Some(owner) = hosting_dash_pid(state, env)
-        && let Some(host) = candidates.iter().find(
-            |c| matches!(c.status, super::super::dash::CandidateStatus::Live { pid, .. } if pid == owner),
-        )
-    {
-        ordered.push(host);
-    }
     let shorts = dash_shorts_for_repo(state, repo);
+    // One dashboard process hosts several seats, each with its own request directory under the same pid.
+    if let Some(owner) = hosting_dash_pid(state, env) {
+        let same_pid = || {
+            candidates.iter().filter(|c| {
+                matches!(c.status, super::super::dash::CandidateStatus::Live { pid, .. } if pid == owner)
+            })
+        };
+        if let Some(host) = same_pid()
+            .find(|c| candidate_hosts_repo(c, &shorts))
+            .or_else(|| same_pid().next())
+        {
+            ordered.push(host);
+        }
+    }
     if !shorts.is_empty() {
         let own_repo: Vec<super::super::dash::DashCandidate> = candidates
             .iter()
@@ -1797,6 +1804,50 @@ mod tests {
             select_join_target(&state, &candidates, tmp.path(), &|k| plain.get(k).cloned())
                 .expect("a live dashboard is still selected");
         assert_eq!(chosen.requests_dir, foreign);
+    }
+
+    /// One dashboard process hosts several seats, so several request directories
+    /// share the hosting pid: the one whose seat hosts this repo wins, not whichever
+    /// the directory scan listed first.
+    #[test]
+    fn join_targets_prefer_the_hosting_dashboards_seat_for_this_repo() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let state = crate::commands::ctx::state::StateDir::from_root(tmp.path().join("state"));
+        let session = "e84d72bc-1111-4222-8333-444444444444";
+        let short = super::super::super::sessions::short_id(session);
+        let record = super::super::super::sessions::Record::new(
+            session,
+            "claude",
+            tmp.path(),
+            super::super::super::sessions::Verb::Chat,
+        );
+        let _guard = super::super::super::sessions::SessionGuard::register(&state, record);
+
+        let other_seat = state.dash().join("cccc3333-other").join("requests");
+        let this_seat = state.dash().join(format!("{short}-mine")).join("requests");
+        let live = || super::super::super::dash::CandidateStatus::Live {
+            started_at: std::time::SystemTime::now(),
+            pid: std::process::id(),
+        };
+        // The other repo's seat is listed first, so a first-match rule would return it.
+        let candidates = vec![
+            super::super::super::dash::DashCandidate {
+                requests_dir: other_seat,
+                status: live(),
+            },
+            super::super::super::dash::DashCandidate {
+                requests_dir: this_seat.clone(),
+                status: live(),
+            },
+        ];
+        let mut env = base_env(state.root());
+        env.insert(
+            super::super::super::adapters::SESSION_ENV.to_string(),
+            session.to_string(),
+        );
+        let chosen = select_join_target(&state, &candidates, tmp.path(), &|k| env.get(k).cloned())
+            .expect("a live dashboard is selected");
+        assert_eq!(chosen.requests_dir, this_seat);
     }
 
     /// Issue #620, behaviour 2: a dashboard-hosted seat re-registered as

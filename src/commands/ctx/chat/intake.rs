@@ -127,7 +127,7 @@ fn run_flow(
                 }
                 ClarifyOutcome::Skip => {}
                 ClarifyOutcome::Answer(addition) => {
-                    let combined = format!("{request}\n\n{addition}");
+                    let combined = combine_answer(&request, &addition);
                     let Some(redecided) = run_sizing(terminal, cfg, state, repo, &combined)? else {
                         return Ok(IntakeOutcome::Unplanned {
                             request: Some(combined),
@@ -188,6 +188,14 @@ impl TextBuf {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.chars.is_empty()
+    }
+
+    /// The text before and after the cursor, for a dialog that draws its own caret.
+    pub(crate) fn around_cursor(&self) -> (String, String) {
+        (
+            self.chars[..self.cursor].iter().collect(),
+            self.chars[self.cursor..].iter().collect(),
+        )
     }
 
     fn insert(&mut self, c: char) {
@@ -467,6 +475,7 @@ pub(crate) fn apply_choice(
 pub(crate) type Row = (&'static str, String);
 
 /// Plan text uses plain words only: no internal tiers, deciders, domain scores or confidence values.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlanCard {
     pub sentence: String,
     pub seat_rows: Vec<Row>,
@@ -725,6 +734,199 @@ pub(crate) fn summary_line(decision: &ProxyDecision, started_workflow_id: Option
     format!("\u{273b} zirv planned in {secs}s \u{b7} {seat} \u{b7} {workflow}")
 }
 
+// Dialog state for an intake that runs inside a dashboard: the same questions, answered by
+// the dashboard's own overlay instead of this module's inline terminal.
+
+/// What a seat's intake needs the operator to decide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntakeQuestion {
+    Clarify {
+        question: String,
+    },
+    Plan {
+        card: PlanCard,
+        fallback: Option<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntakeAnswer {
+    Cancel,
+    Skip,
+    Answer(String),
+    /// A plan choice; `model` indexes the card's `model_choices` for `DifferentModel`.
+    Choice {
+        choice: PlanChoice,
+        model: Option<usize>,
+    },
+}
+
+/// A question plus the channel its answer goes back on. A dropped reply side reads as `Cancel`.
+pub(crate) struct IntakeAsk {
+    pub question: IntakeQuestion,
+    pub reply: mpsc::Sender<IntakeAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntakeDialog {
+    Clarify {
+        question: String,
+        buf: TextBuf,
+    },
+    Plan {
+        card: PlanCard,
+        fallback: Option<(String, String)>,
+        selected: usize,
+        picking_model: Option<usize>,
+    },
+}
+
+pub(crate) enum DialogStep {
+    Open,
+    Done(IntakeAnswer),
+}
+
+impl IntakeDialog {
+    pub(crate) fn new(question: &IntakeQuestion) -> Self {
+        match question {
+            IntakeQuestion::Clarify { question } => Self::Clarify {
+                question: question.clone(),
+                buf: TextBuf::default(),
+            },
+            IntakeQuestion::Plan { card, fallback } => Self::Plan {
+                card: card.clone(),
+                fallback: fallback.clone(),
+                selected: 0,
+                picking_model: None,
+            },
+        }
+    }
+
+    /// One keystroke. Esc and Ctrl+C always cancel the seat, in every stage.
+    pub(crate) fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> DialogStep {
+        match self {
+            Self::Clarify { buf, .. } => match clarify_step(buf, code, modifiers) {
+                None => DialogStep::Open,
+                Some(ClarifyOutcome::Abandon) => DialogStep::Done(IntakeAnswer::Cancel),
+                Some(ClarifyOutcome::Skip) => DialogStep::Done(IntakeAnswer::Skip),
+                Some(ClarifyOutcome::Answer(text)) => DialogStep::Done(IntakeAnswer::Answer(text)),
+            },
+            Self::Plan {
+                card,
+                picking_model: Some(model),
+                ..
+            } => match model_pick_step(model, card.model_choices.len(), code, modifiers) {
+                ModelPickStep::Pending => DialogStep::Open,
+                ModelPickStep::Abandon => DialogStep::Done(IntakeAnswer::Cancel),
+                ModelPickStep::Chosen(index) => DialogStep::Done(IntakeAnswer::Choice {
+                    choice: PlanChoice::DifferentModel,
+                    model: Some(index),
+                }),
+            },
+            Self::Plan {
+                card,
+                selected,
+                picking_model,
+                ..
+            } => {
+                let code = if code == KeyCode::Tab {
+                    KeyCode::Down
+                } else {
+                    code
+                };
+                match plan_step(card, selected, code, modifiers) {
+                    PlanStep::Pending => DialogStep::Open,
+                    PlanStep::Abandon => DialogStep::Done(IntakeAnswer::Cancel),
+                    PlanStep::Chosen(PlanChoice::DifferentModel) => {
+                        *picking_model = Some(0);
+                        DialogStep::Open
+                    }
+                    PlanStep::Chosen(choice) => DialogStep::Done(IntakeAnswer::Choice {
+                        choice,
+                        model: None,
+                    }),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn title(&self) -> &'static str {
+        match self {
+            Self::Clarify { .. } => "new seat: one question",
+            Self::Plan {
+                picking_model: Some(_),
+                ..
+            } => "new seat: model",
+            Self::Plan { .. } => "new seat: plan",
+        }
+    }
+
+    /// The dialog's text. The focused field shows a caret and the selected choice a marker.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        match self {
+            Self::Clarify { question, buf } => {
+                let (before, after) = buf.around_cursor();
+                vec![
+                    question.clone(),
+                    String::new(),
+                    format!("> {before}\u{2588}{after}"),
+                    "Enter answer, Tab skip and plan anyway, Esc cancel the seat".to_string(),
+                ]
+            }
+            Self::Plan {
+                card,
+                picking_model: Some(model),
+                ..
+            } => {
+                let mut lines: Vec<String> = card
+                    .model_choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, seat)| {
+                        let marker = if i == *model { "\u{276f} " } else { "  " };
+                        format!(
+                            "{marker}{}. {}",
+                            i + 1,
+                            model_display_name(&seat.harness, &seat.model)
+                        )
+                    })
+                    .collect();
+                lines.push("Up/Down choose, Enter confirm, Esc cancel the seat".to_string());
+                lines
+            }
+            Self::Plan {
+                card,
+                fallback,
+                selected,
+                ..
+            } => {
+                let mut lines = Vec::new();
+                if let Some((warning, details)) = fallback {
+                    lines.push(format!("\u{26a0} {warning}"));
+                    lines.push(format!("  {details}"));
+                    lines.push(String::new());
+                }
+                lines.push(card.sentence.clone());
+                lines.push(String::new());
+                for (label, value) in card
+                    .seat_rows
+                    .iter()
+                    .chain([&card.workflow_row, &card.why_row])
+                {
+                    lines.push(format!("  {label:<10}{value}"));
+                }
+                lines.push(String::new());
+                for (i, choice) in card.choices.iter().enumerate() {
+                    let marker = if i == *selected { "\u{276f} " } else { "  " };
+                    lines.push(format!("{marker}{}. {}", i + 1, choice.text()));
+                }
+                lines.push("Up/Down or Tab choose, Enter confirm, Esc cancel the seat".to_string());
+                lines
+            }
+        }
+    }
+}
+
 // Terminal rendering and key loops.
 
 const HINT_STYLE: Style = Style::new().fg(Color::DarkGray);
@@ -887,10 +1089,37 @@ fn draw_sizing(area: Rect, buf: &mut Buffer, elapsed_secs: u64) {
     );
 }
 
-enum ClarifyOutcome {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClarifyOutcome {
     Abandon,
     Skip,
     Answer(String),
+}
+
+/// The request with the operator's clarifying answer appended, as the re-sizing step sees it.
+pub(crate) fn combine_answer(request: &str, addition: &str) -> String {
+    format!("{request}\n\n{addition}")
+}
+
+/// Pure: one keystroke against the clarifying question. Tab skips, an empty Enter skips too, and
+/// a typed Enter answers; every other key edits the buffer. `None` keeps the question open.
+pub(crate) fn clarify_step(
+    buf: &mut TextBuf,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Option<ClarifyOutcome> {
+    if code == KeyCode::Tab {
+        return Some(ClarifyOutcome::Skip);
+    }
+    match text_key_action(code, modifiers) {
+        TextKeyAction::Submit if buf.is_empty() => Some(ClarifyOutcome::Skip),
+        TextKeyAction::Submit => Some(ClarifyOutcome::Answer(buf.text())),
+        TextKeyAction::Abandon => Some(ClarifyOutcome::Abandon),
+        action => {
+            apply_text_key(buf, action);
+            None
+        }
+    }
 }
 
 fn run_clarify(terminal: &mut Term, decision: &ProxyDecision) -> io::Result<ClarifyOutcome> {
@@ -901,23 +1130,9 @@ fn run_clarify(terminal: &mut Term, decision: &ProxyDecision) -> io::Result<Clar
         if event::poll(Duration::from_millis(90))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
+            && let Some(outcome) = clarify_step(&mut buf, key.code, key.modifiers)
         {
-            if key.code == KeyCode::Tab {
-                return Ok(ClarifyOutcome::Skip);
-            }
-            match text_key_action(key.code, key.modifiers) {
-                TextKeyAction::Submit => {
-                    return Ok(if buf.is_empty() {
-                        ClarifyOutcome::Skip
-                    } else {
-                        ClarifyOutcome::Answer(buf.text())
-                    });
-                }
-                TextKeyAction::Abandon => return Ok(ClarifyOutcome::Abandon),
-                action => {
-                    apply_text_key(&mut buf, action);
-                }
-            }
+            return Ok(outcome);
         }
     }
 }
@@ -961,10 +1176,65 @@ fn draw_clarify(area: Rect, buf: &mut Buffer, question: &str, line: &TextBuf) {
     }
 }
 
-enum PlanResult {
+pub(crate) enum PlanResult {
     Abandon,
     EditTask(String),
     Confirm(Box<ProxyDecision>),
+}
+
+pub(crate) enum PlanStep {
+    Pending,
+    Abandon,
+    Chosen(PlanChoice),
+}
+
+/// Pure: one keystroke against the plan card. Arrows and digits move `selected`; Enter picks the
+/// selected choice (a model change needs an alternative to offer); Esc abandons.
+pub(crate) fn plan_step(
+    card: &PlanCard,
+    selected: &mut usize,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> PlanStep {
+    let count = card.choices.len();
+    match plan_key_action(code, modifiers) {
+        PlanKeyAction::Abandon => PlanStep::Abandon,
+        PlanKeyAction::Up => {
+            *selected = selected.checked_sub(1).unwrap_or(count - 1);
+            PlanStep::Pending
+        }
+        PlanKeyAction::Down => {
+            *selected = (*selected + 1) % count;
+            PlanStep::Pending
+        }
+        PlanKeyAction::Choose(i) if i < count => {
+            *selected = i;
+            PlanStep::Pending
+        }
+        PlanKeyAction::Choose(_) | PlanKeyAction::Ignored => PlanStep::Pending,
+        PlanKeyAction::Confirm => match card.choices.get(*selected).copied() {
+            Some(PlanChoice::DifferentModel) if card.model_choices.is_empty() => PlanStep::Pending,
+            Some(choice) => PlanStep::Chosen(choice),
+            None => PlanStep::Pending,
+        },
+    }
+}
+
+/// Pure: the intake result of a picked plan choice. `seat` is the model picked for
+/// `DifferentModel`; no pick abandons the plan.
+pub(crate) fn plan_outcome(
+    decision: ProxyDecision,
+    choice: PlanChoice,
+    request: &str,
+    seat: Option<&proxy::decision::Seat>,
+) -> PlanResult {
+    match choice {
+        PlanChoice::EditTask => PlanResult::EditTask(request.to_string()),
+        PlanChoice::DifferentModel if seat.is_none() => PlanResult::Abandon,
+        PlanChoice::Start | PlanChoice::NoWorkflow | PlanChoice::DifferentModel => {
+            PlanResult::Confirm(Box::new(apply_choice(decision, choice, seat)))
+        }
+    }
 }
 
 fn run_plan(
@@ -977,7 +1247,6 @@ fn run_plan(
 ) -> io::Result<PlanResult> {
     let card = build_plan_card(cfg, repo, &decision, ready_harnesses);
     let fallback = fallback_notice(cfg, &decision);
-    let choice_count = card.choices.len();
     let mut selected = 0usize;
     loop {
         terminal.draw(|frame| {
@@ -993,46 +1262,20 @@ fn run_plan(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            match plan_key_action(key.code, key.modifiers) {
-                PlanKeyAction::Abandon => return Ok(PlanResult::Abandon),
-                PlanKeyAction::Up => {
-                    selected = selected.checked_sub(1).unwrap_or(choice_count - 1);
+            match plan_step(&card, &mut selected, key.code, key.modifiers) {
+                PlanStep::Pending => {}
+                PlanStep::Abandon => return Ok(PlanResult::Abandon),
+                PlanStep::Chosen(PlanChoice::DifferentModel) => {
+                    let seat = run_model_pick(terminal, &card.model_choices)?;
+                    return Ok(plan_outcome(
+                        decision,
+                        PlanChoice::DifferentModel,
+                        request,
+                        seat.as_ref(),
+                    ));
                 }
-                PlanKeyAction::Down => selected = (selected + 1) % choice_count,
-                PlanKeyAction::Choose(i) if i < choice_count => selected = i,
-                PlanKeyAction::Choose(_) | PlanKeyAction::Ignored => {}
-                PlanKeyAction::Confirm => {
-                    let Some(choice) = card.choices.get(selected).copied() else {
-                        continue;
-                    };
-                    match choice {
-                        PlanChoice::Start => {
-                            return Ok(PlanResult::Confirm(Box::new(decision)));
-                        }
-                        PlanChoice::NoWorkflow => {
-                            return Ok(PlanResult::Confirm(Box::new(apply_choice(
-                                decision, choice, None,
-                            ))));
-                        }
-                        PlanChoice::EditTask => {
-                            return Ok(PlanResult::EditTask(request.to_string()));
-                        }
-                        PlanChoice::DifferentModel => {
-                            if card.model_choices.is_empty() {
-                                continue;
-                            }
-                            match run_model_pick(terminal, &card.model_choices)? {
-                                None => return Ok(PlanResult::Abandon),
-                                Some(seat) => {
-                                    return Ok(PlanResult::Confirm(Box::new(apply_choice(
-                                        decision,
-                                        choice,
-                                        Some(&seat),
-                                    ))));
-                                }
-                            }
-                        }
-                    }
+                PlanStep::Chosen(choice) => {
+                    return Ok(plan_outcome(decision, choice, request, None));
                 }
             }
         }
@@ -1113,6 +1356,39 @@ fn plan_row(label: &str, value: &str) -> Line<'static> {
     ])
 }
 
+pub(crate) enum ModelPickStep {
+    Pending,
+    Abandon,
+    Chosen(usize),
+}
+
+/// Pure: one keystroke against the model list. A digit picks that row at once.
+pub(crate) fn model_pick_step(
+    selected: &mut usize,
+    count: usize,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> ModelPickStep {
+    match code {
+        KeyCode::Esc => ModelPickStep::Abandon,
+        code if is_ctrl_c(code, modifiers) => ModelPickStep::Abandon,
+        KeyCode::Up => {
+            *selected = selected.checked_sub(1).unwrap_or(count - 1);
+            ModelPickStep::Pending
+        }
+        KeyCode::Down => {
+            *selected = (*selected + 1) % count;
+            ModelPickStep::Pending
+        }
+        KeyCode::Enter => ModelPickStep::Chosen(*selected),
+        KeyCode::Char(c) => match c.to_digit(10) {
+            Some(n) if n >= 1 && n as usize <= count => ModelPickStep::Chosen(n as usize - 1),
+            _ => ModelPickStep::Pending,
+        },
+        _ => ModelPickStep::Pending,
+    }
+}
+
 fn run_model_pick(
     terminal: &mut Term,
     choices: &[proxy::decision::Seat],
@@ -1125,21 +1401,10 @@ fn run_model_pick(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            match key.code {
-                KeyCode::Esc => return Ok(None),
-                code if is_ctrl_c(code, key.modifiers) => return Ok(None),
-                KeyCode::Up => selected = selected.checked_sub(1).unwrap_or(choices.len() - 1),
-                KeyCode::Down => selected = (selected + 1) % choices.len(),
-                KeyCode::Enter => return Ok(Some(choices[selected].clone())),
-                KeyCode::Char(c) if c.is_ascii_digit() => {
-                    if let Some(n) = c.to_digit(10) {
-                        let n = n as usize;
-                        if n >= 1 && n <= choices.len() {
-                            return Ok(Some(choices[n - 1].clone()));
-                        }
-                    }
-                }
-                _ => {}
+            match model_pick_step(&mut selected, choices.len(), key.code, key.modifiers) {
+                ModelPickStep::Pending => {}
+                ModelPickStep::Abandon => return Ok(None),
+                ModelPickStep::Chosen(index) => return Ok(Some(choices[index].clone())),
             }
         }
     }
@@ -1223,6 +1488,42 @@ mod tests {
             created_at: 0,
             headless: false,
         }
+    }
+
+    #[test]
+    fn the_dialog_marks_the_selected_choice_and_draws_the_caret_in_the_answer() {
+        let card = build_plan_card(
+            &CtxConfig::default(),
+            Path::new("/tmp/repo"),
+            &sample_single(Some("bugfix")),
+            &[],
+        );
+        let mut plan = IntakeDialog::new(&IntakeQuestion::Plan {
+            card,
+            fallback: None,
+        });
+        assert!(
+            plan.lines()
+                .iter()
+                .any(|l| l.starts_with("\u{276f} 1. Start"))
+        );
+        assert!(matches!(
+            plan.key(KeyCode::Tab, KeyModifiers::NONE),
+            DialogStep::Open
+        ));
+        assert!(plan.lines().iter().any(|l| l.starts_with("\u{276f} 2. ")));
+        let mut ask = IntakeDialog::new(&IntakeQuestion::Clarify {
+            question: "Which part?".to_string(),
+        });
+        for c in "ab".chars() {
+            ask.key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        ask.key(KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(ask.lines()[2], "> a\u{2588}b");
+        assert!(matches!(
+            ask.key(KeyCode::Esc, KeyModifiers::NONE),
+            DialogStep::Done(IntakeAnswer::Cancel)
+        ));
     }
 
     fn sample_orchestrated() -> ProxyDecision {
