@@ -3,9 +3,11 @@
 //!
 //! Trust boundary: a decision travels ONLY from the dashboard process to the hook, on the hook's
 //! own unix-socket connection, and the hook checks that the peer's pid is the session's recorded
-//! `owner_pid`. Request records on disk are display-only data; any same-user process can write
-//! them. The dashboard never accepts a decision from a client, and there is deliberately no CLI,
-//! MCP or mail path that answers a request.
+//! `owner_pid` AND that this `owner_pid` is the hook itself or one of its ancestors (the session
+//! record is agent-writable, so a pid the agent merely wrote there proves nothing; a helper it
+//! spawned is never an ancestor of the hook). Request records on disk are display-only data; any
+//! same-user process can write them. The dashboard never accepts a decision from a client, and
+//! there is deliberately no CLI, MCP or mail path that answers a request.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -530,9 +532,18 @@ pub fn hold_until(
     hold: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Option<Decision> {
+    // The recorded owner lives in a file the agent can rewrite, so it only counts when this hook
+    // descends from it; a helper the agent spawned never does. Refusing falls back to the native dialog.
+    if !super::proc_tree::is_self_or_ancestor(owner_pid) {
+        return None;
+    }
     let stream = UnixStream::connect(sock).ok()?;
     // Anything on this path can bind a socket; only the dashboard that owns the pane may answer.
     if peer_pid(&stream)? != owner_pid {
+        return None;
+    }
+    // Again, now that the peer is known: an owner that died and had its pid recycled is no ancestor.
+    if !super::proc_tree::is_self_or_ancestor(owner_pid) {
         return None;
     }
     stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT)).ok()?;
@@ -1079,7 +1090,8 @@ pub fn hold_for_dashboard_until(
         return None;
     }
     let owner_pid = super::sessions::load_record(state, short)?.owner_pid?;
-    if !super::sessions::is_alive(owner_pid) {
+    // A live ancestor is alive; a forged owner is refused before any request record is written.
+    if !super::proc_tree::is_self_or_ancestor(owner_pid) {
         return None;
     }
     let sock = socket_path(state, owner_pid);
@@ -1634,7 +1646,8 @@ mod tests {
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap_or(0)
             });
-            let wrong = std::process::id().wrapping_add(1);
+            // The parent passes the ancestry gate, so the peer check is what refuses.
+            let wrong = std::os::unix::process::parent_id();
             let got = hold(&sock, wrong, &request("abc123"), Duration::from_secs(5));
             assert_eq!(got, None);
             assert_eq!(
@@ -1660,6 +1673,167 @@ mod tests {
             );
             assert_eq!(got, None);
             assert!(!approvals_dir(&state).exists());
+        }
+
+        fn state_in(tmp: &tempfile::TempDir) -> StateDir {
+            StateDir::resolve(&|_| Some(tmp.path().display().to_string())).expect("state")
+        }
+
+        /// Registers a session whose record names `owner`; returns its short id.
+        fn register_owned_by(state: &StateDir, owner: u32) -> String {
+            let session = "abc12345-2222-4333-8444-555555555555";
+            let mut record = crate::commands::ctx::sessions::Record::new(
+                session,
+                "claude",
+                Path::new("/repo"),
+                crate::commands::ctx::sessions::Verb::Chat,
+            );
+            record.owner_pid = Some(owner);
+            // The guard would delete the record on drop; the temp state dir cleans up instead.
+            std::mem::forget(crate::commands::ctx::sessions::SessionGuard::register(
+                state, record,
+            ));
+            crate::commands::ctx::sessions::short_id(session)
+        }
+
+        fn hold_as_hook(state: &StateDir, short: &str) -> Option<Decision> {
+            hold_for_dashboard(
+                state,
+                short,
+                "Bash",
+                "ls",
+                "ls",
+                RequestDetails::default(),
+                Duration::from_secs(5),
+            )
+        }
+
+        /// Names the state dir the spawned dashboard stand-in serves from.
+        const HELPER_ENV: &str = "ZIRV_TEST_APPROVALS_HELPER_STATE";
+
+        /// Runs only as the child of `hold_refuses_an_owner_pid_that_is_not_an_ancestor`: binds
+        /// `a<own pid>.sock` and answers allow to whoever connects.
+        #[test]
+        fn a_spawned_dashboard_serves_allow() {
+            let Ok(root) = std::env::var(HELPER_ENV) else {
+                return;
+            };
+            let state = StateDir::resolve(&|_| Some(root.clone())).expect("state");
+            std::fs::create_dir_all(state.sockets()).expect("sockets dir");
+            let listener =
+                UnixListener::bind(socket_path(&state, std::process::id())).expect("bind");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("request");
+            (&stream)
+                .write_all(b"{\"decision\":\"allow\"}\n")
+                .expect("reply");
+            std::thread::sleep(Duration::from_millis(600));
+        }
+
+        #[test]
+        fn hold_refuses_an_owner_pid_that_is_not_an_ancestor() {
+            let tmp = sock_dir();
+            let state = state_in(&tmp);
+            let mut helper = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .arg("commands::ctx::approvals::tests::socket::a_spawned_dashboard_serves_allow")
+                .env(HELPER_ENV, tmp.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn helper");
+            let sock = socket_path(&state, helper.id());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !sock.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(sock.exists(), "the helper never bound its socket");
+            // What a forging agent does: rewrite its record so a helper it spawned is the owner.
+            let short = register_owned_by(&state, helper.id());
+            let got = hold_as_hook(&state, &short);
+            helper.kill().ok();
+            helper.wait().ok();
+            assert_eq!(got, None, "a non-ancestor owner must not decide");
+        }
+
+        /// Names the short id of the session the spawned hook stand-in holds for.
+        const HOOK_SHORT_ENV: &str = "ZIRV_TEST_APPROVALS_HOOK_SHORT";
+
+        /// Runs only as the child of `hold_accepts_the_owning_dashboard`: the hook, a descendant
+        /// of the dashboard that owns the session.
+        #[test]
+        fn a_spawned_hook_holds_for_its_dashboard() {
+            let (Ok(root), Ok(short)) = (std::env::var(HELPER_ENV), std::env::var(HOOK_SHORT_ENV))
+            else {
+                return;
+            };
+            let state = StateDir::resolve(&|_| Some(root.clone())).expect("state");
+            assert_eq!(hold_as_hook(&state, &short), Some(Decision::Allow));
+        }
+
+        #[test]
+        fn hold_accepts_the_owning_dashboard() {
+            let tmp = sock_dir();
+            let state = state_in(&tmp);
+            std::fs::create_dir_all(state.sockets()).expect("sockets dir");
+            // This process is the dashboard: it owns the record and serves the socket.
+            let server = fake_dashboard(
+                &socket_path(&state, std::process::id()),
+                Some("{\"decision\":\"allow\"}\n"),
+            );
+            let short = register_owned_by(&state, std::process::id());
+            let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .arg("commands::ctx::approvals::tests::socket::a_spawned_hook_holds_for_its_dashboard")
+                .env(HELPER_ENV, tmp.path())
+                .env(HOOK_SHORT_ENV, &short)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn hook");
+            server.join().expect("server");
+            assert!(
+                status.success(),
+                "a hook under its dashboard must be answered"
+            );
+        }
+
+        #[test]
+        fn a_forged_owner_gets_no_request_record() {
+            let tmp = sock_dir();
+            let state = state_in(&tmp);
+            let mut helper = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("sleep");
+            std::fs::create_dir_all(state.sockets()).expect("sockets dir");
+            let _listener = UnixListener::bind(socket_path(&state, helper.id())).expect("bind");
+            let short = register_owned_by(&state, helper.id());
+            let got = hold_as_hook(&state, &short);
+            helper.kill().ok();
+            helper.wait().ok();
+            assert_eq!(got, None);
+            assert!(
+                !approvals_dir(&state).exists(),
+                "no record for a forged owner"
+            );
+        }
+
+        #[test]
+        fn a_hook_accepts_an_owner_pid_that_is_the_hook_itself() {
+            let tmp = sock_dir();
+            let state = state_in(&tmp);
+            std::fs::create_dir_all(state.sockets()).expect("sockets dir");
+            let server = fake_dashboard(
+                &socket_path(&state, std::process::id()),
+                Some("{\"decision\":\"allow\"}\n"),
+            );
+            let short = register_owned_by(&state, std::process::id());
+            assert_eq!(hold_as_hook(&state, &short), Some(Decision::Allow));
+            server.join().expect("server");
         }
 
         fn live_hub() -> (tempfile::TempDir, Hub) {
