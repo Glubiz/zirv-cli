@@ -798,7 +798,11 @@ The inbox is deliberately unreachable by agents: decisions travel only from the
 dashboard process to the hook over the dashboard's unix socket
 (`<state>/s/a<pid>.sock`), the hook checks the socket peer's pid against the
 session's recorded `owner_pid` before it sends anything, and the dashboard
-discards anything a client sends after its one request line. There is no
+discards anything a client sends after its one request line. The hook also only
+trusts that `owner_pid` when it is the hook itself or one of its ancestors: the
+session record is agent-writable, and a helper an agent spawns is never an
+ancestor. The ancestry walk is bounded, rejects a parent that started after its
+child, and fails closed to the native dialog. There is no
 approve or deny verb, no MCP tool and no mail path, and the request records
 under `<state>/approvals/` are display-only data the dashboard never trusts.
 

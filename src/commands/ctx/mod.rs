@@ -90,6 +90,8 @@ pub mod pool;
 pub mod pr_watch;
 pub mod price;
 pub mod priority;
+#[cfg(unix)]
+pub mod proc_tree;
 pub mod prompt;
 pub mod provider;
 pub mod provider_cmd;
