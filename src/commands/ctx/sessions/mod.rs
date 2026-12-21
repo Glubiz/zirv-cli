@@ -42,7 +42,7 @@ pub(crate) use ops::notify_mail;
 use ops::sweep_orphaned_markers;
 pub use ops::{
     KillArgs, NudgeArgs, claim_nudge_marker, clear_stall_marker, delivery_filter, run_kill,
-    run_nudge, run_nudge_with, stall_marker, write_stall_marker,
+    run_kill_with, run_nudge, run_nudge_with, stall_marker, write_stall_marker,
 };
 
 /// First eight ASCII-alphanumeric session-id characters, matching the

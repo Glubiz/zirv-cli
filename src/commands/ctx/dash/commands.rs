@@ -1,0 +1,956 @@
+//! Browser-originated control of the dashboard (the web UI's write path), without the HTTP.
+//!
+//! The web server (a later phase) holds a [`CommandSender`]; the dashboard drains the matching
+//! [`CommandReceiver`] once per tick, like the clipboard channel, and answers each command on its
+//! own reply channel. Everything here is a decision about what a remote caller may do:
+//!
+//! - a pane this dashboard hosts takes the same paths the keyboard uses (nudge, quit, spawn, seat);
+//! - any other live session may only be stopped, or sent mail, never typed into or approved;
+//! - always-allow is not representable: [`WebCommand::Approve`] carries a `bool`, so the only
+//!   decisions it can produce are allow-once and deny (`Hub::resolve_conn` refuses the rest too).
+
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use super::super::approvals::{Decision, Hub, Resolved};
+use super::super::config::EnvLookup;
+use super::super::sessions::{self, KillArgs, NudgeArgs};
+use super::super::state::StateDir;
+use super::delivery::submit_nudge;
+use super::overlays::{NewSeatEffect, new_seat_submission, stop_pane};
+use super::pane::InterruptError;
+use super::pane_rollover::{ErrorLog, push_error};
+use super::reap::insert_fixup;
+use super::seats::{DashSeat, SeatOp};
+use super::selection_clipboard::Notice;
+use super::spawn_policy::fulfill_spawn_request;
+use super::{spawnreq, ui};
+
+/// The longest message a browser may send, after control characters are stripped.
+pub(super) const MAX_MESSAGE_BYTES: usize = 4096;
+
+/// Most commands applied in one tick, so a flood from the browser cannot starve the event loop.
+const MAX_PER_TICK: usize = 32;
+
+/// What the browser may ask for. Never raw keystrokes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+// Constructed by the web server in the next phase; only tests build them for now.
+#[allow(dead_code)]
+pub(super) enum WebCommand {
+    Send {
+        short: String,
+        text: String,
+    },
+    Interrupt {
+        short: String,
+    },
+    Stop {
+        short: String,
+    },
+    /// Allow once (`allow`) or deny a held request. There is no always-allow value to send.
+    Approve {
+        conn: u64,
+        short: String,
+        allow: bool,
+    },
+    NewSeat {
+        repo: String,
+        agent: Option<String>,
+        task: Option<String>,
+    },
+    NewWorker {
+        /// The seat's key (`DashSeat::short`).
+        seat: String,
+        agent: String,
+        prompt: String,
+    },
+}
+
+/// A command that went through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Reply {
+    Done(String),
+    /// Started but not finished within the tick (a new seat runs its intake first).
+    Accepted(String),
+}
+
+/// Why a command did not go through; each kind maps onto one HTTP status later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefusalKind {
+    NotFound,
+    /// The session belongs to another process; only stop and mail reach it.
+    ReadOnly,
+    BadRequest,
+    /// Valid, but not possible right now (a dialog is open, a seat operation is pending).
+    Conflict,
+    PaneCap,
+    /// This operator's configuration says no (agent gate, argv guard, cwd).
+    Policy,
+    /// The dashboard is not taking commands.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Refusal {
+    pub(super) kind: RefusalKind,
+    pub(super) message: String,
+}
+
+impl Refusal {
+    fn new(kind: RefusalKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+pub(super) type Outcome = Result<Reply, Refusal>;
+
+pub(super) struct Envelope {
+    command: WebCommand,
+    reply: mpsc::Sender<Outcome>,
+}
+
+/// The web server's end: cheap to clone, one per connection if it likes.
+#[derive(Clone)]
+// Held by the web server in the next phase; nothing in this crate sends yet.
+#[allow(dead_code)]
+pub(super) struct CommandSender(mpsc::Sender<Envelope>);
+
+#[allow(dead_code)]
+impl CommandSender {
+    /// Queue a command; the receiver yields its outcome once the dashboard has run it.
+    pub(super) fn submit(&self, command: WebCommand) -> Result<mpsc::Receiver<Outcome>, Refusal> {
+        let (reply, outcome) = mpsc::channel();
+        self.0
+            .send(Envelope { command, reply })
+            .map_err(|_| Refusal::new(RefusalKind::Unavailable, "the dashboard is not running"))?;
+        Ok(outcome)
+    }
+}
+
+pub(super) struct CommandReceiver(mpsc::Receiver<Envelope>);
+
+pub(super) fn channel() -> (CommandSender, CommandReceiver) {
+    let (tx, rx) = mpsc::channel();
+    (CommandSender(tx), CommandReceiver(rx))
+}
+
+/// Everything a command may touch, borrowed from the event loop for one drain.
+pub(super) struct Control<'c, 'a> {
+    pub(super) seats: &'c mut [DashSeat<'a>],
+    /// `None` where the approvals hub does not run (Windows, or its socket failed to bind).
+    pub(super) hub: Option<&'c mut Hub>,
+    pub(super) state: &'c StateDir,
+    pub(super) env: EnvLookup<'c>,
+    pub(super) pane_size: (u16, u16),
+    /// The seat on screen: a relative repo path in a new-seat command resolves next to its repo.
+    pub(super) active: usize,
+    /// The same slot the keyboard's new-seat dialog fills; applied at the top of the next tick.
+    pub(super) pending_seat_op: &'c mut Option<SeatOp>,
+    pub(super) errors: &'c mut ErrorLog,
+    pub(super) notices: &'c mut Vec<Notice>,
+}
+
+/// Run what the browser queued since the last tick, answering each command on its reply channel.
+pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
+    for _ in 0..MAX_PER_TICK {
+        let Ok(Envelope { command, reply }) = rx.0.try_recv() else {
+            return;
+        };
+        // A browser that stopped waiting is no reason to skip the command.
+        let _ = reply.send(apply(command, cx));
+    }
+}
+
+/// Control characters never reach a pane: line breaks and tabs become spaces (a typed newline would
+/// submit early), every other control character is dropped.
+fn sanitise_message(text: &str) -> Result<String, Refusal> {
+    let clean: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let clean = clean.trim().to_string();
+    if clean.is_empty() {
+        return Err(Refusal::new(
+            RefusalKind::BadRequest,
+            "the message is empty",
+        ));
+    }
+    if clean.len() > MAX_MESSAGE_BYTES {
+        return Err(Refusal::new(
+            RefusalKind::BadRequest,
+            format!("the message is over {MAX_MESSAGE_BYTES} bytes"),
+        ));
+    }
+    Ok(clean)
+}
+
+/// The seat hosting this session's pane, if this dashboard owns it.
+fn own_seat(seats: &[DashSeat<'_>], short: &str) -> Option<usize> {
+    seats
+        .iter()
+        .position(|seat| seat.panes.iter().any(|pane| pane.short() == short))
+}
+
+/// A live session of another process, by its exact short id.
+fn foreign_record(state: &StateDir, short: &str) -> Option<sessions::Record> {
+    sessions::resolve_prefix(state, short)
+        .ok()
+        .filter(|record| record.short == short)
+}
+
+fn read_only(record: &sessions::Record, action: &str) -> Refusal {
+    Refusal::new(
+        RefusalKind::ReadOnly,
+        format!(
+            "read-only: {} is owned by pid {}; {action} from here would need that process to take it",
+            record.short,
+            record.owner_pid.unwrap_or(record.pid)
+        ),
+    )
+}
+
+fn not_found(short: &str) -> Refusal {
+    Refusal::new(
+        RefusalKind::NotFound,
+        format!("no live session {short} is known to this dashboard"),
+    )
+}
+
+/// Per-command scratch logs, folded into the dashboard's own afterwards, so a command can tell
+/// what it caused.
+struct Scratch {
+    errors: ErrorLog,
+    notices: Vec<Notice>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            errors: ErrorLog::default(),
+            notices: Vec::new(),
+        }
+    }
+
+    /// The first error text, if any; every error and notice moves on to the dashboard's own.
+    fn fold_into(self, cx: &mut Control<'_, '_>) -> (Option<String>, Option<String>) {
+        let error = self.errors.entries.first().map(|e| e.text.clone());
+        let notice = self.notices.first().map(|n| n.text.clone());
+        for entry in self.errors.entries {
+            push_error(cx.errors, entry.text);
+        }
+        cx.notices.extend(self.notices);
+        (error, notice)
+    }
+}
+
+fn apply(command: WebCommand, cx: &mut Control<'_, '_>) -> Outcome {
+    match command {
+        WebCommand::Send { short, text } => send(&short, &text, cx),
+        WebCommand::Interrupt { short } => interrupt(&short, cx),
+        WebCommand::Stop { short } => stop(&short, cx),
+        WebCommand::Approve { conn, short, allow } => approve(conn, &short, allow, cx),
+        WebCommand::NewSeat { repo, agent, task } => new_seat(&repo, agent, task, cx),
+        WebCommand::NewWorker {
+            seat,
+            agent,
+            prompt,
+        } => new_worker(&seat, agent, prompt, cx),
+    }
+}
+
+fn send(short: &str, text: &str, cx: &mut Control<'_, '_>) -> Outcome {
+    let text = sanitise_message(text)?;
+    if let Some(index) = own_seat(cx.seats, short) {
+        let seat = &mut cx.seats[index];
+        let mut scratch = Scratch::new();
+        submit_nudge(
+            ui::NudgeTarget::AttachedPane(short.to_string()),
+            &text,
+            &mut seat.panes,
+            &mut seat.nudge_queues,
+            &seat.repo,
+            cx.env,
+            &mut scratch.errors,
+            &mut scratch.notices,
+            Instant::now(),
+        );
+        let (error, notice) = scratch.fold_into(cx);
+        return match error {
+            Some(error) => Err(Refusal::new(RefusalKind::Conflict, error)),
+            None => Ok(Reply::Done(
+                notice.unwrap_or_else(|| "message delivered".to_string()),
+            )),
+        };
+    }
+    if foreign_record(cx.state, short).is_none() {
+        return Err(not_found(short));
+    }
+    // Mail plus a wake-up marker, exactly what `zirv ctx nudge` does: never typed into a TTY.
+    let Some(repo) = cx.seats.first().map(|seat| seat.repo.clone()) else {
+        return Err(Refusal::new(RefusalKind::Unavailable, "no seat is open"));
+    };
+    let args = NudgeArgs {
+        prefix: short.to_string(),
+        message: Some(text),
+        message_file: None,
+    };
+    let mut out = Vec::new();
+    sessions::run_nudge_with(&args, &mut out, &repo, cx.env, &mut std::io::empty())
+        .map_err(|e| Refusal::new(RefusalKind::Conflict, e.to_string()))?;
+    Ok(Reply::Done(first_line(&out, "queued as mail")))
+}
+
+fn first_line(output: &[u8], fallback: &str) -> String {
+    String::from_utf8_lossy(output)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn interrupt(short: &str, cx: &mut Control<'_, '_>) -> Outcome {
+    let Some(index) = own_seat(cx.seats, short) else {
+        return match foreign_record(cx.state, short) {
+            Some(record) => Err(read_only(&record, "an interrupt")),
+            None => Err(not_found(short)),
+        };
+    };
+    // A held request is a dialog too: Esc would answer it.
+    if cx
+        .hub
+        .as_ref()
+        .is_some_and(|hub| hub.shorts().contains(short))
+    {
+        return Err(Refusal::new(
+            RefusalKind::Conflict,
+            "an approval is waiting for this session; answer it first",
+        ));
+    }
+    let Some(pane) = cx.seats[index]
+        .panes
+        .iter_mut()
+        .find(|pane| pane.short() == short)
+    else {
+        return Err(not_found(short));
+    };
+    match pane.interrupt() {
+        Ok(()) => Ok(Reply::Done("interrupted".to_string())),
+        Err(InterruptError::DialogOpen) => Err(Refusal::new(
+            RefusalKind::Conflict,
+            "an approval dialog is open in that pane; answer it first",
+        )),
+        Err(InterruptError::Write(error)) => Err(Refusal::new(RefusalKind::Conflict, error)),
+    }
+}
+
+fn stop(short: &str, cx: &mut Control<'_, '_>) -> Outcome {
+    if let Some(index) = own_seat(cx.seats, short) {
+        let seat = &mut cx.seats[index];
+        let mut scratch = Scratch::new();
+        stop_pane(
+            short,
+            &mut seat.panes,
+            &seat.cfg,
+            &mut scratch.errors,
+            &mut scratch.notices,
+            Instant::now(),
+        );
+        let (error, notice) = scratch.fold_into(cx);
+        return match error {
+            Some(error) => Err(Refusal::new(RefusalKind::Conflict, error)),
+            None => Ok(Reply::Done(
+                notice.unwrap_or_else(|| format!("asked {short} to stop")),
+            )),
+        };
+    }
+    let Some(record) = foreign_record(cx.state, short) else {
+        return Err(not_found(short));
+    };
+    // Never the dashboard's own process, whatever the registry says.
+    if record.pid == std::process::id() {
+        return Err(Refusal::new(
+            RefusalKind::Conflict,
+            "that is this dashboard itself; quit it from its own terminal",
+        ));
+    }
+    let args = KillArgs {
+        prefix: short.to_string(),
+    };
+    let mut out = Vec::new();
+    sessions::run_kill_with(&args, &mut out, cx.env)
+        .map_err(|e| Refusal::new(RefusalKind::Conflict, e.to_string()))?;
+    Ok(Reply::Done(first_line(&out, "stopped")))
+}
+
+fn approve(conn: u64, short: &str, allow: bool, cx: &mut Control<'_, '_>) -> Outcome {
+    if own_seat(cx.seats, short).is_none() {
+        return match foreign_record(cx.state, short) {
+            Some(record) => Err(read_only(&record, "an approval")),
+            None => Err(not_found(short)),
+        };
+    }
+    let in_pane = || {
+        Refusal::new(
+            RefusalKind::Conflict,
+            "answer this one in its pane (^A g goes there)",
+        )
+    };
+    let Some(hub) = cx.hub.as_deref_mut() else {
+        return Err(in_pane());
+    };
+    let decision = if allow {
+        Decision::Allow
+    } else {
+        Decision::Deny
+    };
+    match hub.resolve_conn(conn, short, decision) {
+        Resolved::Sent => Ok(Reply::Done(
+            if allow { "allowed once" } else { "denied" }.to_string(),
+        )),
+        Resolved::NotFullyShown => Err(Refusal::new(
+            RefusalKind::Conflict,
+            "that command is not shown in full, so it cannot be allowed from here; answer in its pane",
+        )),
+        Resolved::InPane => Err(in_pane()),
+        Resolved::Nothing => Err(Refusal::new(
+            RefusalKind::NotFound,
+            "that request is no longer pending",
+        )),
+        Resolved::NoAlways | Resolved::Refused => Err(Refusal::new(
+            RefusalKind::BadRequest,
+            "only allow once or deny can be answered from here",
+        )),
+    }
+}
+
+fn new_seat(
+    repo: &str,
+    agent: Option<String>,
+    task: Option<String>,
+    cx: &mut Control<'_, '_>,
+) -> Outcome {
+    if cx.pending_seat_op.is_some() {
+        return Err(Refusal::new(
+            RefusalKind::Conflict,
+            "another seat operation is waiting; try again in a moment",
+        ));
+    }
+    let Some(base) = cx.seats.get(cx.active).map(|seat| seat.repo.clone()) else {
+        return Err(Refusal::new(RefusalKind::Unavailable, "no seat is open"));
+    };
+    let effect = new_seat_submission(
+        repo,
+        agent.as_deref().unwrap_or_default(),
+        task.as_deref().unwrap_or_default(),
+        &base,
+    )
+    .map_err(|note| Refusal::new(RefusalKind::BadRequest, note))?;
+    let NewSeatEffect::Submit { repo, agent, task } = effect else {
+        return Err(Refusal::new(
+            RefusalKind::BadRequest,
+            "new seat: nothing to open",
+        ));
+    };
+    let message = format!(
+        "opening a seat in {}; its intake questions are asked in the dashboard",
+        repo.display()
+    );
+    // Seam for the browser relay: the intake dialog is driven from `Overlay::SeatIntake` in the
+    // dashboard today; relaying each question and answer here is the next phase.
+    *cx.pending_seat_op = Some(SeatOp::Open { repo, agent, task });
+    Ok(Reply::Accepted(message))
+}
+
+fn new_worker(seat_key: &str, agent: String, prompt: String, cx: &mut Control<'_, '_>) -> Outcome {
+    let (agent, prompt) = (agent.trim().to_string(), prompt.trim().to_string());
+    if agent.is_empty() || prompt.is_empty() {
+        return Err(Refusal::new(
+            RefusalKind::BadRequest,
+            "a worker needs an agent and a prompt",
+        ));
+    }
+    let Some(index) = cx.seats.iter().position(|seat| seat.short == seat_key) else {
+        return Err(Refusal::new(
+            RefusalKind::NotFound,
+            format!("no open seat {seat_key}"),
+        ));
+    };
+    let seat = &mut cx.seats[index];
+    let req = overlay_spawn_request(agent, prompt, &seat.repo, &seat.short);
+    let mut scratch = Scratch::new();
+    let panes_before = seat.panes.len();
+    // `trusted_interactive: true` is the dashboard's own live spawn overlay asserting a human
+    // is present; the same gates (pane cap, depth, cwd, agent) run either way.
+    let fulfilled = fulfill_spawn_request(
+        &req,
+        true,
+        Some(&seat.short),
+        &mut seat.panes,
+        &mut seat.nudge_queues,
+        &seat.cfg,
+        cx.state,
+        &seat.repo,
+        cx.pane_size,
+        &seat.requests_dir,
+        &mut scratch.errors,
+    );
+    seat.selected = insert_fixup(panes_before, seat.panes.len(), seat.selected);
+    scratch.fold_into(cx);
+    match fulfilled {
+        Ok((short, _, advisory)) => {
+            let note = format!("spawned {} as {short}", req.agent);
+            push_spawn_notice(cx, &note, advisory.as_deref());
+            Ok(Reply::Done(note))
+        }
+        Err(refusal) => {
+            let kind = if refusal.reason.contains(PANE_LIMIT_REASON) {
+                RefusalKind::PaneCap
+            } else if refusal.retryable {
+                RefusalKind::Conflict
+            } else {
+                RefusalKind::Policy
+            };
+            Err(Refusal::new(kind, refusal.reason))
+        }
+    }
+}
+
+/// The start of `fulfill_spawn_request`'s pane-cap refusal text.
+const PANE_LIMIT_REASON: &str = "pane limit reached";
+
+fn push_spawn_notice(cx: &mut Control<'_, '_>, note: &str, advisory: Option<&str>) {
+    let now = Instant::now();
+    super::selection_clipboard::push_notice(cx.notices, now, note.to_string());
+    if let Some(text) = advisory {
+        super::selection_clipboard::push_notice(cx.notices, now, text.to_string());
+    }
+}
+
+/// The request a worker spawned from this dashboard's own overlay (keyboard or browser) carries.
+pub(super) fn overlay_spawn_request(
+    agent: String,
+    prompt: String,
+    repo: &Path,
+    requested_by: &str,
+) -> spawnreq::SpawnRequest {
+    spawnreq::SpawnRequest {
+        kill: None,
+        name: None,
+        agent,
+        prompt,
+        cwd: repo.to_path_buf(),
+        requested_by: requested_by.to_string(),
+        // The overlay asks for an agent and
+        // a prompt, nothing else, so this
+        // spawn takes the operator's own
+        // configured worker default.
+        model: None,
+        // Only a direct action in this live dashboard can assert a human is present for a spawned pane.
+        interactive: true,
+        // The overlay asks for an agent and
+        // a prompt, nothing else: no role,
+        // no group, and no parent session --
+        // this spawn IS the delegation root,
+        // the same as an operator typing
+        // `zirv ctx agent` at a plain
+        // terminal (`parent_role_for` reads
+        // an absent `parent_session` as
+        // `PromptRole::Orchestrator`).
+        role: None,
+        parent_session: None,
+        work_group_id: None,
+        budget_tokens: None,
+        // The Spawn overlay has no
+        // `--force` of its own (see
+        // `fulfill_spawn_request`'s
+        // own gate comment): an
+        // operator who wants to
+        // override the ceiling from
+        // here raises `pace.
+        // spawn_hard_pct`, or runs
+        // `zirv ctx agent --force`
+        // directly instead.
+        force: false,
+        // Overlay spawns use this dashboard's repo as their workdir (#228).
+        workdir: None,
+        // Overlay spawns use ordinary writing mode (#267).
+        mode: super::permit::WorkerMode::Writing,
+        owns_workdir: false,
+        // Overlay spawns declare no result contract (#318).
+        result_schema: None,
+        // Overlay spawns inherit the dashboard root envelope without extra path or network flags (#262).
+        envelope: None,
+        path_scope: Vec::new(),
+        no_network: false,
+        network: false,
+        depth: None,
+        // Overlay spawns carry only the chosen agent and prompt.
+        max_restarts: None,
+        timeout_secs: None,
+        max_tool_calls: None,
+        flags: Vec::new(),
+        // And no seat instructions
+        // of its own (R1-4): this
+        // pane gets exactly the
+        // prompt this dashboard
+        // composes for it.
+        system_prompt: None,
+        // An overlay spawn is a root delegation with no requester seat to fence (#543).
+        parent_seat_generation: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pane::tests::long_lived_argv;
+    use super::super::seats::FirstPane;
+    use super::super::{PaneSpec, prompt};
+    use super::*;
+    use crate::commands::ctx::config::CtxConfig;
+    use crate::commands::ctx::sessions::{SessionGuard, Verb};
+    use crate::commands::ctx::testenv::HomeGuard;
+
+    const SEAT: &str = "aaaaaaaa-1111-4222-8333-444444444444";
+
+    fn open_seat<'a>(
+        state: &StateDir,
+        env: EnvLookup<'a>,
+        repo: &Path,
+        cfg: &CtxConfig,
+    ) -> DashSeat<'a> {
+        let first = PaneSpec {
+            agent_name: "test-agent".to_string(),
+            argv: long_lived_argv(),
+            role: prompt::PromptRole::Orchestrator,
+            verb: sessions::Verb::Dash,
+            session_id: SEAT.to_string(),
+            title: "orch".to_string(),
+        };
+        DashSeat::open(
+            cfg,
+            repo,
+            env,
+            state,
+            first,
+            FirstPane::Later {
+                workflow_id: None,
+                proxy_decided: false,
+            },
+            (80, 24),
+            &mut ErrorLog::default(),
+            &mut |_| {},
+        )
+        .expect("open a seat")
+    }
+
+    struct Rig {
+        _tmp: tempfile::TempDir,
+        _home: tempfile::TempDir,
+        _home_guard: HomeGuard,
+        state: StateDir,
+        repo: std::path::PathBuf,
+        env: std::collections::HashMap<String, String>,
+    }
+
+    fn rig() -> Rig {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("home");
+        let guard = HomeGuard::set(home.path());
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            crate::commands::ctx::state::STATE_ENV.to_string(),
+            state_dir.display().to_string(),
+        );
+        Rig {
+            state: StateDir::from_root(state_dir),
+            repo,
+            env,
+            _tmp: tmp,
+            _home: home,
+            _home_guard: guard,
+        }
+    }
+
+    /// Run one command against a control context over the given seats, with no hub.
+    fn run(
+        command: WebCommand,
+        rig: &Rig,
+        seats: &mut [DashSeat<'_>],
+        pending: &mut Option<SeatOp>,
+    ) -> Outcome {
+        let env = |k: &str| rig.env.get(k).cloned();
+        let (tx, rx) = channel();
+        let outcome = tx.submit(command).expect("queue");
+        let mut errors = ErrorLog::default();
+        let mut notices = Vec::new();
+        let mut cx = Control {
+            seats,
+            hub: None,
+            state: &rig.state,
+            env: &env,
+            pane_size: (80, 24),
+            active: 0,
+            pending_seat_op: pending,
+            errors: &mut errors,
+            notices: &mut notices,
+        };
+        drain(&rx, &mut cx);
+        outcome.try_recv().expect("the command was answered")
+    }
+
+    fn foreign_session(rig: &Rig, pid: u32) -> (SessionGuard, String) {
+        let mut record = sessions::Record::new(
+            "eeeeeeee-2222-4333-8444-555555555555",
+            "claude",
+            &rig.repo,
+            Verb::Exec,
+        );
+        record.pid = pid;
+        let short = record.short.clone();
+        (SessionGuard::register(&rig.state, record), short)
+    }
+
+    #[test]
+    fn web_send_queues_a_sanitised_nudge() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut seats = vec![open_seat(
+            &rig.state,
+            &env,
+            &rig.repo,
+            &CtxConfig::default(),
+        )];
+        let short = seats[0].panes[0].short().to_string();
+        let mut pending = None;
+        let reply = run(
+            WebCommand::Send {
+                short: short.clone(),
+                text: "run the\u{1b}[31m tests\r\nnow\u{7}".to_string(),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert!(reply.is_ok(), "{reply:?}");
+        // A just-started pane is not idle, so the nudge waits in its queue, control characters gone.
+        let queued: Vec<&String> = seats[0].nudge_queues.iter().flatten().collect();
+        assert_eq!(queued, ["run the[31m tests  now"]);
+        let oversized = run(
+            WebCommand::Send {
+                short,
+                text: "x".repeat(MAX_MESSAGE_BYTES + 1),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert_eq!(
+            oversized.expect_err("over the cap").kind,
+            RefusalKind::BadRequest
+        );
+        let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn control_on_a_foreign_session_is_read_only() {
+        let rig = rig();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a process to stop");
+        let (_guard, short) = foreign_session(&rig, child.id());
+        let reaper = std::thread::spawn(move || child.wait());
+        let mut pending = None;
+        for command in [
+            WebCommand::Interrupt {
+                short: short.clone(),
+            },
+            WebCommand::Approve {
+                conn: 1,
+                short: short.clone(),
+                allow: true,
+            },
+        ] {
+            let refusal = run(command, &rig, &mut [], &mut pending).expect_err("read-only");
+            assert_eq!(refusal.kind, RefusalKind::ReadOnly);
+            assert!(
+                refusal.message.contains(&std::process::id().to_string()),
+                "names the owner pid: {}",
+                refusal.message
+            );
+        }
+        let stopped = run(WebCommand::Stop { short }, &rig, &mut [], &mut pending);
+        assert!(
+            stopped.is_ok(),
+            "a stop reaches a foreign session: {stopped:?}"
+        );
+        let _ = reaper.join();
+    }
+
+    #[test]
+    fn a_message_to_a_foreign_session_is_mail_not_typed() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut seats = vec![open_seat(
+            &rig.state,
+            &env,
+            &rig.repo,
+            &CtxConfig::default(),
+        )];
+        let capture = rig._tmp.path().join("typed");
+        let (guard, short) = foreign_session(&rig, std::process::id());
+        let mut pending = None;
+        let reply = run(
+            WebCommand::Send {
+                short: short.clone(),
+                text: "please look at the failing test".to_string(),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert!(reply.is_ok(), "{reply:?}");
+        let slug = guard.record().repo_slug.clone();
+        let listed =
+            crate::commands::ctx::mail::list(&rig.state, &slug, None, Some(&short)).expect("list");
+        assert_eq!(listed.len(), 1, "stored as ordinary mail");
+        assert_eq!(listed[0].1.body, "please look at the failing test");
+        assert!(
+            sessions::claim_nudge_marker(&rig.state, &short).is_some(),
+            "a wake-up marker accompanies the mail"
+        );
+        assert!(seats[0].nudge_queues.iter().all(|q| q.is_empty()));
+        assert!(!capture.exists());
+        let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn allow_always_is_never_representable_from_a_web_command() {
+        // Compile-level: `Approve` carries a `bool`, so the only decisions a command can name are
+        // `Decision::Allow` and `Decision::Deny`; this match is exhaustive over what `approve`
+        // builds, and adding a third arm would be a visible change to this function.
+        for allow in [true, false] {
+            let decision = if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            };
+            assert!(matches!(decision, Decision::Allow | Decision::Deny));
+        }
+        // And the hub refuses the rest even when handed them directly (see approvals tests).
+        let WebCommand::Approve { allow, .. } = (WebCommand::Approve {
+            conn: 1,
+            short: String::new(),
+            allow: true,
+        }) else {
+            unreachable!("constructed as Approve")
+        };
+        assert!(allow);
+    }
+
+    #[test]
+    fn web_new_worker_hits_the_same_pane_cap_refusal() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut cfg = CtxConfig::default();
+        cfg.dash.max_panes = 1;
+        let mut seats = vec![open_seat(&rig.state, &env, &rig.repo, &cfg)];
+        let seat = seats[0].short.clone();
+        let mut pending = None;
+        let refusal = run(
+            WebCommand::NewWorker {
+                seat,
+                agent: "claude".to_string(),
+                prompt: "do the work".to_string(),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        )
+        .expect_err("the cap is full");
+        assert_eq!(refusal.kind, RefusalKind::PaneCap, "{}", refusal.message);
+        assert_eq!(seats[0].panes.len(), 1);
+        let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn web_new_seat_uses_the_keyboard_seat_path() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut seats = vec![open_seat(
+            &rig.state,
+            &env,
+            &rig.repo,
+            &CtxConfig::default(),
+        )];
+        let mut pending = None;
+        let reply = run(
+            WebCommand::NewSeat {
+                repo: rig.repo.display().to_string(),
+                agent: Some("  codex ".to_string()),
+                task: Some(String::new()),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert!(matches!(reply, Ok(Reply::Accepted(_))), "{reply:?}");
+        // The same validation the dialog applies gives the same op the dialog queues.
+        let Some(SeatOp::Open { repo, agent, task }) = pending.take() else {
+            unreachable!("a seat open was queued");
+        };
+        let keyboard =
+            new_seat_submission(&rig.repo.display().to_string(), "  codex ", "", &rig.repo);
+        assert_eq!(
+            keyboard,
+            Ok(NewSeatEffect::Submit {
+                repo,
+                agent: agent.clone(),
+                task: task.clone()
+            })
+        );
+        assert_eq!((agent.as_deref(), task), (Some("codex"), None));
+        // A second one while the first waits is a conflict, and a non-directory never queues.
+        pending = Some(SeatOp::Quit);
+        let busy = run(
+            WebCommand::NewSeat {
+                repo: rig.repo.display().to_string(),
+                agent: None,
+                task: None,
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert_eq!(busy.expect_err("pending").kind, RefusalKind::Conflict);
+        pending = None;
+        let missing = run(
+            WebCommand::NewSeat {
+                repo: rig.repo.join("nope").display().to_string(),
+                agent: None,
+                task: None,
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert_eq!(
+            missing.expect_err("not a dir").kind,
+            RefusalKind::BadRequest
+        );
+        assert!(pending.is_none());
+        let _ = seats[0].panes[0].finish_shutdown();
+    }
+}

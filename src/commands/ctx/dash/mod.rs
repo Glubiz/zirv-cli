@@ -23,6 +23,7 @@ pub mod ui;
 pub(crate) mod web;
 
 mod approvals_view;
+mod commands;
 mod delivery;
 mod facts_cache;
 mod input;
@@ -328,6 +329,8 @@ fn run_dashboard_inner(
     let mut pending_press: Option<PendingPress> = None;
     // Receive clipboard fallback results without blocking the render loop (#697).
     let (clipboard_tx, clipboard_rx) = mpsc::channel::<ClipboardOutcome>();
+    // The browser's control channel; the web server takes the sender in the next phase.
+    let (_control_tx, control_rx) = commands::channel();
     // Hold native Ctrl+C confirmation in dashboard state across pane changes (#490).
     let mut native_ctrl_c: Option<Instant> = None;
     // Refresh hot-poll time only on operator input, not streaming pane output.
@@ -948,6 +951,20 @@ fn run_dashboard_inner(
                 ),
             }
         }
+        commands::drain(
+            &control_rx,
+            &mut commands::Control {
+                seats: &mut seats,
+                hub: approvals_hub.as_mut(),
+                state,
+                env,
+                pane_size,
+                active,
+                pending_seat_op: &mut pending_seat_op,
+                errors: &mut errors,
+                notices: &mut notices,
+            },
+        );
         let facts_now = Instant::now();
         // Snapshot prior mail counts before refresh to detect only newly increased counts.
         let mail_before_refresh = facts_cache.disk.mail_by_session.clone();
@@ -1454,71 +1471,12 @@ fn run_dashboard_inner(
                                             // repo check, pane cap, agent gate --
                                             // rather than a second, parallel one.
                                             Some(SpawnEffect::Submit { agent, prompt }) => {
-                                                let req = spawnreq::SpawnRequest {
-                                                    kill: None,
-                                                    name: None,
+                                                let req = commands::overlay_spawn_request(
                                                     agent,
                                                     prompt,
-                                                    cwd: repo.to_path_buf(),
-                                                    requested_by: seat.short.clone(),
-                                                    // The overlay asks for an agent and
-                                                    // a prompt, nothing else, so this
-                                                    // spawn takes the operator's own
-                                                    // configured worker default.
-                                                    model: None,
-                                                    // Only a direct action in this live dashboard can assert a human is present for a spawned pane.
-                                                    interactive: true,
-                                                    // The overlay asks for an agent and
-                                                    // a prompt, nothing else: no role,
-                                                    // no group, and no parent session --
-                                                    // this spawn IS the delegation root,
-                                                    // the same as an operator typing
-                                                    // `zirv ctx agent` at a plain
-                                                    // terminal (`parent_role_for` reads
-                                                    // an absent `parent_session` as
-                                                    // `PromptRole::Orchestrator`).
-                                                    role: None,
-                                                    parent_session: None,
-                                                    work_group_id: None,
-                                                    budget_tokens: None,
-                                                    // The Spawn overlay has no
-                                                    // `--force` of its own (see
-                                                    // `fulfill_spawn_request`'s
-                                                    // own gate comment): an
-                                                    // operator who wants to
-                                                    // override the ceiling from
-                                                    // here raises `pace.
-                                                    // spawn_hard_pct`, or runs
-                                                    // `zirv ctx agent --force`
-                                                    // directly instead.
-                                                    force: false,
-                                                    // Overlay spawns use this dashboard's repo as their workdir (#228).
-                                                    workdir: None,
-                                                    // Overlay spawns use ordinary writing mode (#267).
-                                                    mode: super::permit::WorkerMode::Writing,
-                                                    owns_workdir: false,
-                                                    // Overlay spawns declare no result contract (#318).
-                                                    result_schema: None,
-                                                    // Overlay spawns inherit the dashboard root envelope without extra path or network flags (#262).
-                                                    envelope: None,
-                                                    path_scope: Vec::new(),
-                                                    no_network: false,
-                                                    network: false,
-                                                    depth: None,
-                                                    // Overlay spawns carry only the chosen agent and prompt.
-                                                    max_restarts: None,
-                                                    timeout_secs: None,
-                                                    max_tool_calls: None,
-                                                    flags: Vec::new(),
-                                                    // And no seat instructions
-                                                    // of its own (R1-4): this
-                                                    // pane gets exactly the
-                                                    // prompt this dashboard
-                                                    // composes for it.
-                                                    system_prompt: None,
-                                                    // An overlay spawn is a root delegation with no requester seat to fence (#543).
-                                                    parent_seat_generation: None,
-                                                };
+                                                    repo,
+                                                    &seat.short,
+                                                );
                                                 let panes_before_spawn = seat.panes.len();
                                                 // `trusted_interactive: true` --
                                                 // this exact call is the

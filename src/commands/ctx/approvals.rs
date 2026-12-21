@@ -754,6 +754,8 @@ pub enum Resolved {
     #[cfg_attr(not(unix), allow(dead_code))]
     InPane,
     Nothing,
+    /// A decision a remote caller may never make (always-allow, release): refused outright.
+    Refused,
 }
 
 /// The dashboard's inbox: its listener plus the requests it is holding.
@@ -1031,6 +1033,44 @@ impl Hub {
             self.selected_conn = next.conn;
         }
         Resolved::Sent
+    }
+}
+
+impl Hub {
+    /// Answer one named request for a remote caller (the browser): allow once or deny only.
+    /// Always-allow and release are refused outright, and an allow needs the request shown in full.
+    pub fn resolve_conn(&mut self, conn: u64, short: &str, decision: Decision) -> Resolved {
+        if !matches!(decision, Decision::Allow | Decision::Deny) {
+            return Resolved::Refused;
+        }
+        let Some(pos) = self
+            .items
+            .iter()
+            .position(|item| item.conn == conn && item.request.short == short)
+        else {
+            return Resolved::Nothing;
+        };
+        if decision == Decision::Allow && !self.items[pos].request.fully_shown {
+            return Resolved::NotFullyShown;
+        }
+        #[cfg(unix)]
+        {
+            let Some(reply) = self.items[pos].reply.take() else {
+                return Resolved::InPane;
+            };
+            let _ = reply.send(decision);
+        }
+        #[cfg(not(unix))]
+        return Resolved::InPane;
+        #[cfg(unix)]
+        {
+            let item = self.items.remove(pos);
+            let _ = std::fs::remove_file(record_path(&self.state, &item.request));
+            if let Some(next) = self.items.get(pos.min(self.items.len().saturating_sub(1))) {
+                self.selected_conn = next.conn;
+            }
+            Resolved::Sent
+        }
     }
 }
 
@@ -1568,6 +1608,85 @@ mod tests {
         // The same request with a rule reaches its (here already released) hook.
         hub.mark_drawn(Some((1, true)));
         assert_eq!(hub.resolve_current(Decision::AllowAlways), Resolved::InPane);
+    }
+
+    /// A hub holding one request per `(conn, short, fully_shown)` whose hook is still waiting on `rx`.
+    #[cfg(unix)]
+    fn hub_with_waiting_hooks(
+        specs: &[(u64, &str, bool)],
+        dir: &Path,
+    ) -> (Hub, Vec<mpsc::Receiver<Decision>>) {
+        let requests = specs
+            .iter()
+            .map(|(conn, short, fully_shown)| {
+                let mut req = request(short);
+                req.fully_shown = *fully_shown;
+                (*conn, req)
+            })
+            .collect();
+        let mut hub = hub_with(requests, dir);
+        let mut receivers = Vec::new();
+        for item in &mut hub.items {
+            let (tx, rx) = mpsc::channel();
+            item.reply = Some(tx);
+            receivers.push(rx);
+        }
+        (hub, receivers)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conn_allows_once_only_a_fully_shown_request() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (mut hub, hooks) =
+            hub_with_waiting_hooks(&[(1, "aaaa", false), (2, "bbbb", true)], tmp.path());
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Allow),
+            Resolved::NotFullyShown
+        );
+        assert!(hooks[0].try_recv().is_err(), "nothing was sent for it");
+        assert_eq!(hub.count(), 2);
+        // The connection and the session must both match.
+        assert_eq!(
+            hub.resolve_conn(2, "aaaa", Decision::Allow),
+            Resolved::Nothing
+        );
+        assert_eq!(hub.resolve_conn(2, "bbbb", Decision::Allow), Resolved::Sent);
+        assert_eq!(hooks[1].try_recv(), Ok(Decision::Allow));
+        assert_eq!(hub.count(), 1);
+        // A deny needs no full view: refusing blind is always safe.
+        assert_eq!(hub.resolve_conn(1, "aaaa", Decision::Deny), Resolved::Sent);
+        assert_eq!(hooks[0].try_recv(), Ok(Decision::Deny));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conn_refuses_allow_always() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (mut hub, hooks) = hub_with_waiting_hooks(&[(1, "aaaa", true)], tmp.path());
+        for decision in [Decision::AllowAlways, Decision::Release] {
+            assert_eq!(hub.resolve_conn(1, "aaaa", decision), Resolved::Refused);
+        }
+        assert!(hooks[0].try_recv().is_err(), "the hook heard nothing");
+        assert_eq!(hub.count(), 1, "the request is still pending");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conn_on_a_released_request_reports_in_pane() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut released = request("aaaa");
+        released.released = true;
+        let mut hub = hub_with(vec![(1, released)], tmp.path());
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Allow),
+            Resolved::InPane
+        );
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Deny),
+            Resolved::InPane
+        );
+        assert_eq!(hub.count(), 1);
     }
 
     #[cfg(unix)]

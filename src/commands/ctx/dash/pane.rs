@@ -639,6 +639,14 @@ fn drain_into(
     }
 }
 
+/// Why a pane would not take an interrupt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptError {
+    /// An approval dialog is open in the pane; Esc would answer it.
+    DialogOpen,
+    Write(String),
+}
+
 /// A supervised ConPTY/pty child rendered through its own `vt100` screen.
 pub struct Pane {
     title: String,
@@ -1601,6 +1609,24 @@ impl Pane {
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(())
+    }
+
+    /// Interrupt the agent's current turn: Esc on a wrapped pane, the runtime's own interrupt on a native
+    /// one. Refused while an approval dialog is open, because Esc would answer it.
+    pub fn interrupt(&mut self) -> Result<(), InterruptError> {
+        if let Some(native) = self.native_mut() {
+            if native.blocked() {
+                return Err(InterruptError::DialogOpen);
+            }
+            native.interrupt();
+            return Ok(());
+        }
+        self.refresh_approval_dialog();
+        if self.approval_dialog {
+            return Err(InterruptError::DialogOpen);
+        }
+        self.write_input(b"\x1b")
+            .map_err(|e| InterruptError::Write(e.to_string()))
     }
 
     /// Resizes both the pty and the `vt100` parser, so the two never
@@ -6170,6 +6196,52 @@ pub(crate) mod tests {
         let mut pane = codex_dialog_pane(tmp.path(), &script);
         wait_for_dialog(&mut pane);
         pane.request_quit("/quit\r");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists(), "no byte reached the dialog");
+        let _ = pane.finish_shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_writes_escape_to_a_pty_pane() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let mut spec = test_spec("55555555-2222-4333-8444-555555555555");
+        spec.argv = long_lived_argv();
+        let mut pane = Pane::spawn(
+            spec,
+            &state,
+            tmp.path(),
+            tmp.path(),
+            (80, 24),
+            &[],
+            false,
+            DEFAULT_IDLE_QUIET,
+        )
+        .expect("spawn");
+        let capture = tmp.path().join("input");
+        if let PaneKind::Wrapped(pty) = &mut pane.kind {
+            pty.writer = Arc::new(Mutex::new(Box::new(
+                std::fs::File::create(&capture).expect("capture"),
+            )));
+        }
+        pane.interrupt().expect("interrupt");
+        assert_eq!(std::fs::read(&capture).expect("read"), b"\x1b");
+        let _ = pane.finish_shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_is_refused_while_an_approval_dialog_is_open() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("typed");
+        let script = format!(
+            "printf '{DIALOG}'; read x; touch {}; sleep 60",
+            marker.display()
+        );
+        let mut pane = codex_dialog_pane(tmp.path(), &script);
+        wait_for_dialog(&mut pane);
+        assert_eq!(pane.interrupt(), Err(InterruptError::DialogOpen));
         std::thread::sleep(Duration::from_millis(600));
         assert!(!marker.exists(), "no byte reached the dialog");
         let _ = pane.finish_shutdown();
