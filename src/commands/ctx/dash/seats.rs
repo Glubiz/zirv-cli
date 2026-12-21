@@ -709,6 +709,16 @@ pub(super) fn finish_pending_seats<'a>(
     size: (u16, u16),
     intake_open: bool,
 ) {
+    // With no seat open nothing owns a leftover dialog, and it would hold a finished seat back
+    // forever; only an intake dialog still has something to wait for.
+    if seats.is_empty() && !matches!(overlay, ui::Overlay::None | ui::Overlay::SeatIntake(_)) {
+        *overlay = ui::Overlay::None;
+        push_notice(
+            notices,
+            Instant::now(),
+            "closed a dialog: no seat is open".to_string(),
+        );
+    }
     let mut idx = 0;
     while idx < pending.len() {
         // Overlay handlers act on the active seat and carry no seat identity, so a finished seat
@@ -1094,6 +1104,35 @@ mod tests {
         assert!(
             !errors.entries.is_empty(),
             "the failed seat is reported once it is read"
+        );
+        seats[0].shutdown(&mut ErrorLog::default());
+    }
+
+    #[test]
+    fn a_finished_seat_opens_even_if_an_overlay_was_left_open_when_the_last_seat_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (_, repo_b) = two_repos(tmp.path());
+        let env = |_: &str| None::<String>;
+        let launch = launch_for(&repo_b, SEAT_B, None, long_lived_argv());
+        let mut pending = vec![finished_seat(&repo_b, Ok(launch))];
+        let (mut seats, mut active) = (Vec::new(), 0);
+        let mut overlay = ui::Overlay::Errors(ui::ErrorsView::default());
+
+        let (_, notices) = finish(
+            &mut pending,
+            &mut seats,
+            &mut active,
+            &env,
+            &state,
+            &mut overlay,
+            false,
+        );
+
+        assert_eq!(seats.len(), 1, "the finished seat opened");
+        assert!(
+            notices.iter().any(|n| n.text.contains("no seat is open")),
+            "and the operator was told the dialog went"
         );
         seats[0].shutdown(&mut ErrorLog::default());
     }
