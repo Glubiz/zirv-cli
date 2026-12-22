@@ -158,11 +158,59 @@ fn visible_approvals<'a>(
         .collect()
 }
 
+/// The most of a repo config the web layer reads; a larger file is ignored.
+const MAX_REPO_CONFIG: u64 = 64 * 1024;
+
+/// Reads a repo-owned file that may be hostile: never through a symlink, only a regular file, at
+/// most `MAX_REPO_CONFIG` bytes, and without ever blocking on a FIFO. `None` for anything else.
+fn read_untrusted_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let before = std::fs::symlink_metadata(path).ok()?;
+        if !before.is_file() || before.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            if before.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+        std::fs::File::open(path).ok()?
+    };
+    // The handle's own metadata (fstat on unix), so a swap after the open changes nothing.
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_REPO_CONFIG {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_REPO_CONFIG + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_REPO_CONFIG {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Whether the repo's own config leaves the web UI on. Only the repo layer is read (`dash.web`
-/// there can only turn it off); an unreadable or unparsable file shows the session as before.
+/// there can only turn it off); an unreadable, oversized, symlinked, non-regular or unparsable
+/// file shows the session as before.
 fn repo_web_enabled(repo: &str) -> bool {
     let path = std::path::Path::new(repo).join(".zirv").join("ctx.toml");
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = read_untrusted_file(&path) else {
         return true;
     };
     let Ok(table) = text.parse::<toml::Table>() else {
@@ -326,6 +374,66 @@ mod tests {
             "unreadable config shows the session"
         );
         assert_eq!(asked.len(), 3, "once per distinct repo: {asked:?}");
+    }
+
+    fn repo_with_config(write: impl FnOnce(&std::path::Path)) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".zirv")).expect("mkdir");
+        write(&dir.path().join(".zirv/ctx.toml"));
+        let repo = dir.path().display().to_string();
+        (dir, repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_repo_config_is_ignored() {
+        let (dir, repo) = repo_with_config(|link| {
+            let target = link.with_file_name("real.toml");
+            std::fs::write(&target, "[dash]\nweb = false\n").expect("write");
+            std::os::unix::fs::symlink(&target, link).expect("symlink");
+        });
+        assert!(
+            repo_web_enabled(&repo),
+            "a symlinked config shows the session"
+        );
+        // The same text as a regular file does hide it.
+        std::fs::remove_file(dir.path().join(".zirv/ctx.toml")).expect("rm");
+        std::fs::copy(
+            dir.path().join(".zirv/real.toml"),
+            dir.path().join(".zirv/ctx.toml"),
+        )
+        .expect("copy");
+        assert!(!repo_web_enabled(&repo));
+    }
+
+    #[test]
+    fn an_oversized_repo_config_is_ignored() {
+        let (_dir, repo) = repo_with_config(|path| {
+            let mut text = "[dash]\nweb = false\n".to_string();
+            text.push_str(&"# padding\n".repeat(8 * 1024));
+            assert!(text.len() as u64 > MAX_REPO_CONFIG);
+            std::fs::write(path, text).expect("write");
+        });
+        assert!(repo_web_enabled(&repo), "over 64 KiB shows the session");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_repo_config_never_blocks() {
+        let (dir, repo) = repo_with_config(|path| {
+            let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("cstr");
+            // SAFETY: `c` is a valid NUL-terminated path for the call.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(repo_web_enabled(&repo));
+        });
+        let shown = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the check must return, not block on the FIFO");
+        assert!(shown, "a FIFO config shows the session");
+        drop(dir);
     }
 
     #[test]
