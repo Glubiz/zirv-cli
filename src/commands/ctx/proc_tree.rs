@@ -18,6 +18,7 @@ pub const MAX_STEPS: usize = 64;
 /// Whether `target` is `me` or one of its ancestors in the table `lookup` describes. Fails closed:
 /// an unreadable row, a parent that started after its child (a recycled pid), a cycle, or a chain
 /// longer than [`MAX_STEPS`] all answer "no".
+#[cfg_attr(not(unix), allow(dead_code))] // the approvals hook that calls it is unix-only
 pub fn is_ancestor_in(lookup: &dyn Fn(u32) -> Option<ProcInfo>, me: u32, target: u32) -> bool {
     if target == 0 {
         return false;
@@ -51,8 +52,133 @@ pub fn is_ancestor_in(lookup: &dyn Fn(u32) -> Option<ProcInfo>, me: u32, target:
 }
 
 /// Whether `pid` is this process or one of its ancestors, read from the live process table.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn is_self_or_ancestor(pid: u32) -> bool {
     is_ancestor_in(&read, std::process::id(), pid)
+}
+
+/// One row of the process table the self-check reads: the ancestry facts plus whether the
+/// executable is a zirv binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcRow {
+    pub ppid: u32,
+    pub start: u64,
+    pub is_zirv: bool,
+}
+
+/// Whether `me` may host the web UI: no ancestor is an "agent edge" (a process that is not a zirv
+/// executable but whose parent is one: an agent, hook or MCP child of a supervisor).
+pub fn passes_self_check_in(lookup: &dyn Fn(u32) -> Option<ProcRow>, me: u32) -> bool {
+    // An unreadable self row cannot prove anything.
+    let Some(mut child) = lookup(me) else {
+        return false;
+    };
+    let mut child_is_zirv_exe = child.is_zirv;
+    for _ in 0..MAX_STEPS {
+        let parent = child.ppid;
+        if parent == 0 {
+            return true;
+        }
+        // An unreadable ancestor (another user's, or gone) ends the walk: a zirv parent is ours and readable.
+        let Some(row) = lookup(parent) else {
+            return true;
+        };
+        // A parent that started after its child is a recycled pid, not a real ancestor.
+        if row.start > child.start {
+            return true;
+        }
+        if row.is_zirv && !child_is_zirv_exe {
+            return false;
+        }
+        child_is_zirv_exe = row.is_zirv;
+        child = row;
+    }
+    true
+}
+
+/// Whether the executable at `path` is a zirv binary: the file name is exactly `zirv` (ignoring a
+/// Windows `.exe` suffix and case), or it is this process's own executable (a renamed or test
+/// binary). A same-NAME rule would let an agent run a zirv copy named like its own agent binary.
+pub fn exe_is_zirv(path: &str, own: &str) -> bool {
+    if name_of(path) == "zirv" {
+        return true;
+    }
+    if path.is_empty() || own.is_empty() {
+        return false;
+    }
+    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    canon(path) == canon(own)
+}
+
+fn name_of(path: &str) -> String {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// Whether this process may host the web UI, read from the live process table.
+pub fn passes_self_check() -> bool {
+    // This process's own image path, so a renamed or test binary still counts as zirv.
+    let own = exe_path(std::process::id()).unwrap_or_default();
+    passes_self_check_in(
+        &|pid| {
+            let info = read(pid)?;
+            let is_zirv = exe_path(pid).is_some_and(|path| exe_is_zirv(&path, &own));
+            Some(ProcRow {
+                ppid: info.ppid,
+                start: info.start,
+                is_zirv,
+            })
+        },
+        std::process::id(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn exe_path(pid: u32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is a live buffer of the length passed; the kernel writes at most that many bytes.
+    let got = unsafe {
+        libc::proc_pidpath(
+            i32::try_from(pid).ok()?,
+            buf.as_mut_ptr().cast(),
+            u32::try_from(buf.len()).ok()?,
+        )
+    };
+    let got = usize::try_from(got).ok().filter(|n| *n > 0)?;
+    Some(String::from_utf8_lossy(buf.get(..got)?).into_owned())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn exe_path(pid: u32) -> Option<String> {
+    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let text = link.to_string_lossy();
+    Some(text.strip_suffix(" (deleted)").unwrap_or(&text).to_string())
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "linux", target_os = "android"))
+))]
+fn exe_path(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Windows: the parent link from the Toolhelp snapshot, the creation time as the start stamp (a
+/// parent created after its child is a recycled pid) and `QueryFullProcessImageNameW` for the
+/// executable. Compiles behind cfg; not exercised on a Windows host in this change.
+#[cfg(windows)]
+fn read(pid: u32) -> Option<ProcInfo> {
+    let ppid = super::supervise::native_tree::parent_links()?
+        .into_iter()
+        .find_map(|(p, parent)| (p == pid).then_some(parent))?;
+    let start = super::supervise::native_tree::created(pid)?;
+    Some(ProcInfo { ppid, start })
+}
+
+#[cfg(windows)]
+fn exe_path(pid: u32) -> Option<String> {
+    super::supervise::native_tree::image_path(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -130,6 +256,129 @@ mod tests {
         ])
     }
 
+    fn rows(rows: &[(u32, u32, u64, bool)]) -> HashMap<u32, ProcRow> {
+        rows.iter()
+            .map(|&(pid, ppid, start, is_zirv)| {
+                (
+                    pid,
+                    ProcRow {
+                        ppid,
+                        start,
+                        is_zirv,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn passes(table: &HashMap<u32, ProcRow>, me: u32) -> bool {
+        passes_self_check_in(&|pid| table.get(&pid).copied(), me)
+    }
+
+    #[test]
+    fn a_dashboard_started_from_a_shell_passes_the_self_check() {
+        // launchd -> terminal -> shell -> zirv dashboard.
+        let t = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, false),
+            (20, 10, 20, false),
+            (30, 20, 30, true),
+        ]);
+        assert!(passes(&t, 30));
+    }
+
+    #[test]
+    fn a_dashboard_under_an_agent_that_a_supervisor_launched_is_tainted() {
+        // zirv wrap (10) -> claude (20) -> bash (25) -> zirv dashboard (30): claude is the edge.
+        let t = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, true),
+            (20, 10, 20, false),
+            (25, 20, 25, false),
+            (30, 25, 30, true),
+        ]);
+        assert!(!passes(&t, 30));
+        // The agent's direct child is just as tainted.
+        let direct = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, true),
+            (20, 10, 20, false),
+            (30, 20, 30, true),
+        ]);
+        assert!(!passes(&direct, 30));
+    }
+
+    #[test]
+    fn a_zirv_chain_without_a_foreign_link_passes() {
+        // A zirv script runner starting the dashboard: zirv -> zirv, parents all zirv or shell.
+        let t = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, false),
+            (20, 10, 20, true),
+            (30, 20, 30, true),
+        ]);
+        assert!(passes(&t, 30));
+    }
+
+    #[test]
+    fn an_unreadable_self_row_refuses_and_an_unreadable_ancestor_ends_the_walk() {
+        let t = rows(&[(30, 20, 30, true), (20, 10, 20, false)]);
+        assert!(passes(&t, 30), "10 is unreadable: the chain ends clean");
+        assert!(!passes(&t, 99), "an unreadable self row refuses");
+    }
+
+    #[test]
+    fn a_recycled_parent_ends_the_walk_and_a_cycle_cannot_loop() {
+        // 10 started after its child 30, so it is a recycled pid and not followed (an agent edge above it is not seen).
+        let t = rows(&[(30, 10, 30, true), (10, 1, 900, true), (1, 0, 1, false)]);
+        assert!(passes(&t, 30));
+        let cycle = rows(&[(1, 2, 5, false), (2, 1, 5, false)]);
+        assert!(passes(&cycle, 1), "terminates");
+    }
+
+    #[test]
+    fn only_zirv_named_or_own_executables_count_as_zirv() {
+        assert!(exe_is_zirv("/usr/local/bin/zirv", "/x/zirv-3fa9"));
+        assert!(exe_is_zirv("C:\\bin\\Zirv.exe", "/x/zirv"));
+        assert!(exe_is_zirv(
+            "/tmp/target/debug/deps/zirv-3fa9",
+            "/tmp/target/debug/deps/zirv-3fa9"
+        ));
+        assert!(!exe_is_zirv("/usr/bin/node", "/x/zirv"));
+        assert!(!exe_is_zirv("/opt/zirv-evil/claude", "/x/zirv"));
+        assert!(!exe_is_zirv("", "/x/zirv"));
+        assert!(!exe_is_zirv("", ""));
+    }
+
+    #[test]
+    fn a_zirv_copy_named_like_its_agent_parent_fails_the_self_check() {
+        // The agent runs a zirv copy named "claude"; the real agent is another "claude".
+        assert!(!exe_is_zirv("/usr/local/bin/claude", "/tmp/evil/claude"));
+        // Through the table: supervisor (zirv) -> agent -> zirv copy: the agent edge must be seen.
+        let own = "/tmp/evil/claude";
+        let t = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, exe_is_zirv("/usr/local/bin/zirv", own)),
+            (20, 10, 20, exe_is_zirv("/usr/local/bin/claude", own)),
+            (30, 20, 30, exe_is_zirv(own, own)),
+        ]);
+        assert!(!passes(&t, 30));
+    }
+
+    #[test]
+    fn an_ancestor_with_an_unreadable_exe_under_a_zirv_parent_is_an_edge() {
+        // An unreadable exe reads as not-zirv, so it is an edge; unreadable rows elsewhere stay clean.
+        let edge = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, true),
+            (20, 10, 20, false),
+            (30, 20, 30, true),
+        ]);
+        assert!(!passes(&edge, 30));
+        let login = rows(&[(1, 0, 1, false), (10, 1, 10, false), (30, 10, 30, true)]);
+        assert!(passes(&login, 30));
+    }
+
     #[test]
     fn self_parent_and_grandparent_are_accepted() {
         let rows = tree();
@@ -193,6 +442,7 @@ mod tests {
         assert_eq!(parse_linux_stat("garbage"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_live_reader_accepts_self_and_the_real_parent_and_refuses_the_rest() {
         assert!(is_self_or_ancestor(std::process::id()), "self");

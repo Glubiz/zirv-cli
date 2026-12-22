@@ -370,6 +370,7 @@ impl CtxConfig {
         let home_extra_deny = string_array(take_nested(&mut merged, "sandbox", "extra_deny"));
         // Lift before merge so stricter pacing wins: enabled=true and lower percentages.
         let home_pr_watch_enabled = bool_at(take_nested(&mut merged, "pr_watch", "enabled"));
+        let home_dash_web = bool_at(take_nested(&mut merged, "dash", "web"));
         let home_pace_enabled = bool_at(take_nested(&mut merged, "pace", "enabled"));
         let home_pace_max_percent = float_at(take_nested(&mut merged, "pace", "max_percent"));
         let home_pace_soft_percent = float_at(take_nested(&mut merged, "pace", "soft_percent"));
@@ -546,6 +547,7 @@ impl CtxConfig {
         let repo_workspaces = repo_layer.remove("workspace");
         let repo_extra_deny = string_array(take_nested(&mut repo_layer, "sandbox", "extra_deny"));
         let repo_pr_watch_enabled = bool_at(take_nested(&mut repo_layer, "pr_watch", "enabled"));
+        let repo_dash_web = bool_at(take_nested(&mut repo_layer, "dash", "web"));
         let repo_pace_enabled = bool_at(take_nested(&mut repo_layer, "pace", "enabled"));
         let repo_pace_max_percent = float_at(take_nested(&mut repo_layer, "pace", "max_percent"));
         let repo_pace_soft_percent = float_at(take_nested(&mut repo_layer, "pace", "soft_percent"));
@@ -811,6 +813,16 @@ impl CtxConfig {
             ),
         );
 
+        // The local web UI is narrow-only: a repo may turn it off for its seat, never on.
+        insert_path(
+            &mut merged,
+            &["dash", "web"],
+            toml::Value::Boolean(narrow_min(
+                home_dash_web.unwrap_or(DashConfig::default().web),
+                repo_dash_web,
+                true,
+            )),
+        );
         // Reinsert after merge but before env so the operator can still override the result outright.
         insert_path(
             &mut merged,
@@ -5786,6 +5798,38 @@ intake_discipline = true
         let empty = env_map(&[]);
         let cfg = CtxConfig::load(repo.path(), &|k| empty.get(k).cloned()).expect("load");
         assert_eq!(cfg.dash.motion, DashMotion::Reduced);
+    }
+
+    fn load_with_repo_toml(toml: &str, env: &[(&str, &str)]) -> CtxResult<CtxConfig> {
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(repo.path().join(".zirv")).expect("mkdir");
+        std::fs::write(repo.path().join(".zirv/ctx.toml"), toml).expect("write");
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(home.path());
+        let env = env_map(env);
+        CtxConfig::load(repo.path(), &|k| env.get(k).cloned())
+    }
+
+    #[test]
+    fn a_repo_layer_may_turn_web_off_but_never_on() {
+        let cfg = load_with_repo_toml("[dash]\nweb = false\n", &[]).expect("load");
+        assert!(!cfg.dash.web, "a repo narrows");
+        let cfg = load_with_repo_toml("[dash]\nweb = true\n", &[("ZIRV_CTX_DASH_WEB", "false")])
+            .expect("load");
+        assert!(!cfg.dash.web, "a repo cannot undo the operator's off");
+        let cfg = load_with_repo_toml("", &[]).expect("load");
+        assert!(cfg.dash.web, "on by default");
+    }
+
+    #[test]
+    fn dash_web_port_in_a_repo_layer_is_refused() {
+        let err = load_with_repo_toml("[dash]\nweb_port = 9999\n", &[])
+            .expect_err("a repo may not move the host lock")
+            .to_string();
+        assert!(err.contains("dash.web_port"), "got {err}");
+        assert!(err.contains("ZIRV_CTX_DASH_WEB_PORT"), "got {err}");
+        let cfg = load_with_repo_toml("", &[("ZIRV_CTX_DASH_WEB_PORT", "9123")]).expect("load");
+        assert_eq!(cfg.dash.web_port, 9123, "the operator env sets it");
     }
 
     #[test]

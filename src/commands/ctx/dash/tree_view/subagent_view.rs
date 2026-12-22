@@ -21,7 +21,7 @@ const ENTRY_LINES: usize = 3;
 type Stamp = (SystemTime, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(in crate::commands::ctx::dash) enum Kind {
     User,
     Assistant,
     Tool,
@@ -60,7 +60,7 @@ fn first_line(text: &str) -> String {
 
 /// A brief sent by a teammate arrives wrapped in a `<teammate-message ...>` tag, whose first line
 /// is attributes rather than the ask.
-fn brief_body(text: &str) -> &str {
+pub(in crate::commands::ctx::dash) fn brief_body(text: &str) -> &str {
     let text = text.trim_start();
     if !text.starts_with("<teammate-message") {
         return text;
@@ -176,7 +176,7 @@ fn tool_summary(name: &str, input: &Value, cwd: &str) -> String {
     }
 }
 
-fn block_text(value: &Value) -> String {
+pub(in crate::commands::ctx::dash) fn block_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
@@ -188,22 +188,15 @@ fn block_text(value: &Value) -> String {
     }
 }
 
-/// The readable entries of a subagent transcript, oldest first: what it was asked, what it said,
-/// the tools it called and a preview of what they returned. Thinking and bookkeeping rows are not
-/// shown, and everything shown passes through the redactor.
-fn parse(text: &str) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    let mut push = |kind: Kind, text: String| {
-        let text = crate::commands::ctx::snapshot::redact_text(&text);
-        let text = match kind {
-            Kind::User => first_line(brief_body(&text)),
-            Kind::Result => result_summary(&text),
-            Kind::Assistant | Kind::Tool => text,
-        };
-        if !text.trim().is_empty() {
-            entries.push(Entry { kind, text });
-        }
-    };
+/// Walks the readable rows of a Claude transcript, oldest first, calling `push` with what was
+/// asked, what the assistant said, each tool call summarised and each tool result's body (paths
+/// shortened). Thinking and bookkeeping rows are skipped, and meta rows too when `skip_meta`.
+/// Text is raw: the caller redacts and trims it.
+pub(in crate::commands::ctx::dash) fn walk_claude(
+    text: &str,
+    skip_meta: bool,
+    mut push: impl FnMut(Kind, String),
+) {
     let mut cwd = String::new();
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -212,8 +205,18 @@ fn parse(text: &str) -> Vec<Entry> {
         if let Some(dir) = row.get("cwd").and_then(Value::as_str) {
             dir.clone_into(&mut cwd);
         }
+        if skip_meta && row.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let Some(content) = row.pointer("/message/content") else {
             continue;
+        };
+        let block_str = |block: &Value| {
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
         };
         match (row.get("type").and_then(Value::as_str), content) {
             (Some("user"), Value::String(text)) => push(Kind::User, text.clone()),
@@ -224,14 +227,7 @@ fn parse(text: &str) -> Vec<Entry> {
                             let body = block.get("content").map(block_text).unwrap_or_default();
                             push(Kind::Result, shorten_paths(&body, &cwd));
                         }
-                        Some("text") => push(
-                            Kind::User,
-                            block
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        ),
+                        Some("text") => push(Kind::User, block_str(block)),
                         _ => {}
                     }
                 }
@@ -239,14 +235,7 @@ fn parse(text: &str) -> Vec<Entry> {
             (Some("assistant"), Value::Array(blocks)) => {
                 for block in blocks {
                     match block.get("type").and_then(Value::as_str) {
-                        Some("text") => push(
-                            Kind::Assistant,
-                            block
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        ),
+                        Some("text") => push(Kind::Assistant, block_str(block)),
                         Some("tool_use") => {
                             let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                             let input = block.get("input").cloned().unwrap_or(Value::Null);
@@ -259,6 +248,24 @@ fn parse(text: &str) -> Vec<Entry> {
             _ => {}
         }
     }
+}
+
+/// The readable entries of a subagent transcript, oldest first: what it was asked, what it said,
+/// the tools it called and a preview of what they returned. Everything shown passes through the
+/// redactor.
+fn parse(text: &str) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    walk_claude(text, false, |kind, text| {
+        let text = crate::commands::ctx::snapshot::redact_text(&text);
+        let text = match kind {
+            Kind::User => first_line(brief_body(&text)),
+            Kind::Result => result_summary(&text),
+            Kind::Assistant | Kind::Tool => text,
+        };
+        if !text.trim().is_empty() {
+            entries.push(Entry { kind, text });
+        }
+    });
     entries
 }
 

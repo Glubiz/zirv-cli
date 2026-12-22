@@ -680,6 +680,10 @@ pub struct DashConfig {
     pub workdir_roots: Vec<String>,
     /// Repo-settable animation choice changes presentation only, never supervision or authority.
     pub motion: DashMotion,
+    /// Serve the local web UI while this dashboard has a live pane. A repo may only turn it off.
+    pub web: bool,
+    /// Loopback port of the web UI; the port is also the host lock. Operator-only.
+    pub web_port: u16,
 }
 
 impl Default for DashConfig {
@@ -693,6 +697,8 @@ impl Default for DashConfig {
             idle_quiet_ms: 10_000,
             workdir_roots: Vec::new(),
             motion: DashMotion::default(),
+            web: true,
+            web_port: 7676,
         }
     }
 }

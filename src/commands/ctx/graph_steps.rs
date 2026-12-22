@@ -234,7 +234,7 @@ fn code_mode_command(source: &str) -> Option<String> {
     serde_json::from_str(&literal[..=end]).ok()
 }
 
-fn codex_step(ts: u64, payload: &Value) -> Option<Step> {
+pub(in crate::commands::ctx) fn codex_step(ts: u64, payload: &Value) -> Option<Step> {
     let name = text_of(payload, "name");
     let command = match payload.get("type").and_then(Value::as_str)? {
         "function_call" => codex_command(text_of(payload, "arguments")),

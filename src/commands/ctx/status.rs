@@ -1766,6 +1766,9 @@ fn render_report<W: Write>(
     {
         writeln!(w, "{} {line}", label(colour, "workflows:"))?;
     }
+    if let Some(line) = super::dash::web::status_line(&state) {
+        writeln!(w, "{} {line}", label(colour, "web:"))?;
+    }
     if !args.brief {
         let recent_mail =
             mail::recent_flow_lines(&state, crate::commands::ctx::state::now_secs(), 5);

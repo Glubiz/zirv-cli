@@ -73,6 +73,8 @@ pub struct HeaderFacts {
     pub tip: Option<&'static str>,
     /// One chip per seat, drawn only while the dashboard hosts two or more.
     pub seats: Vec<SeatChip>,
+    /// The web UI segment: the address, and the access key only on the dashboard that hosts it.
+    pub web: Option<String>,
 }
 
 /// One seat's chip in the header when the dashboard hosts two or more.
@@ -121,6 +123,34 @@ fn header_counts(facts: &HeaderFacts) -> Vec<(String, Style)> {
         ));
     }
     counts
+}
+
+/// The web segment (the address only, never the key), shown only when it fits whole beside the
+/// unclipped chips; `^A U` still copies the address and shows the key.
+fn web_segment(facts: &HeaderFacts, cols: usize) -> Option<String> {
+    let web = facts.web.as_ref()?;
+    let counts: usize = header_counts(facts)
+        .iter()
+        .map(|(text, _)| 3 + style::display_width(text))
+        .sum();
+    let chips: usize = if facts.seats.len() >= 2 {
+        1 + facts
+            .seats
+            .iter()
+            .enumerate()
+            .map(|(i, c)| chip_overhead(i, c) + style::display_width(&c.label))
+            .sum::<usize>()
+    } else {
+        0
+    };
+    let needed = CHIP_START
+        + chips
+        + counts
+        + 3
+        + style::display_width(web)
+        + header_hints_width(facts)
+        + GAP_BEFORE_HINTS;
+    (needed <= cols).then(|| web.clone())
 }
 
 /// The columns the seat chips may take: what is left of the row after the mark, the counts and
@@ -984,6 +1014,9 @@ pub enum Overlay {
     /// `Ctrl+A a`: a read-only snapshot of every dashboard's pending approvals (#840). Shares the
     /// jev-errors list shape; rows are display-only text, there is nothing to answer here.
     Approvals(JevErrorsView),
+    /// `Ctrl+A U`: the web UI's address and, on the hosting dashboard only, its access key. Drawn
+    /// on the dashboard's own screen only; any key closes it.
+    WebKey(Vec<String>, std::time::Instant),
     /// Open the target row's action menu from prefix, pointer or header hint (#354).
     Menu(MenuView),
     /// Open the row inspector from prefix or menu (#354).
@@ -1300,7 +1333,11 @@ fn header_layout(facts: &HeaderFacts, area: Rect) -> (Vec<Span<'static>>, Vec<(R
             seat_chip_budget(facts, cols),
         )));
     }
-    for (text, style) in header_counts(facts) {
+    let mut counts = header_counts(facts);
+    if let Some(web) = web_segment(facts, cols) {
+        counts.push((web, Style::default().fg(Color::Cyan)));
+    }
+    for (text, style) in counts {
         left.push((" \u{b7} ".to_string(), style::tui::muted()));
         left.push((text, style));
     }
@@ -4161,6 +4198,26 @@ pub fn list_spec_for(overlay: &Overlay, tick: usize) -> Option<ListDialogSpec<'s
             empty_message: "no jev errors in the last 24h",
             input: None,
         }),
+        Overlay::WebKey(lines, _) => Some(ListDialogSpec {
+            title: "web UI".to_string(),
+            count: None,
+            rows: lines
+                .iter()
+                .map(|text| ListDialogRow {
+                    text: text.clone(),
+                    checked: None,
+                    glyph: None,
+                    reason: None,
+                    dim: false,
+                })
+                .collect(),
+            cursor: None,
+            offset: 0,
+            footer: &[("any key", "close")],
+            warn: false,
+            empty_message: "",
+            input: None,
+        }),
         Overlay::Approvals(view) => Some(ListDialogSpec {
             title: "approvals".to_string(),
             count: Some(view.items.len()),
@@ -5503,6 +5560,7 @@ mod tests {
             notice: None,
             tip: None,
             seats: Vec::new(),
+            web: None,
         }
     }
 

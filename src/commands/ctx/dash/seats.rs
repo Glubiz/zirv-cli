@@ -471,6 +471,7 @@ fn overlay_is_seat_bound(overlay: &ui::Overlay) -> bool {
             | ui::Overlay::Errors(_)
             | ui::Overlay::JevErrors(_)
             | ui::Overlay::Approvals(_)
+            | ui::Overlay::WebKey(..)
     )
 }
 
@@ -1059,6 +1060,32 @@ mod tests {
             intake_open,
         );
         (errors, notices)
+    }
+
+    #[test]
+    fn a_seat_with_web_off_is_not_listed_or_streamed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (repo_a, repo_b) = two_repos(tmp.path());
+        let env = |_: &str| None::<String>;
+        let mut seats = vec![
+            open_seat(&state, &env, &repo_a, SEAT_A),
+            open_seat(&state, &env, &repo_b, SEAT_B),
+        ];
+        seats[1].cfg.dash.web = false;
+        let facts = super::super::facts_cache::FactsCache::new(Instant::now());
+        let input = super::super::web::glue::overview_input(&seats, 0, &facts, None, 0);
+        let keys: Vec<&str> = input.seats.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![seats[0].short.as_str()],
+            "the web-off seat is not listed"
+        );
+        let own = input.own_shorts();
+        assert!(
+            seats[1].panes.iter().all(|p| !own.contains(p.short())),
+            "and none of its panes is a streamable own pane"
+        );
     }
 
     #[test]

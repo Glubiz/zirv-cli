@@ -20,6 +20,7 @@ pub mod pane;
 pub mod roster;
 pub mod spawnreq;
 pub mod ui;
+pub(crate) mod web;
 
 mod approvals_view;
 mod delivery;
@@ -339,6 +340,14 @@ fn run_dashboard_inner(
         ui::Overlay::Restore(build_restore_view(&seats[active].restore_candidates))
     };
     let mut facts_cache = FactsCache::new(Instant::now());
+    // The local web UI: hosted while a pane lives, dropped (port released) with the dashboard.
+    let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone());
+    let mut last_web_publish = Instant::now()
+        .checked_sub(WEB_PUBLISH_EVERY)
+        .unwrap_or_else(Instant::now);
+    // Watched panes whose screen changed since their last frame, and when each frame went out.
+    let mut web_screen_dirty: HashSet<String> = HashSet::new();
+    let mut web_screen_sent: HashMap<String, Instant> = HashMap::new();
     // The agent-tree view (#833): hidden by default, and then it computes nothing.
     let mut tree_view = tree_view::TreeView::default();
     // When the tree last drew: while it shows it redraws at its own cadence, not on every tick.
@@ -513,7 +522,15 @@ fn run_dashboard_inner(
                 ui::Overlay::SeatIntake(super::chat::intake::IntakeDialog::new(&ask.question));
             intake_reply = Some(ask.reply);
         }
+        // The key overlay closes itself: the key stays on screen only briefly.
+        if let ui::Overlay::WebKey(_, opened) = &overlay
+            && web::host::key_overlay_expired(*opened, Instant::now())
+        {
+            overlay = ui::Overlay::None;
+        }
         if seats.is_empty() {
+            // No live pane: the web server stops now, not when the next seat opens.
+            web.tick(0, Instant::now());
             // The last seat ended while another is still opening: stay up until it finishes.
             if seats::dashboard_is_done(&seats, &pending_seats) {
                 all_panes_ended = true;
@@ -579,6 +596,46 @@ fn run_dashboard_inner(
             },
         );
         drain_rotation = drain_rotation.wrapping_add(1);
+        let watched = web.watched(Instant::now());
+        // A screen that is no longer watched (or whose pane ended) keeps no send state, so a
+        // re-watch starts with a fresh frame.
+        web_screen_sent.retain(|short, _| watched.contains(short));
+        web_screen_dirty.retain(|short| watched.contains(short));
+        if !watched.is_empty() {
+            for &idx in &produced_output {
+                let (s, p) = slots[idx];
+                let short = seats[s].panes[p].short();
+                if watched.iter().any(|w| w == short) {
+                    web_screen_dirty.insert(short.to_string());
+                }
+            }
+            let frame_now = Instant::now();
+            for seat in seats.iter().filter(|seat| seat.cfg.dash.web) {
+                for pane in &seat.panes {
+                    let short = pane.short();
+                    if !watched.iter().any(|w| w == short) {
+                        continue;
+                    }
+                    if matches!(pane.state(), PaneState::Ended(_)) {
+                        web_screen_sent.remove(short);
+                        web_screen_dirty.remove(short);
+                        continue;
+                    }
+                    let sent = web_screen_sent.get(short).copied();
+                    if sent.is_none() {
+                        web_screen_dirty.insert(short.to_string());
+                    }
+                    if !web_screen_dirty.contains(short)
+                        || sent.is_some_and(|at| !due(at, frame_now, WEB_SCREEN_EVERY))
+                    {
+                        continue;
+                    }
+                    web.publish_screen(short, web::screen::frame(pane.screen()));
+                    web_screen_dirty.remove(short);
+                    web_screen_sent.insert(short.to_string(), frame_now);
+                }
+            }
+        }
         for idx in produced_output {
             let (s, p) = slots[idx];
             // Cancel selection only when child output changes the selected grid rows.
@@ -741,6 +798,7 @@ fn run_dashboard_inner(
             &mut errors,
         );
         if seats.is_empty() {
+            web.tick(0, Instant::now());
             if seats::dashboard_is_done(&seats, &pending_seats) {
                 all_panes_ended = true;
                 break empty_exit_code(&reaped_codes);
@@ -749,6 +807,20 @@ fn run_dashboard_inner(
         }
         if closed > 0 {
             facts_refresher.publish_owners(seats.iter().map(OwnerInputs::of).collect());
+        }
+        // The web server lives exactly as long as a live pane in a seat that allows it.
+        let live_web_panes: usize = seats
+            .iter()
+            .filter(|seat| seat.cfg.dash.web)
+            .map(|seat| {
+                seat.panes
+                    .iter()
+                    .filter(|pane| !matches!(pane.state(), PaneState::Ended(_)))
+                    .count()
+            })
+            .sum();
+        if let Some(text) = web.tick(live_web_panes, Instant::now()) {
+            push_notice(&mut notices, Instant::now(), text);
         }
 
         // H3: the disk-backed sweep and the nudge-marker claim run at most
@@ -917,6 +989,18 @@ fn run_dashboard_inner(
                 .flat_map(|seat| seat.panes.iter().filter_map(Pane::work_group_id))
                 .collect();
             facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
+        }
+        if web.is_hosting() && due(last_web_publish, facts_now, WEB_PUBLISH_EVERY) {
+            last_web_publish = facts_now;
+            web.publish(|| {
+                web::glue::overview_input(
+                    &seats,
+                    active,
+                    &facts_cache,
+                    approvals_hub.as_ref(),
+                    super::state::now_secs(),
+                )
+            });
         }
         let seat = &mut seats[active];
         let cfg = &seat.cfg;
@@ -1750,6 +1834,8 @@ fn run_dashboard_inner(
                                             None => ui::Overlay::None,
                                         };
                                     }
+                                    // Any key closes the web key overlay (already taken out above).
+                                    ui::Overlay::WebKey(..) => {}
                                     ui::Overlay::Menu(view) => {
                                         let (next, effect) = menu_overlay_reduce(view, key);
                                         overlay = match next {
@@ -2412,6 +2498,36 @@ fn run_dashboard_inner(
                                     }
                                     InputVerdict::Dash(DashAction::NewSeat) => {
                                         overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
+                                    }
+                                    InputVerdict::Dash(DashAction::CopyWebUrl) => {
+                                        if !open_web_key(&mut overlay, &web, Instant::now()) {
+                                            push_notice(
+                                                &mut notices,
+                                                Instant::now(),
+                                                "close the dialog first".to_string(),
+                                            );
+                                        } else {
+                                            match web.copy_text() {
+                                                None => push_notice(
+                                                    &mut notices,
+                                                    Instant::now(),
+                                                    "web UI: not running (it starts with the first live pane)"
+                                                        .to_string(),
+                                                ),
+                                                Some(url) => match copy_to_host_clipboard(&url) {
+                                                    Ok(()) => push_notice(
+                                                        &mut notices,
+                                                        Instant::now(),
+                                                        "copied the web address (the key is never copied)"
+                                                            .to_string(),
+                                                    ),
+                                                    Err(e) => push_error(
+                                                        &mut errors,
+                                                        format!("clipboard: web address not copied: {e}"),
+                                                    ),
+                                                },
+                                            }
+                                        }
                                     }
                                     InputVerdict::Dash(DashAction::GotoSeat(index)) => {
                                         pending_seat_op = Some(seats::SeatOp::Switch(index));
@@ -3089,6 +3205,7 @@ fn run_dashboard_inner(
             .as_ref()
             .map_or(0, super::approvals::Hub::count);
         facts.seats = seat_chips;
+        facts.web = web.header_label();
         // Build the focused pane's footer from this tick's cached sidebar row (#209).
         facts.tip = first_run_tip.then(|| ui::FIRST_RUN_TIP.as_str());
         facts.hints.alive = rows
@@ -3596,6 +3713,16 @@ fn run_dashboard_inner(
     Ok(exit_code)
 }
 
+/// `^A U`: opens the key overlay only over an empty screen. A dialog in progress (a seat draft,
+/// an intake question) is never replaced; the caller tells the operator to close it first.
+fn open_web_key(overlay: &mut ui::Overlay, web: &web::host::WebHost, now: Instant) -> bool {
+    if !matches!(overlay, ui::Overlay::None) {
+        return false;
+    }
+    *overlay = ui::Overlay::WebKey(web.overlay_lines(), now);
+    true
+}
+
 /// The dashboard facts the agent tree reads, from what the event loop already holds.
 #[allow(clippy::too_many_arguments)]
 fn build_tree_facts<'a>(
@@ -4065,6 +4192,30 @@ mod tests {
 
     pub(super) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn ctrl_a_u_never_replaces_an_open_dialog() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let web = web::host::WebHost::live(0, StateDir::from_root(tmp.path().to_path_buf()));
+        let now = Instant::now();
+        let question = crate::commands::ctx::chat::intake::IntakeQuestion::Clarify {
+            question: "Which part?".to_string(),
+        };
+        let dialogs = [
+            ui::Overlay::NewSeat(ui::NewSeatDraft::default()),
+            ui::Overlay::SeatIntake(crate::commands::ctx::chat::intake::IntakeDialog::new(
+                &question,
+            )),
+        ];
+        for dialog in dialogs {
+            let mut overlay = dialog.clone();
+            assert!(!open_web_key(&mut overlay, &web, now));
+            assert_eq!(overlay, dialog, "the open dialog is untouched");
+        }
+        let mut overlay = ui::Overlay::None;
+        assert!(open_web_key(&mut overlay, &web, now));
+        assert!(matches!(overlay, ui::Overlay::WebKey(..)));
     }
 
     /// One never-repeated, never-acknowledged errors-dialog row.
