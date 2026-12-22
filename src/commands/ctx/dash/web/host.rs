@@ -3,7 +3,7 @@
 //! loopback port is the lock between dashboards; a dashboard that fails the ancestry self-check
 //! never binds it and never learns a key.
 use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::net::{Ipv6Addr, TcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,16 @@ use super::bridge::Bridge;
 use super::server::{Server, Shared};
 use super::view::OverviewInput;
 use super::{StateDir, endpoint_path};
+
+/// The port a configured `0` falls back to: a random port could never be found by a browser.
+pub(super) const DEFAULT_PORT: u16 = 7676;
+/// How long the `^A U` key overlay stays open without a key press.
+pub(in crate::commands::ctx::dash) const KEY_OVERLAY_TTL: Duration = Duration::from_secs(10);
+
+/// Whether a key overlay opened at `opened` has outlived its timeout at `now`.
+pub(in crate::commands::ctx::dash) fn key_overlay_expired(opened: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(opened) >= KEY_OVERLAY_TTL
+}
 
 /// A follower retries the bind this often, so it takes over about a second after the host stops.
 const RETRY: Duration = Duration::from_secs(1);
@@ -36,6 +46,8 @@ pub(in crate::commands::ctx::dash) struct WebHost {
     verdict: Option<bool>,
     mode: Mode,
     last_try: Option<Instant>,
+    /// Told once, with the first tick that has a live pane.
+    port_notice: Option<String>,
 }
 
 impl WebHost {
@@ -48,7 +60,12 @@ impl WebHost {
     }
 
     fn new(port: u16, state: StateDir, self_check: Box<dyn Fn() -> bool>) -> Self {
+        let port_notice = (port == 0).then(|| {
+            format!("web UI: web_port 0 is not allowed; using the default {DEFAULT_PORT}")
+        });
+        let port = if port == 0 { DEFAULT_PORT } else { port };
         Self {
+            port_notice,
             port,
             state,
             self_check,
@@ -65,6 +82,17 @@ impl WebHost {
         live_web_panes: usize,
         now: Instant,
     ) -> Option<String> {
+        let notice = self.tick_inner(live_web_panes, now);
+        if live_web_panes == 0 {
+            return notice;
+        }
+        match (self.port_notice.take(), notice) {
+            (Some(port), Some(other)) => Some(format!("{port}; {other}")),
+            (port, other) => port.or(other),
+        }
+    }
+
+    fn tick_inner(&mut self, live_web_panes: usize, now: Instant) -> Option<String> {
         if live_web_panes == 0 {
             if matches!(self.mode, Mode::Off) {
                 return None;
@@ -108,20 +136,23 @@ impl WebHost {
             );
         }
         let was_following = matches!(self.mode, Mode::Following);
-        match TcpListener::bind(("127.0.0.1", self.port)) {
-            Ok(listener) => match self.host(listener) {
+        match bind_loopback(self.port) {
+            Ok(listeners) => match self.host(listeners) {
                 Ok(()) => Some(if was_following {
                     "web UI: took over hosting; reopen the page and enter the key".to_string()
                 } else {
-                    format!("web UI: http://127.0.0.1:{} (key in the header)", self.port)
+                    format!(
+                        "web UI: http://127.0.0.1:{} (^A U shows the key)",
+                        self.port
+                    )
                 }),
                 Err(reason) => self.fail(reason),
             },
-            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            Err(Bind::InUse) => {
                 self.mode = Mode::Following;
                 None
             }
-            Err(e) => self.fail(format!("cannot listen on 127.0.0.1:{}: {e}", self.port)),
+            Err(Bind::Failed(reason)) => self.fail(reason),
         }
     }
 
@@ -131,14 +162,14 @@ impl WebHost {
         changed.then(|| format!("web UI: {reason}"))
     }
 
-    fn host(&mut self, listener: TcpListener) -> Result<(), String> {
+    fn host(&mut self, listeners: Vec<TcpListener>) -> Result<(), String> {
         let shared = Arc::new(Shared::new(
             Arc::new(Bridge::default()),
             Auth::mint(),
             self.port,
             self.state.clone(),
         ));
-        let server = Server::start(listener, Arc::clone(&shared))
+        let server = Server::start(listeners, Arc::clone(&shared))
             .map_err(|e| format!("cannot start the server: {e}"))?;
         super::glue::spawn_builder(Arc::clone(&shared.bridge), self.state.clone());
         self.write_endpoint();
@@ -250,12 +281,11 @@ impl WebHost {
         }
     }
 
-    /// The header segment: the key only while this dashboard hosts.
+    /// The header segment: the address only. The key is on the `^A U` overlay and nowhere else,
+    /// because a header repeats on every frame a terminal multiplexer can capture.
     pub(in crate::commands::ctx::dash) fn header_label(&self) -> Option<String> {
         match &self.mode {
-            Mode::Hosting { shared, .. } => {
-                Some(format!("web :{} key {}", self.port, shared.auth.display()))
-            }
+            Mode::Hosting { .. } => Some(format!("web :{}", self.port)),
             Mode::Following => Some(format!("web :{} (hosted by another dashboard)", self.port)),
             Mode::Tainted => self
                 .url()
@@ -275,6 +305,47 @@ impl WebHost {
             _ => None,
         }
     }
+}
+
+impl Drop for WebHost {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+enum Bind {
+    /// Another process holds the v4 or the v6 loopback port.
+    InUse,
+    Failed(String),
+}
+
+/// Binds the loopback port on v4 and v6. Browsers send `localhost` to `::1` first, so a process
+/// holding `[::1]:port` could pose as this server and ask for the key: a held v6 port means no
+/// hosting. A machine without IPv6 hosts on v4 only.
+fn bind_loopback(port: u16) -> Result<Vec<TcpListener>, Bind> {
+    let v4 = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => return Err(Bind::InUse),
+        Err(e) => {
+            return Err(Bind::Failed(format!(
+                "cannot listen on 127.0.0.1:{port}: {e}"
+            )));
+        }
+    };
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        Ok(v6) => Ok(vec![v4, v6]),
+        Err(e) if e.kind() == ErrorKind::AddrInUse => Err(Bind::InUse),
+        Err(e) if ipv6_unavailable(&e) => Ok(vec![v4]),
+        Err(e) => Err(Bind::Failed(format!("cannot listen on [::1]:{port}: {e}"))),
+    }
+}
+
+/// EADDRNOTAVAIL or EAFNOSUPPORT: the machine has no IPv6 loopback.
+fn ipv6_unavailable(e: &std::io::Error) -> bool {
+    // 99/97 Linux, 49/47 macOS, 10049/10047 Windows.
+    e.kind() == ErrorKind::AddrNotAvailable
+        || e.kind() == ErrorKind::Unsupported
+        || matches!(e.raw_os_error(), Some(97 | 47 | 10047))
 }
 
 #[cfg(unix)]
@@ -420,7 +491,7 @@ mod tests {
             assert!(!shown.contains(&key), "{shown}");
             assert!(!shown.contains("key "), "{shown}");
         }
-        assert!(real.header_label().is_some_and(|l| l.contains(&key)));
+        assert!(real.header_label().is_some_and(|l| !l.contains(&key)));
     }
 
     #[test]
@@ -583,5 +654,82 @@ mod tests {
         let (_dir, state) = state();
         let web = host(free_port(), &state, true);
         assert!(web.url().is_none() && web.header_label().is_none());
+    }
+
+    #[test]
+    fn the_header_never_contains_the_key() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut web = host(port, &state, true);
+        web.tick(1, Instant::now());
+        let key = web.key_for_test().expect("key");
+        let label = web.header_label().expect("a label while hosting");
+        assert!(label.contains(&port.to_string()), "{label}");
+        assert!(
+            !label.contains(&key) && !label.contains(&key.replace('-', "")),
+            "{label}"
+        );
+        assert!(!label.to_ascii_lowercase().contains("key"), "{label}");
+    }
+
+    #[test]
+    fn the_key_overlay_closes_itself_after_its_timeout() {
+        let t0 = Instant::now();
+        assert!(!key_overlay_expired(t0, t0));
+        assert!(!key_overlay_expired(
+            t0,
+            t0 + KEY_OVERLAY_TTL - Duration::from_millis(1)
+        ));
+        assert!(key_overlay_expired(t0, t0 + KEY_OVERLAY_TTL));
+        assert!(KEY_OVERLAY_TTL <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_held_ipv6_loopback_port_prevents_hosting() {
+        let (_dir, state) = state();
+        // Hold a v6 loopback port whose v4 twin is free; skip where the machine has no IPv6.
+        let Ok(held) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let port = held.local_addr().expect("addr").port();
+        if TcpListener::bind(("127.0.0.1", port)).is_err() {
+            return;
+        }
+        let mut web = host(port, &state, true);
+        web.tick(1, Instant::now());
+        assert!(!web.is_hosting(), "another process holds [::1]:{port}");
+        assert!(web.key_for_test().is_none());
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the v4 listener is not kept"
+        );
+        drop(held);
+        web.tick(1, Instant::now() + RETRY * 2);
+        assert!(web.is_hosting(), "hosts once the v6 port is free");
+        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+            panic!("the host should hold [::1] too: {v6:?}");
+        }
+    }
+
+    #[test]
+    fn dropping_the_web_host_removes_its_endpoint_record() {
+        let (_dir, state) = state();
+        let mut web = host(free_port(), &state, true);
+        web.tick(1, Instant::now());
+        assert!(endpoint_path(&state).exists());
+        drop(web);
+        assert!(!endpoint_path(&state).exists());
+    }
+
+    #[test]
+    fn web_port_zero_falls_back_to_the_default_with_a_notice() {
+        let (_dir, state) = state();
+        let web = host(0, &state, true);
+        assert_eq!(web.port, DEFAULT_PORT);
+        assert!(
+            web.port_notice
+                .clone()
+                .is_some_and(|n| n.contains("0") && n.contains("7676"))
+        );
     }
 }

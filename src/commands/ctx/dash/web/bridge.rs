@@ -26,6 +26,8 @@ struct Inner {
     own: HashSet<String>,
     watched: HashMap<String, Instant>,
     screens: HashMap<String, (u64, Arc<str>)>,
+    /// Monotonic across every screen, so a frame published after a drop never reuses a version a stream has seen.
+    screen_seq: u64,
 }
 
 #[derive(Default)]
@@ -143,15 +145,18 @@ impl Bridge {
         inner
             .watched
             .retain(|_, at| now.saturating_duration_since(*at) <= WATCH_TTL);
+        // An unwatched screen keeps no frame: a re-watch must wait for a fresh one, not replay a stale one.
+        let Inner {
+            watched, screens, ..
+        } = &mut *inner;
+        screens.retain(|short, _| watched.contains_key(short));
         inner.watched.keys().cloned().collect()
     }
 
     pub(super) fn publish_screen(&self, short: &str, frame: String) {
         let mut inner = self.lock();
-        let version = inner
-            .screens
-            .get(short)
-            .map_or(1, |(version, _)| version + 1);
+        inner.screen_seq += 1;
+        let version = inner.screen_seq;
         inner
             .screens
             .insert(short.to_string(), (version, Arc::from(frame)));
@@ -223,6 +228,41 @@ mod tests {
             bridge
                 .watched(t0 + WATCH_TTL + Duration::from_secs(1))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_rewatched_screen_gets_a_fresh_frame() {
+        let bridge = Bridge::default();
+        let t0 = Instant::now();
+        bridge.watch("aaaa1111", t0);
+        bridge.publish_screen("aaaa1111", "old".to_string());
+        assert!(matches!(
+            bridge.wait_screen("aaaa1111", 0, Duration::from_millis(10)),
+            Wait::New(_, _)
+        ));
+        // The watch lapses; the frame goes with it (and a pane that ended is pruned the same way).
+        bridge.publish_screen("gone0000", "x".to_string());
+        assert!(
+            bridge
+                .watched(t0 + WATCH_TTL + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            bridge.lock().screens.is_empty(),
+            "no frame outlives its watch"
+        );
+        bridge.watch("aaaa1111", t0 + WATCH_TTL + Duration::from_secs(2));
+        assert!(
+            matches!(
+                bridge.wait_screen("aaaa1111", 0, Duration::from_millis(10)),
+                Wait::Timeout
+            ),
+            "a re-watch never sees the old frame"
+        );
+        bridge.publish_screen("aaaa1111", "new".to_string());
+        assert!(
+            matches!(bridge.wait_screen("aaaa1111", 0, Duration::from_millis(10)), Wait::New(_, f) if &*f == "new")
         );
     }
 }

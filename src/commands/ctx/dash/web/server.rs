@@ -18,6 +18,11 @@ const MAX_BODY: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_STREAMS: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The whole head and body must arrive within this, however the bytes are paced.
+#[cfg(not(test))]
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const REQUEST_DEADLINE: Duration = Duration::from_secs(1);
 const PING_EVERY: Duration = Duration::from_secs(15);
 const ACCEPT_POLL: Duration = Duration::from_millis(25);
 
@@ -80,17 +85,19 @@ pub(super) struct Server {
 }
 
 impl Server {
-    /// Serves `listener` until dropped. Dropping stops every stream, joins the accept loop and
-    /// releases the port before it returns.
-    pub(super) fn start(listener: TcpListener, shared: Arc<Shared>) -> std::io::Result<Self> {
-        listener.set_nonblocking(true)?;
+    /// Serves `listeners` (loopback v4 and, where available, v6) until dropped. Dropping stops
+    /// every stream, joins the accept loop and releases the ports before it returns.
+    pub(super) fn start(listeners: Vec<TcpListener>, shared: Arc<Shared>) -> std::io::Result<Self> {
+        for listener in &listeners {
+            listener.set_nonblocking(true)?;
+        }
         let alive = Arc::new(AtomicBool::new(true));
         let loop_shared = Arc::clone(&shared);
         let loop_alive = Arc::clone(&alive);
         let accept = std::thread::Builder::new()
             .name("zirv-web-accept".to_string())
             .spawn(move || {
-                accept_loop(&listener, &loop_shared);
+                accept_loop(&listeners, &loop_shared);
                 loop_alive.store(false, Ordering::SeqCst);
             })?;
         Ok(Self {
@@ -114,19 +121,15 @@ impl Drop for Server {
     }
 }
 
-fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
+fn accept_loop(listeners: &[TcpListener], shared: &Arc<Shared>) {
     while !shared.bridge.is_stopped() {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_POLL);
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                std::thread::sleep(ACCEPT_POLL);
-                continue;
-            }
+        let accepted = listeners.iter().find_map(|l| match l.accept() {
+            Ok((stream, _)) => Some(stream),
+            Err(_) => None,
+        });
+        let Some(stream) = accepted else {
+            std::thread::sleep(ACCEPT_POLL);
+            continue;
         };
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -202,6 +205,16 @@ fn percent_decode(text: &str) -> String {
 struct Refusal(u16, &'static str);
 
 fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    // Each read waits at most the per-read timeout and never past the overall deadline.
+    let arm = |stream: &mut TcpStream| -> Result<(), Refusal> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Refusal(408, "request too slow"));
+        }
+        let _ = stream.set_read_timeout(Some(left.min(IO_TIMEOUT)));
+        Ok(())
+    };
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let (head_len, method, target, headers) = loop {
@@ -229,6 +242,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
         if buf.len() >= MAX_HEAD {
             return Err(Refusal(431, "request head too large"));
         }
+        arm(stream)?;
         let got = stream
             .read(&mut chunk)
             .map_err(|_| Refusal(408, "read timed out"))?;
@@ -253,6 +267,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
     }
     let mut body: Vec<u8> = buf.get(head_len..).unwrap_or_default().to_vec();
     while body.len() < length {
+        arm(stream)?;
         let got = stream
             .read(&mut chunk)
             .map_err(|_| Refusal(408, "read timed out"))?;
@@ -322,7 +337,9 @@ fn host_is_ours(host: Option<&str>, port: u16) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
-    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+    host == format!("127.0.0.1:{port}")
+        || host == format!("localhost:{port}")
+        || host == format!("[::1]:{port}")
 }
 
 fn origin_is_ours(origin: Option<&str>, port: u16) -> bool {
@@ -330,7 +347,9 @@ fn origin_is_ours(origin: Option<&str>, port: u16) -> bool {
         return false;
     };
     let origin = origin.to_ascii_lowercase();
-    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+    origin == format!("http://127.0.0.1:{port}")
+        || origin == format!("http://localhost:{port}")
+        || origin == format!("http://[::1]:{port}")
 }
 
 /// A session short id: letters and digits only, so it can never name a path.
@@ -402,6 +421,10 @@ fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &s
     let rest = path.strip_prefix("/api/").unwrap_or_default();
     let parts: Vec<&str> = rest.split('/').collect();
     let is_stream = matches!(parts.as_slice(), ["events"] | ["session", _, "screen"]);
+    if is_stream && request.method == "HEAD" {
+        let _ = respond(stream, 405, "application/json", b"{}", &[("Allow", "GET")]);
+        return;
+    }
     let key = presented_key(request, is_stream);
     match shared.auth.check(key.as_deref(), Instant::now()) {
         Check::Ok => {}
@@ -592,7 +615,7 @@ pub(super) mod tests {
             port,
             StateDir::from_root(dir.path().to_path_buf()),
         ));
-        let server = Server::start(listener, Arc::clone(&shared)).expect("start");
+        let server = Server::start(vec![listener], Arc::clone(&shared)).expect("start");
         Fixture {
             server,
             shared,
@@ -906,5 +929,48 @@ pub(super) mod tests {
             "",
         );
         assert_eq!(status(&response), 404);
+    }
+
+    #[test]
+    fn a_slow_request_hits_the_overall_deadline_and_head_on_a_stream_is_405() {
+        let fx = fixture();
+        // One byte every 300 ms never trips the per-read timeout but must trip the deadline.
+        let mut stream = TcpStream::connect(("127.0.0.1", fx.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .expect("timeout");
+        let started = Instant::now();
+        for byte in b"GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX: " {
+            if stream.write_all(&[*byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            if started.elapsed() > Duration::from_secs(3) {
+                break;
+            }
+        }
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let head = exchange(
+            fx.port,
+            format!(
+                "HEAD /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {KEY}\r\n\r\n",
+                fx.port
+            )
+            .as_bytes(),
+        );
+        assert_eq!(status(&head), 405, "{head}");
+        let head = exchange(
+            fx.port,
+            format!(
+                "HEAD /api/session/abcd1234/screen HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {KEY}\r\n\r\n",
+                fx.port
+            )
+            .as_bytes(),
+        );
+        assert_eq!(status(&head), 405, "{head}");
     }
 }

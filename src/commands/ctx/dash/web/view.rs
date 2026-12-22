@@ -85,7 +85,7 @@ pub(super) struct Enrichment {
 
 impl OverviewInput {
     /// This dashboard's own panes: the only ones whose live screen may be served.
-    pub(super) fn own_shorts(&self) -> HashSet<String> {
+    pub(in crate::commands::ctx::dash) fn own_shorts(&self) -> HashSet<String> {
         self.seats
             .iter()
             .flat_map(|seat| seat.panes.iter().map(|pane| pane.short.clone()))

@@ -148,8 +148,13 @@ pub(super) fn transcript_for(
     state: &StateDir,
     record: &sessions::Record,
 ) -> Option<(std::path::PathBuf, Parser)> {
+    let id = SessionId::parse(&record.session);
+    // A registry record is data from disk: an id with `..` or a separator never reaches a path join.
+    if !id.is_safe_path_segment() {
+        return None;
+    }
     let session = SessionRef {
-        id: SessionId::parse(&record.session),
+        id,
         cwd: record.repo.clone(),
     };
     match record.agent.as_str() {
@@ -199,6 +204,27 @@ mod tests {
                 .join(rel),
         )
         .expect("fixture")
+    }
+
+    #[test]
+    fn a_traversal_session_id_never_reaches_a_transcript_path() {
+        let state = StateDir::from_root(std::env::temp_dir());
+        for agent in ["claude", "codex"] {
+            let record = sessions::Record::new(
+                "../../../etc/passwd",
+                agent,
+                Path::new("/repo"),
+                sessions::Verb::Dash,
+            );
+            assert!(transcript_for(&state, &record).is_none(), "{agent}");
+        }
+        let fine = sessions::Record::new(
+            "11111111-2222-4333-8444-555555555555",
+            "claude",
+            Path::new("/repo"),
+            sessions::Verb::Dash,
+        );
+        assert!(transcript_for(&state, &fine).is_some());
     }
 
     #[test]

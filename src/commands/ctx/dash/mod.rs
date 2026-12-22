@@ -522,7 +522,15 @@ fn run_dashboard_inner(
                 ui::Overlay::SeatIntake(super::chat::intake::IntakeDialog::new(&ask.question));
             intake_reply = Some(ask.reply);
         }
+        // The key overlay closes itself: the key stays on screen only briefly.
+        if let ui::Overlay::WebKey(_, opened) = &overlay
+            && web::host::key_overlay_expired(*opened, Instant::now())
+        {
+            overlay = ui::Overlay::None;
+        }
         if seats.is_empty() {
+            // No live pane: the web server stops now, not when the next seat opens.
+            web.tick(0, Instant::now());
             // The last seat ended while another is still opening: stay up until it finishes.
             if seats::dashboard_is_done(&seats, &pending_seats) {
                 all_panes_ended = true;
@@ -589,6 +597,10 @@ fn run_dashboard_inner(
         );
         drain_rotation = drain_rotation.wrapping_add(1);
         let watched = web.watched(Instant::now());
+        // A screen that is no longer watched (or whose pane ended) keeps no send state, so a
+        // re-watch starts with a fresh frame.
+        web_screen_sent.retain(|short, _| watched.contains(short));
+        web_screen_dirty.retain(|short| watched.contains(short));
         if !watched.is_empty() {
             for &idx in &produced_output {
                 let (s, p) = slots[idx];
@@ -598,10 +610,15 @@ fn run_dashboard_inner(
                 }
             }
             let frame_now = Instant::now();
-            for seat in &seats {
+            for seat in seats.iter().filter(|seat| seat.cfg.dash.web) {
                 for pane in &seat.panes {
                     let short = pane.short();
                     if !watched.iter().any(|w| w == short) {
+                        continue;
+                    }
+                    if matches!(pane.state(), PaneState::Ended(_)) {
+                        web_screen_sent.remove(short);
+                        web_screen_dirty.remove(short);
                         continue;
                     }
                     let sent = web_screen_sent.get(short).copied();
@@ -781,6 +798,7 @@ fn run_dashboard_inner(
             &mut errors,
         );
         if seats.is_empty() {
+            web.tick(0, Instant::now());
             if seats::dashboard_is_done(&seats, &pending_seats) {
                 all_panes_ended = true;
                 break empty_exit_code(&reaped_codes);
@@ -1817,7 +1835,7 @@ fn run_dashboard_inner(
                                         };
                                     }
                                     // Any key closes the web key overlay (already taken out above).
-                                    ui::Overlay::WebKey(_) => {}
+                                    ui::Overlay::WebKey(..) => {}
                                     ui::Overlay::Menu(view) => {
                                         let (next, effect) = menu_overlay_reduce(view, key);
                                         overlay = match next {
@@ -2482,7 +2500,10 @@ fn run_dashboard_inner(
                                         overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
                                     }
                                     InputVerdict::Dash(DashAction::CopyWebUrl) => {
-                                        overlay = ui::Overlay::WebKey(web.overlay_lines());
+                                        overlay = ui::Overlay::WebKey(
+                                            web.overlay_lines(),
+                                            Instant::now(),
+                                        );
                                         match web.copy_text() {
                                             None => push_notice(
                                                 &mut notices,
@@ -2494,7 +2515,7 @@ fn run_dashboard_inner(
                                                 Ok(()) => push_notice(
                                                     &mut notices,
                                                     Instant::now(),
-                                                    "copied the web address (the key stays in the header)"
+                                                    "copied the web address (the key is never copied)"
                                                         .to_string(),
                                                 ),
                                                 Err(e) => push_error(

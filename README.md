@@ -678,24 +678,37 @@ anything: answer in the terminal. Held approvals are listed so you can see them.
   A web failure is a dashboard notice, never a reason to stop the dashboard.
 - **Access key.** The hosting dashboard mints a typeable key in memory (15 symbols
   without 0/O/1/I/L, about 74 bits, shown as `ABCDE-FGHJK-MNPQR`) and shows it only on
-  its own screen: in the header when it fits whole, and always in the overlay `^A U`
-  opens (any key closes it). `^A U` also copies the address. On a dashboard that does not
-  host, the overlay names the hosting pid and shows no key. The page asks for it, keeps it in `sessionStorage` and sends it as
+  its own screen, and only in the overlay `^A U` opens: it closes on any key or by
+  itself after about 10 seconds. The header shows the address, never the key, because a
+  header repeats on every frame. A terminal multiplexer (tmux or screen `capture-pane`)
+  can still read the key while the overlay is open. `^A U` also copies the address. On a
+  dashboard that does not host, the overlay names the hosting pid and shows no key. The page asks for it, keeps it in `sessionStorage` and sends it as
   `Authorization: Bearer`; the event streams, which cannot set a header, pass it as
   `?k=`. It is never put in a link, the clipboard (`^A U` copies the address only),
   a cookie (no `Set-Cookie` is ever sent), a file, argv, a log or `zirv ctx status`. It exists only in the hosting dashboard's memory
   and is served only on loopback. Comparison is constant time; after ten failed keys
   in a minute further wrong keys answer 429, but the correct key is always accepted, so
-  key spam from a local agent cannot lock you out.
+  key spam from a local agent cannot lock you out. The throttle does not limit
+  guessing (a local process can reconnect and keep trying); the 74-bit key is what
+  prevents guessing.
 - **Self-check.** A dashboard binds the port and shows a key only if none of its
   ancestors is an agent edge (a process that is not a zirv executable but whose
   parent is one: an agent, hook or MCP child of a supervisor). A dashboard started
-  by an agent stays a follower: it never binds and never shows a key. A registry
-  pid can only refuse here, never grant. Ancestry is read with `proc_pidpath` on
+  by an agent stays a follower: it never binds and never shows a key. An ancestor
+  counts as zirv when its file name is exactly `zirv` or it is the same executable as
+  this process, never because it merely shares a name with it. A registry pid can only
+  refuse here, never grant. The check does NOT catch a process that is reparented or
+  daemonized out of the tree (`tmux new -d`, `setsid`, `at`, `launchctl`, opening a new
+  terminal), on any platform; it does catch a dashboard started as an ordinary
+  descendant of an agent. Such an agent gets only its own dashboard and its own key and
+  can squat the port; it never gets your key. Ancestry is read with `proc_pidpath` on
   macOS, `/proc` on Linux and the Toolhelp snapshot plus `QueryFullProcessImageNameW`
   on Windows (the Windows reader compiles but is not run in CI).
-- **Requests.** Every request must carry `Host: 127.0.0.1:<port>` or
-  `localhost:<port>` (DNS rebinding); `/api/*` needs the key; a non-`GET` request needs
+- **Requests.** The server listens on `127.0.0.1` and `[::1]` (browsers send
+  `localhost` to `::1` first); if another process holds `[::1]:<port>` this dashboard
+  does not host, and a machine without IPv6 hosts on v4 only. Every request must carry
+  `Host: 127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` (DNS rebinding); a
+  request head and body must arrive within 10 seconds; `HEAD` on a stream is 405; `/api/*` needs the key; a non-`GET` request needs
   a matching `Origin` and is refused with 405 anyway in this version; `OPTIONS` is
   405 and no CORS header is ever sent. Heads over 16 KiB, bodies over 64 KiB and
   more than 32 connections or 8 streams are refused. Pages are served with
@@ -709,7 +722,8 @@ anything: answer in the terminal. Held approvals are listed so you can see them.
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does
 not count toward starting the server. `[dash] web_port` is operator-only
-(`ZIRV_CTX_DASH_WEB_PORT`). `zirv ctx status` prints a `web:` line with the address
+(`ZIRV_CTX_DASH_WEB_PORT`); `0` falls back to 7676 with a notice, never a random port.
+`zirv ctx status` prints a `web:` line with the address
 and the hosting pid, never the key.
 
 `Ctrl+A t` (also in the palette and the help overlay) swaps the dashboard for

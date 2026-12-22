@@ -125,9 +125,8 @@ fn header_counts(facts: &HeaderFacts) -> Vec<(String, Style)> {
     counts
 }
 
-/// The web segment (address, and the key on the hosting dashboard), only when it fits whole
-/// beside the unclipped chips: a partly drawn key is unreadable, so it is dropped instead and
-/// `^A U` still copies the address.
+/// The web segment (the address only, never the key), shown only when it fits whole beside the
+/// unclipped chips; `^A U` still copies the address and shows the key.
 fn web_segment(facts: &HeaderFacts, cols: usize) -> Option<String> {
     let web = facts.web.as_ref()?;
     let counts: usize = header_counts(facts)
@@ -1017,7 +1016,7 @@ pub enum Overlay {
     Approvals(JevErrorsView),
     /// `Ctrl+A U`: the web UI's address and, on the hosting dashboard only, its access key. Drawn
     /// on the dashboard's own screen only; any key closes it.
-    WebKey(Vec<String>),
+    WebKey(Vec<String>, std::time::Instant),
     /// Open the target row's action menu from prefix, pointer or header hint (#354).
     Menu(MenuView),
     /// Open the row inspector from prefix or menu (#354).
@@ -4199,7 +4198,7 @@ pub fn list_spec_for(overlay: &Overlay, tick: usize) -> Option<ListDialogSpec<'s
             empty_message: "no jev errors in the last 24h",
             input: None,
         }),
-        Overlay::WebKey(lines) => Some(ListDialogSpec {
+        Overlay::WebKey(lines, _) => Some(ListDialogSpec {
             title: "web UI".to_string(),
             count: None,
             rows: lines

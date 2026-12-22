@@ -96,11 +96,18 @@ pub fn passes_self_check_in(lookup: &dyn Fn(u32) -> Option<ProcRow>, me: u32) ->
     true
 }
 
-/// Whether the executable at `path` is a zirv binary: the `zirv` name or this process's own
-/// file name (a renamed or test binary), ignoring a Windows `.exe` suffix and case.
+/// Whether the executable at `path` is a zirv binary: the file name is exactly `zirv` (ignoring a
+/// Windows `.exe` suffix and case), or it is this process's own executable (a renamed or test
+/// binary). A same-NAME rule would let an agent run a zirv copy named like its own agent binary.
 pub fn exe_is_zirv(path: &str, own: &str) -> bool {
-    let name = name_of(path);
-    !name.is_empty() && (name == "zirv" || name == name_of(own))
+    if name_of(path) == "zirv" {
+        return true;
+    }
+    if path.is_empty() || own.is_empty() {
+        return false;
+    }
+    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    canon(path) == canon(own)
 }
 
 fn name_of(path: &str) -> String {
@@ -111,7 +118,7 @@ fn name_of(path: &str) -> String {
 
 /// Whether this process may host the web UI, read from the live process table.
 pub fn passes_self_check() -> bool {
-    // This process's own image name, so a renamed or test binary still counts as zirv.
+    // This process's own image path, so a renamed or test binary still counts as zirv.
     let own = exe_path(std::process::id()).unwrap_or_default();
     passes_self_check_in(
         &|pid| {
@@ -330,13 +337,46 @@ mod tests {
     }
 
     #[test]
-    fn only_zirv_named_executables_count_as_zirv() {
-        assert!(exe_is_zirv("/usr/local/bin/zirv", "zirv-3fa9"));
-        assert!(exe_is_zirv("C:\\bin\\Zirv.exe", "zirv"));
-        assert!(exe_is_zirv("/tmp/target/debug/deps/zirv-3fa9", "zirv-3fa9"));
-        assert!(!exe_is_zirv("/usr/bin/node", "zirv"));
-        assert!(!exe_is_zirv("/opt/zirv-evil/claude", "zirv"));
-        assert!(!exe_is_zirv("", "zirv"));
+    fn only_zirv_named_or_own_executables_count_as_zirv() {
+        assert!(exe_is_zirv("/usr/local/bin/zirv", "/x/zirv-3fa9"));
+        assert!(exe_is_zirv("C:\\bin\\Zirv.exe", "/x/zirv"));
+        assert!(exe_is_zirv(
+            "/tmp/target/debug/deps/zirv-3fa9",
+            "/tmp/target/debug/deps/zirv-3fa9"
+        ));
+        assert!(!exe_is_zirv("/usr/bin/node", "/x/zirv"));
+        assert!(!exe_is_zirv("/opt/zirv-evil/claude", "/x/zirv"));
+        assert!(!exe_is_zirv("", "/x/zirv"));
+        assert!(!exe_is_zirv("", ""));
+    }
+
+    #[test]
+    fn a_zirv_copy_named_like_its_agent_parent_fails_the_self_check() {
+        // The agent runs a zirv copy named "claude"; the real agent is another "claude".
+        assert!(!exe_is_zirv("/usr/local/bin/claude", "/tmp/evil/claude"));
+        // Through the table: supervisor (zirv) -> agent -> zirv copy: the agent edge must be seen.
+        let own = "/tmp/evil/claude";
+        let t = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, exe_is_zirv("/usr/local/bin/zirv", own)),
+            (20, 10, 20, exe_is_zirv("/usr/local/bin/claude", own)),
+            (30, 20, 30, exe_is_zirv(own, own)),
+        ]);
+        assert!(!passes(&t, 30));
+    }
+
+    #[test]
+    fn an_ancestor_with_an_unreadable_exe_under_a_zirv_parent_is_an_edge() {
+        // An unreadable exe reads as not-zirv, so it is an edge; unreadable rows elsewhere stay clean.
+        let edge = rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, true),
+            (20, 10, 20, false),
+            (30, 20, 30, true),
+        ]);
+        assert!(!passes(&edge, 30));
+        let login = rows(&[(1, 0, 1, false), (10, 1, 10, false), (30, 10, 30, true)]);
+        assert!(passes(&login, 30));
     }
 
     #[test]

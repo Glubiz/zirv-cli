@@ -48,10 +48,13 @@ pub(in crate::commands::ctx::dash) fn overview_input(
         .iter()
         .flat_map(|seat| seat.panes.iter().map(|p| p.short()))
         .collect();
+    // A seat whose config turned the web UI off is invisible here; its panes still count as own
+    // above, so the registry does not list them again as foreign sessions.
     let seat_rows =
         seats
             .iter()
             .enumerate()
+            .filter(|(_, seat)| seat.cfg.dash.web)
             .map(|(index, seat)| SeatIn {
                 key: seat.short.clone(),
                 name: seat

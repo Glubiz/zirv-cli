@@ -33,9 +33,14 @@ impl std::fmt::Debug for Auth {
 impl Auth {
     pub(super) fn mint() -> Self {
         let mut key = Vec::with_capacity(KEY_LEN);
-        // Rejection sampling keeps every symbol equally likely: 248 = 31 * 8.
+        // Rejection sampling over OS randomness keeps every symbol equally likely: 248 = 31 * 8.
         while key.len() < KEY_LEN {
-            for byte in uuid::Uuid::new_v4().into_bytes() {
+            let mut bytes = [0u8; 32];
+            // No OS randomness: an empty key never matches (`matches` refuses an empty key), so the server is simply locked.
+            if getrandom::fill(&mut bytes).is_err() {
+                return Self::with_key(Vec::new());
+            }
+            for byte in bytes {
                 if byte < 248
                     && key.len() < KEY_LEN
                     && let Some(symbol) = ALPHABET.get(usize::from(byte) % ALPHABET.len())
@@ -88,6 +93,9 @@ impl Auth {
     }
 
     fn matches(&self, presented: &str) -> bool {
+        if self.key.is_empty() {
+            return false;
+        }
         let normalised: Vec<u8> = presented
             .bytes()
             .filter(|b| !matches!(b, b'-' | b' '))
