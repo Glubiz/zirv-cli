@@ -449,28 +449,44 @@ fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &s
             None => json_error(stream, 503, "the overview is not ready yet"),
         },
         ["events"] => stream_overview(stream, shared),
-        ["session", short, rest @ ..] if valid_short(short) => match rest {
-            [] => session(stream, shared, short),
-            ["chat"] => {
-                let before = request.query_value("before").and_then(|v| v.parse().ok());
-                match transcript::load(&shared.state, short, before) {
-                    Ok(body) => {
-                        let _ = respond(stream, 200, "application/json", body.as_bytes(), &[]);
-                    }
-                    Err((status, message)) => json_error(stream, status, message),
+        ["session", short, rest @ ..] if valid_short(short) => {
+            // Every per-session route serves only what the overview lists: a session of a seat or
+            // repo with the web UI off is not there, whatever the registry knows about it.
+            let row = match find_session(shared, short) {
+                Ok(row) => row,
+                Err((status, message)) => return json_error(stream, status, message),
+            };
+            match rest {
+                [] => {
+                    let _ = respond(
+                        stream,
+                        200,
+                        "application/json",
+                        row.to_string().as_bytes(),
+                        &[],
+                    );
                 }
+                ["chat"] => {
+                    let before = request.query_value("before").and_then(|v| v.parse().ok());
+                    match transcript::load(&shared.state, short, before) {
+                        Ok(body) => {
+                            let _ = respond(stream, 200, "application/json", body.as_bytes(), &[]);
+                        }
+                        Err((status, message)) => json_error(stream, status, message),
+                    }
+                }
+                ["screen"] => stream_screen(stream, shared, short),
+                _ => json_error(stream, 404, "not found"),
             }
-            ["screen"] => stream_screen(stream, shared, short),
-            _ => json_error(stream, 404, "not found"),
-        },
+        }
         _ => json_error(stream, 404, "not found"),
     }
 }
 
 /// The overview's entry for one session, whichever list it sits in.
-fn session(stream: &mut TcpStream, shared: &Arc<Shared>, short: &str) {
+fn find_session(shared: &Arc<Shared>, short: &str) -> Result<Value, (u16, &'static str)> {
     let Some((_, overview)) = shared.bridge.overview() else {
-        return json_error(stream, 503, "the overview is not ready yet");
+        return Err((503, "the overview is not ready yet"));
     };
     let doc: Value = serde_json::from_str(&overview).unwrap_or(Value::Null);
     let find = |list: &Value| -> Option<Value> {
@@ -483,19 +499,8 @@ fn session(stream: &mut TcpStream, shared: &Arc<Shared>, short: &str) {
         .get("seats")
         .and_then(Value::as_array)
         .and_then(|seats| seats.iter().find_map(|seat| find(seat.get("panes")?)));
-    let found = own.or_else(|| find(doc.get("foreign").unwrap_or(&Value::Null)));
-    match found {
-        Some(row) => {
-            let _ = respond(
-                stream,
-                200,
-                "application/json",
-                row.to_string().as_bytes(),
-                &[],
-            );
-        }
-        None => json_error(stream, 404, "no such session"),
-    }
+    own.or_else(|| find(doc.get("foreign").unwrap_or(&Value::Null)))
+        .ok_or((404, "no such session"))
 }
 
 fn start_stream(stream: &mut TcpStream) -> std::io::Result<()> {
@@ -923,6 +928,9 @@ pub(super) mod tests {
     #[test]
     fn a_foreign_session_has_no_screen_stream() {
         let fx = fixture();
+        fx.shared
+            .bridge
+            .set_overview("{\"seats\":[],\"foreign\":[{\"short\":\"abcd1234\"}]}".to_string());
         let response = get(
             fx.port,
             &format!("/api/session/abcd1234/screen?k={KEY}"),
@@ -972,5 +980,34 @@ pub(super) mod tests {
             .as_bytes(),
         );
         assert_eq!(status(&head), 405, "{head}");
+    }
+
+    #[test]
+    fn chat_for_a_session_outside_the_overview_is_404() {
+        use crate::commands::ctx::sessions::{Record, SessionGuard, Verb};
+        let fx = fixture();
+        // A registered session the overview does not list: the registry knows it, the page must not.
+        let guard = SessionGuard::register(
+            &fx.shared.state,
+            Record::new(
+                "11111111-2222-4333-8444-555555555555",
+                "codex",
+                std::path::Path::new("/repo"),
+                Verb::Dash,
+            ),
+        );
+        let short = guard.record().short.clone();
+        fx.shared
+            .bridge
+            .set_overview("{\"seats\":[],\"foreign\":[{\"short\":\"zzzz9999\"}]}".to_string());
+        let auth = format!("Authorization: Bearer {KEY}\r\n");
+        for route in ["", "/chat"] {
+            let response = get(fx.port, &format!("/api/session/{short}{route}"), &auth);
+            assert_eq!(status(&response), 404, "{route}: {response}");
+            assert!(response.contains("no such session"), "{route}: {response}");
+        }
+        // A listed session passes the gate (its transcript is simply absent here).
+        let listed = get(fx.port, "/api/session/zzzz9999", &auth);
+        assert_eq!(status(&listed), 200, "{listed}");
     }
 }

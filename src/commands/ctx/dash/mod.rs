@@ -2500,29 +2500,33 @@ fn run_dashboard_inner(
                                         overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
                                     }
                                     InputVerdict::Dash(DashAction::CopyWebUrl) => {
-                                        overlay = ui::Overlay::WebKey(
-                                            web.overlay_lines(),
-                                            Instant::now(),
-                                        );
-                                        match web.copy_text() {
-                                            None => push_notice(
+                                        if !open_web_key(&mut overlay, &web, Instant::now()) {
+                                            push_notice(
                                                 &mut notices,
                                                 Instant::now(),
-                                                "web UI: not running (it starts with the first live pane)"
-                                                    .to_string(),
-                                            ),
-                                            Some(url) => match copy_to_host_clipboard(&url) {
-                                                Ok(()) => push_notice(
+                                                "close the dialog first".to_string(),
+                                            );
+                                        } else {
+                                            match web.copy_text() {
+                                                None => push_notice(
                                                     &mut notices,
                                                     Instant::now(),
-                                                    "copied the web address (the key is never copied)"
+                                                    "web UI: not running (it starts with the first live pane)"
                                                         .to_string(),
                                                 ),
-                                                Err(e) => push_error(
-                                                    &mut errors,
-                                                    format!("clipboard: web address not copied: {e}"),
-                                                ),
-                                            },
+                                                Some(url) => match copy_to_host_clipboard(&url) {
+                                                    Ok(()) => push_notice(
+                                                        &mut notices,
+                                                        Instant::now(),
+                                                        "copied the web address (the key is never copied)"
+                                                            .to_string(),
+                                                    ),
+                                                    Err(e) => push_error(
+                                                        &mut errors,
+                                                        format!("clipboard: web address not copied: {e}"),
+                                                    ),
+                                                },
+                                            }
                                         }
                                     }
                                     InputVerdict::Dash(DashAction::GotoSeat(index)) => {
@@ -3709,6 +3713,16 @@ fn run_dashboard_inner(
     Ok(exit_code)
 }
 
+/// `^A U`: opens the key overlay only over an empty screen. A dialog in progress (a seat draft,
+/// an intake question) is never replaced; the caller tells the operator to close it first.
+fn open_web_key(overlay: &mut ui::Overlay, web: &web::host::WebHost, now: Instant) -> bool {
+    if !matches!(overlay, ui::Overlay::None) {
+        return false;
+    }
+    *overlay = ui::Overlay::WebKey(web.overlay_lines(), now);
+    true
+}
+
 /// The dashboard facts the agent tree reads, from what the event loop already holds.
 #[allow(clippy::too_many_arguments)]
 fn build_tree_facts<'a>(
@@ -4178,6 +4192,30 @@ mod tests {
 
     pub(super) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn ctrl_a_u_never_replaces_an_open_dialog() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let web = web::host::WebHost::live(0, StateDir::from_root(tmp.path().to_path_buf()));
+        let now = Instant::now();
+        let question = crate::commands::ctx::chat::intake::IntakeQuestion::Clarify {
+            question: "Which part?".to_string(),
+        };
+        let dialogs = [
+            ui::Overlay::NewSeat(ui::NewSeatDraft::default()),
+            ui::Overlay::SeatIntake(crate::commands::ctx::chat::intake::IntakeDialog::new(
+                &question,
+            )),
+        ];
+        for dialog in dialogs {
+            let mut overlay = dialog.clone();
+            assert!(!open_web_key(&mut overlay, &web, now));
+            assert_eq!(overlay, dialog, "the open dialog is untouched");
+        }
+        let mut overlay = ui::Overlay::None;
+        assert!(open_web_key(&mut overlay, &web, now));
+        assert!(matches!(overlay, ui::Overlay::WebKey(..)));
     }
 
     /// One never-repeated, never-acknowledged errors-dialog row.

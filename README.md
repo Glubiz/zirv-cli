@@ -721,7 +721,12 @@ anything: answer in the terminal. Held approvals are listed so you can see them.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does
-not count toward starting the server. `[dash] web_port` is operator-only
+not count toward starting the server. `web = false` hides, from the page, that repo's
+seats and panes, their held approvals, live screens and chat, and also any session of
+that repo that another dashboard, `wrap` or a headless run owns (read from the session's
+repo `.zirv/ctx.toml`, cached for 30 seconds; an unreadable file shows the session). Every
+per-session endpoint answers 404 for a session the overview does not list. It does not
+hide anything in the terminal, and it does not stop other tools reading the registry. `[dash] web_port` is operator-only
 (`ZIRV_CTX_DASH_WEB_PORT`); `0` falls back to 7676 with a notice, never a random port.
 `zirv ctx status` prints a `web:` line with the address
 and the hosting pid, never the key.
