@@ -664,6 +664,7 @@ pub(super) fn overlay_name(overlay: &ui::Overlay) -> &'static str {
         ui::Overlay::Errors(_) => "errors",
         ui::Overlay::JevErrors(_) => "jev errors",
         ui::Overlay::Approvals(_) => "approvals",
+        ui::Overlay::WebKey(_) => "web-key",
         ui::Overlay::Menu(_) => "actions",
         ui::Overlay::Inspector(_) => "inspect",
     }

@@ -471,6 +471,7 @@ fn overlay_is_seat_bound(overlay: &ui::Overlay) -> bool {
             | ui::Overlay::Errors(_)
             | ui::Overlay::JevErrors(_)
             | ui::Overlay::Approvals(_)
+            | ui::Overlay::WebKey(_)
     )
 }
 

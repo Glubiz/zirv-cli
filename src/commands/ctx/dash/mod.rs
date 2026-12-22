@@ -1816,6 +1816,8 @@ fn run_dashboard_inner(
                                             None => ui::Overlay::None,
                                         };
                                     }
+                                    // Any key closes the web key overlay (already taken out above).
+                                    ui::Overlay::WebKey(_) => {}
                                     ui::Overlay::Menu(view) => {
                                         let (next, effect) = menu_overlay_reduce(view, key);
                                         overlay = match next {
@@ -2480,6 +2482,7 @@ fn run_dashboard_inner(
                                         overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
                                     }
                                     InputVerdict::Dash(DashAction::CopyWebUrl) => {
+                                        overlay = ui::Overlay::WebKey(web.overlay_lines());
                                         match web.copy_text() {
                                             None => push_notice(
                                                 &mut notices,

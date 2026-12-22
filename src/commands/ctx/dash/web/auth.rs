@@ -63,8 +63,9 @@ impl Auth {
             .join("-")
     }
 
-    /// Checks a presented key. A throttled server answers 429 even to the right key, so the
-    /// response never tells a guesser whether a guess was right.
+    /// Checks a presented key. The correct key is always accepted, so key spam from a local
+    /// agent cannot lock the operator out; only wrong keys are throttled (429) once the budget
+    /// of failed attempts in the window is spent.
     pub(super) fn check(&self, presented: Option<&str>, now: Instant) -> Check {
         let mut failed = match self.failed.lock() {
             Ok(guard) => guard,
@@ -76,11 +77,11 @@ impl Auth {
         {
             failed.pop_front();
         }
-        if failed.len() >= MAX_FAILED {
-            return Check::Throttled;
-        }
         if presented.is_some_and(|text| self.matches(text)) {
             return Check::Ok;
+        }
+        if failed.len() >= MAX_FAILED {
+            return Check::Throttled;
         }
         failed.push_back(now);
         Check::Denied
@@ -165,17 +166,26 @@ mod tests {
             assert!(matches!(auth.check(Some("WRONG"), start), Check::Denied));
         }
         assert!(
-            matches!(
-                auth.check(Some("ABCDE-FGHJK-MNPQR"), start),
-                Check::Throttled
-            ),
-            "even the right key waits out the back-off"
+            matches!(auth.check(Some("WRONG"), start), Check::Throttled),
+            "a wrong key is throttled once the budget is spent"
         );
         let later = start + WINDOW + Duration::from_secs(1);
-        assert!(matches!(
-            auth.check(Some("ABCDE-FGHJK-MNPQR"), later),
-            Check::Ok
-        ));
+        assert!(matches!(auth.check(Some("WRONG"), later), Check::Denied));
+    }
+
+    #[test]
+    fn the_correct_key_is_accepted_while_bad_keys_are_throttled() {
+        let auth = Auth::for_test("ABCDE-FGHJK-MNPQR");
+        let start = Instant::now();
+        for _ in 0..MAX_FAILED {
+            auth.check(Some("WRONG"), start);
+        }
+        assert!(matches!(auth.check(Some("WRONG"), start), Check::Throttled));
+        assert!(
+            matches!(auth.check(Some("ABCDE-FGHJK-MNPQR"), start), Check::Ok),
+            "spam from a local agent must not lock the operator out"
+        );
+        assert!(matches!(auth.check(None, start), Check::Throttled));
     }
 
     #[test]

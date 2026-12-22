@@ -806,13 +806,15 @@ pub(super) mod tests {
                 401
             );
         }
-        let throttled = get(
+        let throttled = get(fx.port, "/api/overview", "Authorization: Bearer NOPE\r\n");
+        assert_eq!(status(&throttled), 429);
+        assert!(throttled.contains("Retry-After"));
+        let right = get(
             fx.port,
             "/api/overview",
             &format!("Authorization: Bearer {KEY}\r\n"),
         );
-        assert_eq!(status(&throttled), 429);
-        assert!(throttled.contains("Retry-After"));
+        assert_ne!(status(&right), 429, "the right key still gets in");
     }
 
     #[test]

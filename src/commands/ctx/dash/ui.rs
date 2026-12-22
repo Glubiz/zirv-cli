@@ -1015,6 +1015,9 @@ pub enum Overlay {
     /// `Ctrl+A a`: a read-only snapshot of every dashboard's pending approvals (#840). Shares the
     /// jev-errors list shape; rows are display-only text, there is nothing to answer here.
     Approvals(JevErrorsView),
+    /// `Ctrl+A U`: the web UI's address and, on the hosting dashboard only, its access key. Drawn
+    /// on the dashboard's own screen only; any key closes it.
+    WebKey(Vec<String>),
     /// Open the target row's action menu from prefix, pointer or header hint (#354).
     Menu(MenuView),
     /// Open the row inspector from prefix or menu (#354).
@@ -4194,6 +4197,26 @@ pub fn list_spec_for(overlay: &Overlay, tick: usize) -> Option<ListDialogSpec<'s
             footer: JEV_ERRORS_FOOTER,
             warn: false,
             empty_message: "no jev errors in the last 24h",
+            input: None,
+        }),
+        Overlay::WebKey(lines) => Some(ListDialogSpec {
+            title: "web UI".to_string(),
+            count: None,
+            rows: lines
+                .iter()
+                .map(|text| ListDialogRow {
+                    text: text.clone(),
+                    checked: None,
+                    glyph: None,
+                    reason: None,
+                    dim: false,
+                })
+                .collect(),
+            cursor: None,
+            offset: 0,
+            footer: &[("any key", "close")],
+            warn: false,
+            empty_message: "",
             input: None,
         }),
         Overlay::Approvals(view) => Some(ListDialogSpec {

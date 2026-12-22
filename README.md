@@ -677,13 +677,16 @@ anything: answer in the terminal. Held approvals are listed so you can see them.
   dashboard` and takes over when the host stops (the page then asks for the new key).
   A web failure is a dashboard notice, never a reason to stop the dashboard.
 - **Access key.** The hosting dashboard mints a typeable key in memory (15 symbols
-  without 0/O/1/I/L, about 74 bits, shown as `ABCDE-FGHJK-MNPQR`) and shows it only in
-  its own header. The page asks for it, keeps it in `sessionStorage` and sends it as
+  without 0/O/1/I/L, about 74 bits, shown as `ABCDE-FGHJK-MNPQR`) and shows it only on
+  its own screen: in the header when it fits whole, and always in the overlay `^A U`
+  opens (any key closes it). `^A U` also copies the address. On a dashboard that does not
+  host, the overlay names the hosting pid and shows no key. The page asks for it, keeps it in `sessionStorage` and sends it as
   `Authorization: Bearer`; the event streams, which cannot set a header, pass it as
   `?k=`. It is never put in a link, the clipboard (`^A U` copies the address only),
   a cookie (no `Set-Cookie` is ever sent), a file, argv, a log or `zirv ctx status`. It exists only in the hosting dashboard's memory
   and is served only on loopback. Comparison is constant time; after ten failed keys
-  in a minute every request answers 429.
+  in a minute further wrong keys answer 429, but the correct key is always accepted, so
+  key spam from a local agent cannot lock you out.
 - **Self-check.** A dashboard binds the port and shows a key only if none of its
   ancestors is an agent edge (a process that is not a zirv executable but whose
   parent is one: an agent, hook or MCP child of a supervisor). A dashboard started

@@ -36,16 +36,19 @@ pub(super) fn endpoint_path(state: &StateDir) -> std::path::PathBuf {
     state.root().join("web").join("endpoint.json")
 }
 
-/// The `web:` line of `zirv ctx status`: where the UI listens and which dashboard hosts it. Never
-/// the key: that exists only in the hosting dashboard's memory and header.
-pub fn status_line(state: &StateDir) -> Option<String> {
+/// The recorded host `(pid, port)`, only while that pid is alive. Display-only, never authority.
+pub(super) fn live_endpoint(state: &StateDir) -> Option<(u32, u16)> {
     let text = std::fs::read_to_string(endpoint_path(state)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
     let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
-    if !super::super::sessions::is_alive(pid) {
-        return None;
-    }
+    super::super::sessions::is_alive(pid).then_some((pid, port))
+}
+
+/// The `web:` line of `zirv ctx status`: where the UI listens and which dashboard hosts it. Never
+/// the key: that exists only in the hosting dashboard's memory and header.
+pub fn status_line(state: &StateDir) -> Option<String> {
+    let (pid, port) = live_endpoint(state)?;
     Some(format!(
         "http://127.0.0.1:{port} (hosted by dashboard pid {pid}; the access key is shown in that dashboard's header)"
     ))

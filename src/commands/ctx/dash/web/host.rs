@@ -215,6 +215,41 @@ impl WebHost {
         self.url()
     }
 
+    /// The lines of the `^A U` overlay. Only a dashboard that hosts (and so passed the
+    /// self-check) lists the key; anything else says who hosts, or why nobody does. These lines
+    /// are drawn on the dashboard's own screen and nowhere else.
+    pub(in crate::commands::ctx::dash) fn overlay_lines(&self) -> Vec<String> {
+        let url = format!("http://127.0.0.1:{}/", self.port);
+        match &self.mode {
+            Mode::Hosting { shared, .. } => vec![
+                format!("address  {url}"),
+                format!("key      {}", shared.auth.display()),
+                "Open the address and type the key. It is shown only here.".to_string(),
+                "^A U copied the address; the key is never copied.".to_string(),
+            ],
+            Mode::Following | Mode::Tainted => {
+                let host = match super::live_endpoint(&self.state) {
+                    Some((pid, _)) => format!("hosted by dashboard pid {pid}"),
+                    None => "no live host recorded".to_string(),
+                };
+                let why = if matches!(self.mode, Mode::Tainted) {
+                    "this dashboard runs under an agent and never hosts"
+                } else {
+                    "another dashboard holds the port"
+                };
+                vec![
+                    format!("address  {url}"),
+                    host,
+                    format!("{why}: the key is shown only in the host's own dashboard."),
+                ]
+            }
+            Mode::Failed(reason) => vec![format!("web UI: {reason}")],
+            Mode::Off => vec![
+                "The web UI starts with the first live pane and stops with the last.".to_string(),
+            ],
+        }
+    }
+
     /// The header segment: the key only while this dashboard hosts.
     pub(in crate::commands::ctx::dash) fn header_label(&self) -> Option<String> {
         match &self.mode {
@@ -504,6 +539,42 @@ mod tests {
         assert!(
             TcpListener::bind(("127.0.0.1", port)).is_ok(),
             "the port is free once the host stops"
+        );
+    }
+
+    #[test]
+    fn ctrl_a_u_shows_the_key_in_an_overlay_on_the_host_only() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut host_web = host(port, &state, true);
+        host_web.tick(1, Instant::now());
+        let key = host_web.key_for_test().expect("key");
+        let hosting = host_web.overlay_lines().join("\n");
+        assert!(hosting.contains(&key), "{hosting}");
+        assert!(hosting.contains(&format!("http://127.0.0.1:{port}/")));
+
+        let mut follower = host(port, &state, true);
+        follower.tick(1, Instant::now());
+        let tainted_state = {
+            let mut t = host(port, &state, false);
+            t.tick(1, Instant::now());
+            t
+        };
+        for other in [&follower, &tainted_state] {
+            let text = other.overlay_lines().join("\n");
+            assert!(
+                !text.contains(&key) && !text.contains(&key.replace('-', "")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("pid {}", std::process::id())),
+                "names the host: {text}"
+            );
+        }
+        let off = host(free_port(), &state, true).overlay_lines().join("\n");
+        assert!(
+            !off.contains(&key) && off.contains("first live pane"),
+            "{off}"
         );
     }
 
