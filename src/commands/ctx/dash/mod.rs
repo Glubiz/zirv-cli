@@ -28,6 +28,7 @@ mod input;
 mod overlays;
 mod pane_rollover;
 mod reap;
+mod seats;
 mod selection_clipboard;
 pub mod settings_view;
 mod sidebar_facts;
@@ -86,6 +87,7 @@ use input::*;
 use overlays::*;
 use pane_rollover::*;
 use reap::*;
+use seats::DashSeat;
 use selection_clipboard::*;
 use sidebar_facts::*;
 use spawn_policy::*;
@@ -166,8 +168,8 @@ pub(crate) fn run_dashboard_with_first_pane(
 
 #[allow(clippy::too_many_arguments)]
 fn run_dashboard_inner(
-    cfg: &CtxConfig,
-    repo: &Path,
+    launch_cfg: &CtxConfig,
+    launch_repo: &Path,
     env: EnvLookup<'_>,
     state: &StateDir,
     first: PaneSpec,
@@ -180,9 +182,6 @@ fn run_dashboard_inner(
     // Start uptime before setup so it includes startup work (#354).
     let launched_at = Instant::now();
 
-    // Reclaim worktrees owned by dead sessions at startup without blocking dashboard launch (#319).
-    let _ = super::worktree::gc(state, repo, &sessions::is_alive, cfg.worktree.idle_ttl_secs);
-
     // Keep terminal geometry current for zoom and pane resizing.
     let (mut term_cols, mut term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
     // Dash refresh PR1: below 100 total columns the session column hides
@@ -194,198 +193,33 @@ fn run_dashboard_inner(
     // loop reconciliation against a resize crossterm coalesced or dropped),
     // never read stale from a keystroke that only toggled the config value.
     let mut sidebar_forced_visible = false;
-    let mut sidebar_cols = effective_sidebar_cols(cfg, term_cols, sidebar_forced_visible);
+    let mut sidebar_cols = effective_sidebar_cols(launch_cfg, term_cols, sidebar_forced_visible);
     let mut full = Rect::new(0, 0, term_cols, term_rows);
     let main = effective_main(full, sidebar_cols, false);
 
-    let agent_name = first.agent_name.clone();
-    // The header's own standing disclosure of a configured model
-    // (`harness_label`, built once): `chat.model` is repo-settable on the
-    // strength of the choice being visible, and the dashboard's header is the
-    // surface that stays on screen for the whole session. `chat.rs` announces
-    // it once on the events channel as well -- that is the repo-unsilenceable
-    // half; this is the persistent half.
-    let harness_label = match &cfg.chat.model {
-        Some(model) => format!("{agent_name} ({model})"),
-        None => agent_name.clone(),
-    };
-    let session_id = first.session_id.clone();
-    // Treat the first dashboard pane as human-attended for launch policy (#147).
-    let prebuilt_native = first_prebuilt.as_ref().is_some_and(Pane::is_native);
-    let (mut turn_env, turn_env_err) = if first_native.is_some() || prebuilt_native {
-        (Vec::new(), None)
-    } else {
-        build_turn_env(
-            cfg,
-            state,
-            repo,
-            &agent_name,
-            &session_id,
-            super::adapters::LaunchMode::Interactive,
-        )
-    };
-    if let Some(e) = turn_env_err {
-        push_error(&mut errors, e);
-    }
-    // The seat this pane sits in, for the `zirv ctx hook pretool` guard
-    // running inside it. This `turn_env` belongs to the first pane and only
-    // the first pane -- `fulfill_spawn_request` and the restore path each
-    // build their own from scratch -- so a worker pane never picks it up,
-    // and `Pane::spawn`'s own `scrub_supervision_env` clears any copy the
-    // dashboard process itself might have inherited. `first.argv` is the
-    // exact launch argv `build_launch`/`extra_with_model` built (config
-    // model folded in, then the operator's own trailing flags appended after
-    // it), so a passthrough `--model`/`--model=` in it is preferred over
-    // `cfg.chat.model` the same way `wrap.rs`'s own orchestrator arm prefers
-    // its own `rest`; see `adapters::seat_model_env`.
-    turn_env.extend(super::adapters::seat_model_env(
-        first.role,
-        &first.argv,
-        cfg.chat.model.as_deref(),
-    ));
-    // Issues #328/#334: which seat role this pane runs as, for the same
-    // guard -- unlike `seat_model_env`, unconditional for every role.
-    turn_env.extend(super::adapters::seat_role_env(first.role));
-    // Skip hook intake for a proxy-decided launch already handled by the chat branch (#753).
-    if env(super::adapters::PROXY_DECIDED_ENV).as_deref() == Some("1") {
-        turn_env.push((
-            super::adapters::PROXY_DECIDED_ENV.to_string(),
-            "1".to_string(),
-        ));
-    }
-    // Fence automatic rollover by seat generation so a superseded session cannot keep coordinating (#358).
-    if first.role == prompt::PromptRole::Orchestrator {
-        let generation = super::seat::load(state, &sessions::short_id(&session_id))
-            .map(|seat| seat.generation)
-            .unwrap_or(1);
-        turn_env.push((
-            super::seat::GENERATION_ENV.to_string(),
-            generation.to_string(),
-        ));
-    }
-
-    // Create the request channel before panes spawn; the dashboard short ID is already known.
-    let dashboard_short = sessions::short_id(&session_id);
-    let requests_token = spawn_token();
-    let requests_dir = spawnreq::request_dir_for(state, &dashboard_short, &requests_token);
-    if let Err(e) = super::state::create_private_dir_all(&requests_dir) {
-        push_error(
-            &mut errors,
-            format!("dashboard: could not create the spawn-request directory: {e}"),
-        );
-    }
-    // Give the orchestrator its own request channel so workers cannot claim its identity.
-    let first_pane_channel = mint_pane_channel(&requests_dir, &mut errors);
-    turn_env.push((
-        spawnreq::DASH_REQUESTS_ENV.to_string(),
-        first_pane_channel.display().to_string(),
-    ));
-    // Record the owner PID so leaked token directories cannot masquerade as live dashboards.
-    if let Err(e) = super::state::write_private(
-        &spawnreq::owner_pid_path(&requests_dir),
-        &std::process::id().to_string(),
-    ) {
-        push_error(
-            &mut errors,
-            format!(
-                "dashboard: could not write {}, so no delegated agent can join this dashboard \
-                 (it will still run headless instead): {e}",
-                spawnreq::owner_pid_path(&requests_dir).display()
-            ),
-        );
-    }
-    // Remove dead sibling token directories while keeping this launch's own directory.
-    sweep_stale_token_dirs(state);
-
-    // Apply the interactive pacing gate before spawning the first orchestrator pane.
-    if first_prebuilt.is_none() {
-        // The `SEAT_MODEL_ENV` `seat_model_env` just pushed onto `turn_env`
-        // above -- this pane's own resolved model, for the same reason
-        // `wrap::run_with`'s matching gate call resolves one.
-        let first_pane_model = turn_env
-            .iter()
-            .find(|(key, _)| key == super::adapters::SEAT_MODEL_ENV)
-            .map(|(_, value)| value.as_str());
-        let provider =
-            super::adapters::provider_for_agent_and_model(Some(&agent_name), first_pane_model);
-        // Read the pacing response before the dashboard event loop begins reading stdin.
-        let gate = super::pace::interactive_gate(state, cfg, provider, true);
-        super::wrap::apply_interactive_gate(gate, force_pace)?;
-    }
-
-    // Refuse a competing dashboard PTY when the persistent runtime already owns this seat (#489).
-    if first_prebuilt.is_none()
-        && let Some(mut link) = link::RuntimeLink::connect(state, cfg.session.persistent)
-    {
-        let slug = super::state::repo_slug(repo);
-        match link.seat_for(&slug, &agent_name) {
-            Ok(Some(seat)) => {
-                remove_request_dir(&requests_dir);
-                return Err(format!("{} ({})", link::RUNTIME_OWNS_IT, seat.short).into());
-            }
-            Ok(None) => {}
-            // A runtime that cannot be read is not a reason to refuse to
-            // start: the dashboard owns its own terminals in that case,
-            // which is the pre-runtime behaviour and a working one.
-            Err(error) => push_error(&mut errors, format!("runtime link: {error}")),
-        }
-    }
-
     let size = (main.width.max(1), main.height.max(1));
-    // Clean up the request directory if startup fails after creating it.
-    let first_spawn = match first_prebuilt {
-        Some(pane) => Ok(pane),
-        None => match first_native {
-            Some(spec) => Pane::spawn_native(
-                cfg,
-                state,
-                env,
-                repo,
-                first.verb,
-                first.title.clone(),
-                size,
-                spec,
-            ),
-            None => Pane::spawn(
-                first,
-                state,
-                repo,
-                repo,
-                size,
-                &turn_env,
-                turn_signal_capable_for(cfg, &agent_name),
-                Duration::from_millis(cfg.dash.idle_quiet_ms),
-            ),
+    let first_pane = match first_prebuilt {
+        Some(pane) => seats::FirstPane::Adopt(Box::new(pane)),
+        None => seats::FirstPane::Spawn {
+            native: first_native,
+            force_pace,
+            workflow_id: first_workflow_id,
         },
     };
-    let first_pane = match first_spawn {
-        Ok(mut pane) => {
-            pane.set_intake_dir(first_pane_channel);
-            pane
-        }
-        Err(e) => {
-            remove_request_dir(&requests_dir);
-            return Err(e);
-        }
-    };
-    // Dash refresh PR1: binds the proxy's already-started workflow onto this
-    // fresh orchestrator pane's own just-registered record, so the dashboard
-    // resolves ITS workflow step from this pane's session rather than the
-    // one repo-wide `engine::load_active` pointer. Best-effort, and only
-    // ever `Some` for a freshly spawned (non-native, non-prebuilt) pane --
-    // `chat.rs`'s only caller that ever has a `started_workflow_id` is the
-    // wrapped-launch proxy intake, which always takes this exact branch.
-    if let Some(workflow_id) = &first_workflow_id {
-        sessions::bind_workflow_id(state, first_pane.short(), workflow_id);
-    }
-    let mut panes = vec![first_pane];
-    // Task 9: one FIFO nudge queue per pane, kept the same length as `panes`.
-    // Nothing in this task's scope ever grows `panes` after this point (a
-    // future spawn seam -- Tasks 10/11 -- must push a matching
-    // `VecDeque::new()` here too whenever it pushes a new pane).
-    let mut nudge_queues: Vec<VecDeque<String>> = vec![VecDeque::new(); panes.len()];
+    let mut seats = Vec::from([DashSeat::open(
+        launch_cfg,
+        launch_repo,
+        env,
+        state,
+        first,
+        first_pane,
+        size,
+        &mut errors,
+        &mut |_| {},
+    )?]);
+    let mut active = 0usize;
     // Approvals inbox (#840): off unless the operator turned it on; then this dashboard serves its hooks' held requests.
-    let mut approvals_hub = if cfg.approvals.inbox {
+    let mut approvals_hub = if launch_cfg.approvals.inbox {
         match super::approvals::Hub::bind(state) {
             Ok(hub) => Some(hub),
             Err(e) => {
@@ -410,7 +244,7 @@ fn run_dashboard_inner(
     // Raise dashboard thread priority while it owns input and frame rendering (#330).
     super::priority::raise_current_thread();
     if let Err(e) = enable_raw_mode() {
-        abort_setup(&mut panes, cfg, &requests_dir);
+        seats[active].abort_setup();
         restore_panic_hook(&previous_panic_hook);
         return Err(format!("dashboard: enable_raw_mode failed: {e}").into());
     }
@@ -419,7 +253,7 @@ fn run_dashboard_inner(
         // happens further down, once the alternate screen and mouse
         // reporting are both up -- so teardown owes no matching pop here.
         teardown_terminal(false);
-        abort_setup(&mut panes, cfg, &requests_dir);
+        seats[active].abort_setup();
         restore_panic_hook(&previous_panic_hook);
         return Err(format!("dashboard: EnterAlternateScreen failed: {e}").into());
     }
@@ -431,7 +265,7 @@ fn run_dashboard_inner(
     // Enable drag and wheel mouse reporting without motion-only flood; `dash.mouse = false` emits nothing.
     let mut stdout = io::stdout();
     if let Err(e) = stdout
-        .write_all(term::dash_mouse_bytes(cfg.dash.mouse, false))
+        .write_all(term::dash_mouse_bytes(launch_cfg.dash.mouse, false))
         .and_then(|()| stdout.flush())
     {
         push_error(
@@ -448,7 +282,7 @@ fn run_dashboard_inner(
     let mut keylog = KeyLog::from_env();
     if let Some(log) = keylog.as_mut() {
         log.startup(
-            cfg,
+            launch_cfg,
             (term_cols, term_rows),
             io::stdin().is_terminal(),
             io::stdout().is_terminal(),
@@ -460,39 +294,15 @@ fn run_dashboard_inner(
         Ok(t) => t,
         Err(e) => {
             teardown_terminal(keyboard_enhancement_pushed);
-            abort_setup(&mut panes, cfg, &requests_dir);
+            seats[active].abort_setup();
             restore_panic_hook(&previous_panic_hook);
             return Err(format!("dashboard: could not attach to the terminal: {e}").into());
         }
     };
 
-    // Offer a fresh consumed roster once at startup.
-    let repo_slug = super::state::repo_slug(repo);
-    let taken_candidates: Vec<roster::RosterPane> = roster::take_roster(
-        state,
-        &repo_slug,
-        super::state::now_secs(),
-        cfg.dash.roster_max_age_secs,
-    )
-    .map(restorable_candidates)
-    .unwrap_or_default();
-    // Filter live roster sessions before offering restoration, avoiding duplicate agents.
-    let (restore_candidates, still_live) = roster::partition_live(taken_candidates, &|short| {
-        super::sessions::short_is_live(state, short)
-    });
+    seats[active].take_restore(state);
 
-    // Two indices, not one (F7): `selected` walks the combined sidebar
-    // (panes plus view-only registry rows) and is what a nudge is aimed at;
-    // `focused` is the pane on screen and under the keyboard, and only ever
-    // names a pane. See `apply_navigation`.
-    let mut selected: usize = 0;
-    let mut focused: usize = 0;
-    // Keep sidebar viewport scroll independent of the selected row (#354).
-    let mut sidebar_offset = 0usize;
     let mut chrome_selection: Option<Hit> = None;
-    let mut collapsed_groups = HashSet::new();
-    // Retain ended rows and acknowledge their unread output only after a visible render (#354).
-    let mut retained_ended: VecDeque<EndedRow> = VecDeque::new();
     let mut done_unread_ack = DoneUnreadAck::default();
     // Deduplicate attention notices by session episode on the facts cadence (#354).
     let mut attention_notices = notify::NoticeReducer::new();
@@ -500,9 +310,6 @@ fn run_dashboard_inner(
     // Keep overlay identity synchronized with the frame snapshot so stale mouse routes can be rejected (#354).
     let mut frame_snapshot_overlay_ident = overlay_identity(&ui::Overlay::None);
     let mut reveal_sidebar = true;
-    // Retain each pane's original spawn request for restore and retry (#354).
-    let mut kept_requests: HashMap<String, (spawnreq::SpawnRequest, Option<String>)> =
-        HashMap::new();
     // Keep the last dialog click with a clock for double-click activation (#354).
     let mut last_overlay_click: Option<(usize, Instant)> = None;
     // Key double-click state by dialog identity and target so a reused row index cannot activate another action.
@@ -510,7 +317,7 @@ fn run_dashboard_inner(
     let mut zoomed = false;
     let mut prefix_armed = false;
     // Keep mouse-capture state for the session after its initial config choice (#697).
-    let mouse_capture = cfg.dash.mouse;
+    let mouse_capture = launch_cfg.dash.mouse;
     // Tmux-style in-dashboard click-drag text selection (`Selection`'s own
     // doc comment). `None` whenever nothing is selected or highlighted;
     // `Some` both while a drag is in progress and, after release, for
@@ -526,10 +333,10 @@ fn run_dashboard_inner(
     let mut last_activity = Instant::now();
     // Show the first-run tip until a prefixed key or Esc dismisses it (#354).
     let mut first_run_tip = !first_run_tip_seen(state);
-    let mut overlay = if restore_candidates.is_empty() {
+    let mut overlay = if seats[active].restore_candidates.is_empty() {
         ui::Overlay::None
     } else {
-        ui::Overlay::Restore(build_restore_view(&restore_candidates))
+        ui::Overlay::Restore(build_restore_view(&seats[active].restore_candidates))
     };
     let mut facts_cache = FactsCache::new(Instant::now());
     // The agent-tree view (#833): hidden by default, and then it computes nothing.
@@ -541,12 +348,8 @@ fn run_dashboard_inner(
     // Refresh machine-wide facts off the UI thread because registry and provider scans can block.
     let facts_refresher = FactsRefresher::spawn(
         state,
-        FactsOwner {
-            repo,
-            agent_name: &agent_name,
-            session_short: &dashboard_short,
-        },
-        cfg,
+        seats.iter().map(OwnerInputs::of).collect(),
+        &seats[active].cfg,
     );
     // Keep transient confirmations separate from sticky errors so successful actions do not pin a warning.
     let mut notices: Vec<Notice> = Vec::new();
@@ -555,8 +358,8 @@ fn run_dashboard_inner(
     let mut render_tick: usize = 0;
     // Dash refresh PR2: `dash.motion`, converted once at launch (see
     // `dash_motion_of`) -- presentation only, so unlike `sidebar_cols` this
-    // is read straight off `cfg` rather than needing a live-reload seam.
-    let motion = dash_motion_of(cfg);
+    // is read straight off `launch_cfg` rather than needing a live-reload seam.
+    let motion = dash_motion_of(launch_cfg);
     // Dash refresh PR2: the one wall clock every animation in this loop
     // reads from -- spinners, shimmer and pending-rollover breathing all
     // want a continuously advancing phase, never one tied to a disk-backed
@@ -590,12 +393,6 @@ fn run_dashboard_inner(
     // rollover committing, or a worker finishing) -- "at most one visible;
     // newest wins" (the spec's own words), so one slot, not one per pane.
     let mut toast: Option<(String, Instant)> = None;
-    // Dash refresh PR2: the orchestrator seat's own rollover-runtime
-    // settlement, as last seen on the facts-refresh cadence -- compared
-    // against the freshly-read one each throttled tick to edge-trigger the
-    // "rolled over" toast (a `Committed` settlement that was not there, or
-    // was a different generation, last time).
-    let mut last_rollover_settlement: Option<super::rollover::runtime::Settlement> = None;
     // Suppress first-observation mail and rollover notifications; only transitions after startup count.
     let mut seen_first_facts_refresh = false;
     // Dash refresh PR2: the JEV sidebar section's own (much coarser) 10s
@@ -612,8 +409,6 @@ fn run_dashboard_inner(
     let mut jev_last_seen: Option<(String, u64)> = None;
     // Keep all session IDs hosted this run so reaped workers remain in session-scoped totals.
     let mut jev_dashboard_sessions: BTreeSet<String> = BTreeSet::new();
-    // Cache the exact evaluated seat headroom for the focused footer.
-    let mut seat_headroom_pct: Option<SeatHeadroom> = None;
     // Dash refresh PR1: the pane header's own `cwd` field is `~`-shortened
     // against the operator's home directory, resolved once here (an env
     // lookup, not a per-frame read) rather than inside the render loop.
@@ -625,7 +420,7 @@ fn run_dashboard_inner(
     // Record tick start for input diagnostic duration (#330).
     let mut last_tick_started = Instant::now();
     // Report each live roster candidate withheld from restore.
-    for pane in &still_live {
+    for pane in &seats[active].deferred_restore {
         push_notice(
             &mut notices,
             Instant::now(),
@@ -635,49 +430,25 @@ fn run_dashboard_inner(
             ),
         );
     }
-    // Throttle disk-backed mail sweep outside the fast input tick.
-    let mut last_mail_sweep = Instant::now()
-        .checked_sub(FACTS_THROTTLE)
-        .unwrap_or_else(Instant::now);
-    // The spawn-request intake's own (much tighter) cadence, seeded the same
-    // way so the first tick reads immediately -- see `SPAWN_REQUEST_POLL`.
-    let mut last_spawn_intake = Instant::now()
-        .checked_sub(SPAWN_REQUEST_POLL)
-        .unwrap_or_else(Instant::now);
-    // Run transcript budget parsing on a throttled disk cadence, not the render tick.
-    let mut last_budget_sweep = Instant::now()
-        .checked_sub(FACTS_THROTTLE)
-        .unwrap_or_else(Instant::now);
-    // 2026-09-06: the wall-clock sweep beside it, on the same cadence and
-    // seeded the same way.
-    let mut last_deadline_sweep = Instant::now()
-        .checked_sub(FACTS_THROTTLE)
-        .unwrap_or_else(Instant::now);
+    // A seat opened or switched by the input handler, applied at the top of the next tick.
+    let mut pending_seat_op: Option<seats::SeatOp> = None;
+    // Seats whose intake is still running off the loop thread; each shows as an opening chip.
+    let mut pending_seats: Vec<seats::PendingSeat> = Vec::new();
+    // Where the open intake dialog's answer goes: back to the pending seat's waiting thread.
+    let mut intake_reply: Option<mpsc::Sender<super::chat::intake::IntakeAnswer>> = None;
+    // The pane an approval's `g` named in another seat, selected once that seat's rows exist.
+    let mut goto_after_switch: Option<String> = None;
     // Task B: per-pane dedup for the orchestrator mail advisory
     // (`advise_one_pane`), keyed by a pane's own zirv session id. Lives for
     // the whole dashboard run, not just one tick, so an unchanged inbox is
     // advised once and then left alone until genuinely new mail arrives.
     let mut advised_mail: HashMap<String, mail::AdvisedIds> = HashMap::new();
-    // Evaluate automatic orchestrator rollover on its own slower cadence (#358).
-    let mut last_rollover_eval = Instant::now();
-    // Recheck the auto-rollover config switch on cadence because startup config is held for the session (#780).
-    let mut auto_rollover =
-        super::rollover::LiveAutoRollover::new(repo, env, cfg.auto_orchestrator_rollover());
-    let mut reactive_pending = panes
-        .iter()
-        .find(|pane| pane.role() == prompt::PromptRole::Orchestrator)
-        .and_then(|pane| super::seat::load(state, pane.short()))
-        .and_then(|seat| seat.pending)
-        .is_some_and(|pending| matches!(pending.cause, super::seat::Cause::Reactive { .. }));
-    let mut pending_rollover: Option<(String, u64, Instant)> = None;
     // Quit after an unbroken run of input errors; a successful read resets the count.
     let mut input_errors: usize = 0;
     // Record the all-panes-ended outcome for the closing line after terminal teardown.
     let mut all_panes_ended = false;
     // Fold exit status over every reaped pane's recorded code.
     let mut reaped_codes: Vec<i32> = Vec::new();
-    // Accumulate restore candidates skipped by the pane cap for the next roster.
-    let mut deferred_restore: Vec<roster::RosterPane> = still_live;
     // Exclude recently reaped shorts from a stale registry snapshot until refresh drops them.
     let mut reaped_recent: HashSet<String> = HashSet::new();
     // Keep the last exited pane's footer facts available after reap (#209).
@@ -686,6 +457,79 @@ fn run_dashboard_inner(
     let mut quiet_lifecycle: HashMap<String, super::attention::Lifecycle> = HashMap::new();
 
     let exit_code: i32 = 'main: loop {
+        // A seat is opened or switched here, between ticks, so no seat borrow is live yet.
+        match pending_seat_op.take() {
+            Some(seats::SeatOp::Quit) => {
+                let working: Vec<String> = seats
+                    .iter()
+                    .flat_map(|seat| seat.panes.iter())
+                    .filter(|p| matches!(p.state(), PaneState::Working))
+                    .map(|p| p.title().to_string())
+                    .collect();
+                if working.is_empty() {
+                    let pane_count = seats.iter().map(|seat| seat.panes.len()).sum();
+                    seats::quit_all_seats(&mut seats, active, &overlay, state, &mut errors);
+                    render_shutting_down(&mut terminal, pane_count);
+                    break 0;
+                }
+                overlay = ui::Overlay::QuitConfirm(working);
+            }
+            Some(op) => {
+                goto_after_switch = seats::apply_seat_op(
+                    op,
+                    &mut seats,
+                    &mut active,
+                    state,
+                    &mut notices,
+                    &mut tree_view,
+                    &mut pending_seats,
+                );
+            }
+            None => {}
+        }
+        if !pending_seats.is_empty() {
+            let main = effective_main(Rect::new(0, 0, term_cols, term_rows), sidebar_cols, zoomed);
+            seats::finish_pending_seats(
+                &mut pending_seats,
+                &mut seats,
+                &mut active,
+                env,
+                state,
+                &mut errors,
+                &mut notices,
+                &mut overlay,
+                &mut tree_view,
+                &facts_refresher,
+                (main.width.max(1), main.height.max(1)),
+                intake_reply.is_some(),
+            );
+        }
+        // One dialog at a time, and never over another overlay: a question waits its turn.
+        if intake_reply.is_none()
+            && matches!(overlay, ui::Overlay::None)
+            && let Some(ask) = seats::next_intake_ask(&pending_seats)
+        {
+            overlay =
+                ui::Overlay::SeatIntake(super::chat::intake::IntakeDialog::new(&ask.question));
+            intake_reply = Some(ask.reply);
+        }
+        if seats.is_empty() {
+            // The last seat ended while another is still opening: stay up until it finishes.
+            if seats::dashboard_is_done(&seats, &pending_seats) {
+                all_panes_ended = true;
+                break empty_exit_code(&reaped_codes);
+            }
+            wait_for_pending_seat(
+                &mut terminal,
+                &mut overlay,
+                &mut intake_reply,
+                &mut pending_seats,
+                render_tick,
+                state,
+                &mut errors,
+            );
+            continue 'main;
+        }
         // Log only changed loop state each tick.
         let tick_started = Instant::now();
         let previous_tick = tick_started.saturating_duration_since(last_tick_started);
@@ -695,116 +539,137 @@ fn run_dashboard_inner(
                 LoopState {
                     prefix_armed,
                     overlay: overlay_name(&overlay),
-                    panes: panes.len(),
-                    focused,
-                    focused_alt: panes.get(focused).is_some_and(Pane::alternate_screen),
+                    panes: seats[active].panes.len(),
+                    focused: seats[active].focused,
+                    focused_alt: seats[active]
+                        .panes
+                        .get(seats[active].focused)
+                        .is_some_and(Pane::alternate_screen),
                 },
                 previous_tick,
             );
         }
         // Snapshot selected text before draining output so cancellation compares the affected rows.
         let selection_before = selection.as_ref().and_then(|sel| {
-            panes
+            seats
                 .iter()
+                .flat_map(|seat| seat.panes.iter())
                 .find(|pane| pane.short() == sel.pane_short)
                 .and_then(|pane| selection_snapshot(pane.screen(), sel))
         });
-        // Share one vt100 byte budget across all panes, focused first with rotating unfocused order (#330).
+        // Share one vt100 byte budget across every seat's panes, the active seat's focused pane first, rotating the rest (#330).
+        let slots: Vec<(usize, usize)> = seats
+            .iter()
+            .enumerate()
+            .flat_map(|(s, seat)| (0..seat.panes.len()).map(move |p| (s, p)))
+            .collect();
+        let focused_slot = slots
+            .iter()
+            .position(|&slot| slot == (active, seats[active].focused))
+            .unwrap_or(slots.len());
         let produced_output = drain_shared_budget(
-            panes.len(),
-            focused,
+            slots.len(),
+            focused_slot,
             drain_rotation,
             pane::DRAIN_BUDGET_BYTES,
             |idx, remaining| {
-                let (any, _more, used) = panes[idx].drain_with_budget(remaining);
+                let (s, p) = slots[idx];
+                let (any, _more, used) = seats[s].panes[p].drain_with_budget(remaining);
                 (any, used)
             },
         );
         drain_rotation = drain_rotation.wrapping_add(1);
         for idx in produced_output {
+            let (s, p) = slots[idx];
             // Cancel selection only when child output changes the selected grid rows.
             if let Some(sel) = selection.as_ref()
-                && output_cancels_selection(sel, panes[idx].short())
+                && output_cancels_selection(sel, seats[s].panes[p].short())
             {
                 let unchanged = selection_before.as_ref().is_some_and(|before| {
-                    selection_snapshot(panes[idx].screen(), sel).as_ref() == Some(before)
+                    selection_snapshot(seats[s].panes[p].screen(), sel).as_ref() == Some(before)
                 });
                 if !unchanged {
                     selection = None;
                 }
             }
         }
-        for pane in panes.iter_mut() {
-            pane.on_turn_signal();
-            pane.auto_compact(cfg);
-        }
-        // Read native multi-agent UI facts from durable runtime records (#490).
-        {
+        for seat in seats.iter_mut() {
+            let cfg = &seat.cfg;
+            let repo = seat.repo.as_path();
+            for pane in seat.panes.iter_mut() {
+                pane.on_turn_signal();
+                pane.auto_compact(cfg);
+            }
+            // Read native multi-agent UI facts from durable runtime records (#490).
             let now = super::state::now_secs();
-            for pane in panes.iter_mut() {
+            for pane in seat.panes.iter_mut() {
                 if let Some(native) = pane.native_mut()
                     && now.saturating_sub(native.ux().refreshed_at) >= NATIVE_RECORD_REFRESH_SECS
                 {
                     native.refresh_records(cfg, env, now);
                 }
             }
-        }
-        // Settle before shutdown or reap can forget the seat, or abort cannot
-        // restore a dead successor. Keep settling even if auto-rollover is disabled
-        // mid-transaction; the switch only stops new preparations (#440, #780).
-        settle_pending_rollover(
-            &mut panes,
-            cfg,
-            repo,
-            state,
-            &mut pending_rollover,
-            &mut errors,
-        );
-        enforce_pane_token_budgets(
-            &mut panes,
-            cfg,
-            &mut errors,
-            &mut last_budget_sweep,
-            Instant::now(),
-        );
-        enforce_pane_deadlines(
-            &mut panes,
-            cfg,
-            &mut errors,
-            &mut last_deadline_sweep,
-            Instant::now(),
-        );
-        // Remove exited panes after releasing their registry and socket state.
-        confirm_pane_submissions(
-            &mut panes,
-            state,
-            cfg,
-            &mut errors,
-            &mut notices,
-            Instant::now(),
-        );
-        let reap_confirmations = reap_ended_panes(
-            &mut panes,
-            &mut nudge_queues,
-            cfg,
-            state,
-            repo,
-            &mut focused,
-            &mut selected,
-            &mut errors,
-            &mut reaped_codes,
-            &mut reaped_recent,
-            &mut last_exited,
-            &mut retained_ended,
-            &mut kept_requests,
-        );
-        for line in reap_confirmations {
-            push_notice(&mut notices, Instant::now(), line);
+            // Settle before shutdown or reap can forget the seat, or abort cannot
+            // restore a dead successor. Keep settling even if auto-rollover is disabled
+            // mid-transaction; the switch only stops new preparations (#440, #780).
+            settle_pending_rollover(
+                &mut seat.panes,
+                cfg,
+                repo,
+                state,
+                &mut seat.pending_rollover,
+                &mut errors,
+            );
+            enforce_pane_token_budgets(
+                &mut seat.panes,
+                cfg,
+                &mut errors,
+                &mut seat.last_budget_sweep,
+                Instant::now(),
+            );
+            enforce_pane_deadlines(
+                &mut seat.panes,
+                cfg,
+                &mut errors,
+                &mut seat.last_deadline_sweep,
+                Instant::now(),
+            );
+            // Remove exited panes after releasing their registry and socket state.
+            confirm_pane_submissions(
+                &mut seat.panes,
+                state,
+                cfg,
+                &mut errors,
+                &mut notices,
+                Instant::now(),
+            );
+            let reap_confirmations = reap_ended_panes(
+                &mut seat.panes,
+                &mut seat.nudge_queues,
+                cfg,
+                state,
+                repo,
+                &mut seat.focused,
+                &mut seat.selected,
+                &mut errors,
+                &mut reaped_codes,
+                &mut reaped_recent,
+                &mut last_exited,
+                &mut seat.retained_ended,
+                &mut seat.kept_requests,
+            );
+            for line in reap_confirmations {
+                push_notice(&mut notices, Instant::now(), line);
+            }
         }
 
         // Approvals inbox (#840): drain requests, then give the strip its rows (none while nothing is pending).
         if let Some(hub) = approvals_hub.as_mut() {
-            hub.poll(&|short| panes.iter().any(|pane| pane.short() == short));
+            hub.poll(&|short| {
+                seats
+                    .iter()
+                    .any(|seat| seat.panes.iter().any(|pane| pane.short() == short))
+            });
             // A pane answer, allow or deny, leaves a tool_result in the transcript; no hook need fire for it.
             hub.drop_answered_released();
             // A released request stays while its prompt is open, latched or still unconfirmed (#864).
@@ -840,42 +705,50 @@ fn run_dashboard_inner(
             (m.width.max(1), m.height.max(1))
         };
         // Drain pending spawn requests before deciding that an empty dashboard should exit.
-        let panes_before_requests = panes.len();
-        // ...on its own `SPAWN_REQUEST_POLL` cadence rather than every tick:
-        // the directory reads are what cost, and they must not sit between
-        // the operator's keystroke and the `event::poll` below.
-        let intake_now = Instant::now();
-        if spawn_intake_due(last_spawn_intake, intake_now, panes.is_empty()) {
-            last_spawn_intake = intake_now;
-            handle_spawn_requests(
-                &requests_dir,
-                &mut panes,
-                &mut nudge_queues,
-                cfg,
-                state,
-                repo,
-                pane_size,
-                &mut errors,
-                &mut notices,
-                &mut kept_requests,
-            );
+        for seat in seats.iter_mut() {
+            let panes_before_requests = seat.panes.len();
+            // ...on its own `SPAWN_REQUEST_POLL` cadence rather than every tick:
+            // the directory reads are what cost, and they must not sit between
+            // the operator's keystroke and the `event::poll` below.
+            let intake_now = Instant::now();
+            if spawn_intake_due(seat.last_spawn_intake, intake_now, seat.panes.is_empty()) {
+                seat.last_spawn_intake = intake_now;
+                handle_spawn_requests(
+                    &seat.requests_dir,
+                    &mut seat.panes,
+                    &mut seat.nudge_queues,
+                    &seat.cfg,
+                    state,
+                    &seat.repo,
+                    pane_size,
+                    &mut errors,
+                    &mut notices,
+                    &mut seat.kept_requests,
+                );
+            }
+            // Shift view-only row selection when a new pane is appended.
+            seat.selected = insert_fixup(panes_before_requests, seat.panes.len(), seat.selected);
         }
-        // Shift view-only row selection when a new pane is appended.
-        selected = insert_fixup(panes_before_requests, panes.len(), selected);
 
-        // Quit when no panes remain to supervise, draw or receive input.
-        if should_exit_empty(panes.len(), matches!(overlay, ui::Overlay::Restore(_))) {
-            on_quit(
-                &panes,
-                unoffered_candidates(&overlay, &restore_candidates),
-                &deferred_restore,
-                &requests_dir,
-                state,
-                repo,
-            );
-            shutdown_all(&mut panes, cfg, &mut errors);
-            all_panes_ended = true;
-            break empty_exit_code(&reaped_codes);
+        // A seat with no panes left is closed; the dashboard quits once every seat is.
+        let closed = seats::close_empty_seats(
+            &mut seats,
+            &mut active,
+            &mut overlay,
+            &mut tree_view,
+            &mut notices,
+            state,
+            &mut errors,
+        );
+        if seats.is_empty() {
+            if seats::dashboard_is_done(&seats, &pending_seats) {
+                all_panes_ended = true;
+                break empty_exit_code(&reaped_codes);
+            }
+            continue 'main;
+        }
+        if closed > 0 {
+            facts_refresher.publish_owners(seats.iter().map(OwnerInputs::of).collect());
         }
 
         // H3: the disk-backed sweep and the nudge-marker claim run at most
@@ -884,25 +757,36 @@ fn run_dashboard_inner(
         // drain below stays every tick: it is cheap and delivers an
         // operator's queued nudge the moment its pane goes idle.
         let sweep_now = Instant::now();
-        if due(last_mail_sweep, sweep_now, FACTS_THROTTLE) {
-            last_mail_sweep = sweep_now;
-            latch_codex_approval(&mut panes, state);
-            mail_sweep(&mut panes, cfg, state, repo, &mut advised_mail, &mut errors);
-            claim_pane_nudges(&panes, state, &mut notices, sweep_now);
-            // Run the one-shot report reminder on the mail sweep cadence (#115).
-            report_back_reminder_sweep(&mut panes, state, &mut errors);
-            let slug = super::state::repo_slug(repo);
-            for pane in &mut panes {
-                report_idle_unread_mail(
-                    pane,
-                    state,
+        for seat in seats.iter_mut() {
+            let cfg = &seat.cfg;
+            let repo = seat.repo.as_path();
+            if due(seat.last_mail_sweep, sweep_now, FACTS_THROTTLE) {
+                seat.last_mail_sweep = sweep_now;
+                latch_codex_approval(&mut seat.panes, state);
+                mail_sweep(
+                    &mut seat.panes,
                     cfg,
-                    &slug,
+                    state,
+                    repo,
+                    &mut advised_mail,
                     &mut errors,
-                    &mut notices,
-                    super::state::now_secs(),
-                    facts_cache.disk.mail_by_session.get(pane.short()).copied(),
                 );
+                claim_pane_nudges(&seat.panes, state, &mut notices, sweep_now);
+                // Run the one-shot report reminder on the mail sweep cadence (#115).
+                report_back_reminder_sweep(&mut seat.panes, state, &mut errors);
+                let slug = super::state::repo_slug(repo);
+                for pane in &mut seat.panes {
+                    report_idle_unread_mail(
+                        pane,
+                        state,
+                        cfg,
+                        &slug,
+                        &mut errors,
+                        &mut notices,
+                        super::state::now_secs(),
+                        facts_cache.disk.mail_by_session.get(pane.short()).copied(),
+                    );
+                }
             }
         }
         // Dash refresh PR2: the JEV sidebar section, on its own coarser
@@ -910,8 +794,11 @@ fn run_dashboard_inner(
         // (the section only ever needs 24h-rollup freshness).
         if due(last_jev_refresh, sweep_now, JEV_THROTTLE) {
             last_jev_refresh = sweep_now;
-            let jev_sessions = jev_session_snapshot(&mut jev_dashboard_sessions, &panes);
-            facts_cache.disk.jev = jev_section_fact(cfg, state, &jev_sessions);
+            let mut jev_sessions = BTreeSet::new();
+            for seat in &seats {
+                jev_sessions = jev_session_snapshot(&mut jev_dashboard_sessions, &seat.panes);
+            }
+            facts_cache.disk.jev = jev_section_fact(&seats[active].cfg, state, &jev_sessions);
             let last_now = facts_cache.disk.jev.as_ref().and_then(|fact| match fact {
                 ui::JevSectionFact::Active { last, .. } => {
                     last.as_ref().map(|l| (l.site.clone(), l.age_secs))
@@ -930,36 +817,41 @@ fn run_dashboard_inner(
             jev_last_seen = last_now;
         }
         // Evaluate rollover on a slower cadence but check an open transaction for readiness each tick (#358).
-        if pending_rollover.is_none() {
-            let eval_due = due_advancing(
-                &mut last_rollover_eval,
-                sweep_now,
-                super::rollover::evaluate_interval(cfg, reactive_pending),
-            );
-            if eval_due && auto_rollover.is_enabled() {
-                let live_cfg = auto_rollover.patched(cfg);
-                rollover_sweep(
-                    &mut panes,
-                    &live_cfg,
-                    repo,
-                    state,
-                    &mut pending_rollover,
-                    &mut errors,
-                    &mut seat_headroom_pct,
+        for seat in seats.iter_mut() {
+            let cfg = &seat.cfg;
+            let repo = seat.repo.as_path();
+            if seat.pending_rollover.is_none() {
+                let eval_due = due_advancing(
+                    &mut seat.last_rollover_eval,
+                    sweep_now,
+                    super::rollover::evaluate_interval(cfg, seat.reactive_pending),
                 );
-                reactive_pending = panes
-                    .iter()
-                    .find(|pane| pane.role() == prompt::PromptRole::Orchestrator)
-                    .and_then(|pane| super::seat::load(state, pane.short()))
-                    .and_then(|seat| seat.pending)
-                    .is_some_and(|pending| {
-                        matches!(pending.cause, super::seat::Cause::Reactive { .. })
-                    });
+                if eval_due && seat.auto_rollover.is_enabled() {
+                    let live_cfg = seat.auto_rollover.patched(cfg);
+                    rollover_sweep(
+                        &mut seat.panes,
+                        &live_cfg,
+                        repo,
+                        state,
+                        &mut seat.pending_rollover,
+                        &mut errors,
+                        &mut seat.seat_headroom_pct,
+                    );
+                    seat.reactive_pending = seat
+                        .panes
+                        .iter()
+                        .find(|pane| pane.role() == prompt::PromptRole::Orchestrator)
+                        .and_then(|pane| super::seat::load(state, pane.short()))
+                        .and_then(|seat| seat.pending)
+                        .is_some_and(|pending| {
+                            matches!(pending.cause, super::seat::Cause::Reactive { .. })
+                        });
+                }
             }
+            deliver_queued_nudges(&mut seat.panes, &mut seat.nudge_queues, &mut errors);
+            // Drain deferred submit deadlines every tick so carriage returns do not wait for the mail cadence.
+            drain_pending_submits(&mut seat.panes, &mut errors, state, cfg, &mut notices);
         }
-        deliver_queued_nudges(&mut panes, &mut nudge_queues, &mut errors);
-        // Drain deferred submit deadlines every tick so carriage returns do not wait for the mail cadence.
-        drain_pending_submits(&mut panes, &mut errors, state, cfg, &mut notices);
 
         // Build rows before input: nudge routing and selection clamps must use
         // this tick's rows, not a snapshot drawn after the keystroke.
@@ -987,20 +879,50 @@ fn run_dashboard_inner(
         let facts_now = Instant::now();
         // Snapshot prior mail counts before refresh to detect only newly increased counts.
         let mail_before_refresh = facts_cache.disk.mail_by_session.clone();
-        let facts_refreshed = facts_cache.refresh_if_due(
-            cfg,
-            state,
-            FactsOwner {
-                repo,
-                agent_name: &agent_name,
-                session_short: &dashboard_short,
-            },
-            &panes,
-            facts_now,
-            || facts_refresher.take_latest(facts_now),
+        let seat_facts: Vec<SeatFacts<'_>> = seats
+            .iter()
+            .map(|seat| SeatFacts {
+                owner: FactsOwner {
+                    repo: &seat.repo,
+                    session_short: &seat.short,
+                },
+                cfg: &seat.cfg,
+                panes: &seat.panes,
+            })
+            .collect();
+        let facts_refreshed =
+            facts_cache.refresh_seats_if_due(state, &seat_facts, facts_now, || {
+                facts_refresher.take_latest(facts_now)
+            });
+        drop(seat_facts);
+        // What the refresher's next cycle should load groups for: every seat's live panes, deduped.
+        // One lock per throttled tick, held for a `Vec` swap and nothing else.
+        let seat_chips = seats::seat_chips(
+            &seats,
+            active,
+            &pending_seats,
+            &facts_cache.disk.attention,
+            &approvals_hub
+                .as_ref()
+                .map(super::approvals::Hub::shorts)
+                .unwrap_or_default(),
         );
+        let all_pane_shorts: Vec<String> = seats
+            .iter()
+            .flat_map(|seat| seat.panes.iter().map(|p| p.short().to_string()))
+            .collect();
+        if facts_refreshed {
+            let group_ids: HashSet<&str> = seats
+                .iter()
+                .flat_map(|seat| seat.panes.iter().filter_map(Pane::work_group_id))
+                .collect();
+            facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
+        }
+        let seat = &mut seats[active];
+        let cfg = &seat.cfg;
+        let repo = seat.repo.as_path();
         tree_view.poll();
-        if let Some(why) = tree_view.drive_focus(&mut panes, Instant::now()) {
+        if let Some(why) = tree_view.drive_focus(&mut seat.panes, Instant::now()) {
             push_notice(&mut notices, Instant::now(), why);
         }
         if tree_view.due(facts_now) {
@@ -1009,9 +931,8 @@ fn run_dashboard_inner(
             let codex_root =
                 std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex/sessions"));
             let seat_session = facts_cache
-                .disk
-                .seat_full
-                .as_ref()
+                .owner_facts(&seat.short)
+                .and_then(|o| o.seat_full.as_ref())
                 .map(|s| s.session.clone());
             tree_view.start(facts_now, move || {
                 tree_view::compute(
@@ -1024,25 +945,19 @@ fn run_dashboard_inner(
             });
         }
         if facts_refreshed {
-            // What the refresher's next cycle should load groups for: this
-            // tick's live panes, deduped. One lock per throttled tick, held
-            // for a `Vec` swap and nothing else.
-            let group_ids: HashSet<&str> = panes.iter().filter_map(Pane::work_group_id).collect();
-            facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
             // Exactly the rows the sidebar can draw, and only on the tick the
             // rest of the facts were re-read: the glyph column must never put
             // a file read on a frame.
-            let pane_shorts: Vec<String> = panes.iter().map(|p| p.short().to_string()).collect();
             let shorts = attention_row_shorts(
-                &pane_shorts,
-                &retained_ended,
+                &all_pane_shorts,
+                &seat.retained_ended,
                 &facts_cache.registry,
                 std::process::id(),
             );
             let previous_attention = facts_cache
                 .refresh_attention(&shorts, &|short| super::attention::load(state, short));
             // Emit one attention notice per transition on the facts cadence, never per frame (#354).
-            let focused_short = panes.get(focused).map(|p| p.short().to_string());
+            let focused_short = seat.panes.get(seat.focused).map(|p| p.short().to_string());
             let sample_now = super::state::now_secs();
             for short in &shorts {
                 let Some(status) = facts_cache.disk.attention.get(short) else {
@@ -1086,27 +1001,21 @@ fn run_dashboard_inner(
             }
             flash_started.retain(|short, _| shorts.iter().any(|s| s == short));
             // Announce only a rollover that committed after this dashboard began observing it.
-            let current_settlement = facts_cache
-                .disk
-                .rollover_record
-                .as_ref()
-                .and_then(|record| record.settlement.clone());
-            if let Some(text) = facts_cache
-                .disk
-                .rollover_record
-                .as_ref()
-                .and_then(|record| {
-                    rollover_committed_toast(
-                        &current_settlement,
-                        &last_rollover_settlement,
-                        seen_first_facts_refresh,
-                        &record.source_agent,
-                    )
-                })
-            {
+            let rollover_record = facts_cache
+                .owner_facts(&seat.short)
+                .and_then(|o| o.rollover_record.as_ref());
+            let current_settlement = rollover_record.and_then(|record| record.settlement.clone());
+            if let Some(text) = rollover_record.and_then(|record| {
+                rollover_committed_toast(
+                    &current_settlement,
+                    &seat.last_rollover_settlement,
+                    seen_first_facts_refresh,
+                    &record.source_agent,
+                )
+            }) {
                 toast = Some((text, Instant::now()));
             }
-            last_rollover_settlement = current_settlement;
+            seat.last_rollover_settlement = current_settlement;
             seen_first_facts_refresh = true;
         }
         // Prune recently reaped shorts once the registry snapshot no longer lists them.
@@ -1117,31 +1026,39 @@ fn run_dashboard_inner(
                 .any(|(record, _)| &record.short == short)
         });
         let visible_registry: Vec<(sessions::Record, sessions::Liveness)> = facts_cache
-            .registry
+            .owner_facts(&seat.short)
+            .map(|owner| owner.registry.as_slice())
+            .unwrap_or_default()
             .iter()
             .filter(|(record, _)| !reaped_recent.contains(&record.short))
             .cloned()
             .collect();
         // Clamp focus and selection after pane arrivals or removals.
-        focused = focused.min(panes.len().saturating_sub(1));
+        seat.focused = seat.focused.min(seat.panes.len().saturating_sub(1));
         // Sync quiet pane state once per tick before building sidebar rows (#349).
-        sync_quiet_heuristic_attention(&panes, state, &mut quiet_lifecycle);
+        sync_quiet_heuristic_attention(&seat.panes, state, &mut quiet_lifecycle);
         let tick_now = super::state::now_secs();
-        for pane in &mut panes {
+        for pane in &mut seat.panes {
             report_settled_pane(pane, state, cfg, &mut errors);
             report_stalled_compaction(pane, state, cfg, &mut errors, tick_now);
         }
         let rows = assemble_sidebar(
-            &build_pane_rows(&panes, &retained_ended),
+            &build_pane_rows(&seat.panes, &seat.retained_ended),
             &visible_registry,
             &facts_cache.disk.scores,
-            selected,
-            focused,
+            seat.selected,
+            seat.focused,
             std::process::id(),
             super::state::now_secs(),
         );
         let total_rows = rows.len();
-        selected = selected.min(total_rows.saturating_sub(1));
+        seat.selected = seat.selected.min(total_rows.saturating_sub(1));
+        if let Some(short) = goto_after_switch.take() {
+            reveal_sidebar = true;
+            chrome_selection = None;
+            (seat.selected, seat.focused) = select_row(&short, &rows, seat.selected, seat.focused);
+            tree_view.open_chat();
+        }
 
         // Drain a bounded batch of queued input after the first poll, then run maintenance and redraw.
         let mut drained = 0usize;
@@ -1214,13 +1131,14 @@ fn run_dashboard_inner(
                         let tree_outcome = if tree_owns {
                             let tree_facts = build_tree_facts(
                                 &facts_cache,
+                                &seat.short,
                                 approvals_hub.as_ref(),
-                                &panes,
-                                focused,
+                                &seat.panes,
+                                seat.focused,
                                 cfg,
                                 &rows,
-                                &retained_ended,
-                                &kept_requests,
+                                &seat.retained_ended,
+                                &seat.kept_requests,
                                 repo,
                             );
                             if tree_view.in_chat() {
@@ -1246,20 +1164,20 @@ fn run_dashboard_inner(
                                     repo,
                                     &rows,
                                     &mut TreeDash {
-                                        selected: &mut selected,
-                                        focused: &mut focused,
+                                        selected: &mut seat.selected,
+                                        focused: &mut seat.focused,
                                         chrome_selection: &mut chrome_selection,
                                         reveal_sidebar: &mut reveal_sidebar,
                                         overlay: &mut overlay,
                                         notices: &mut notices,
                                         errors: &mut errors,
-                                        panes: &mut panes,
-                                        nudge_queues: &mut nudge_queues,
-                                        retained: &mut retained_ended,
-                                        kept: &mut kept_requests,
+                                        panes: &mut seat.panes,
+                                        nudge_queues: &mut seat.nudge_queues,
+                                        retained: &mut seat.retained_ended,
+                                        kept: &mut seat.kept_requests,
                                         cfg,
                                         pane_size,
-                                        requests_dir: &requests_dir,
+                                        requests_dir: &seat.requests_dir,
                                     },
                                 );
                                 MouseRoute::Consume
@@ -1283,12 +1201,13 @@ fn run_dashboard_inner(
                             MouseRoute::Grid | MouseRoute::Consume => {}
                             MouseRoute::Select(id) => {
                                 // Selecting a pane cannot acknowledge unread output; only showing it can (#354).
-                                (selected, focused) = select_row(&id, &rows, selected, focused);
+                                (seat.selected, seat.focused) =
+                                    select_row(&id, &rows, seat.selected, seat.focused);
                                 chrome_selection = None;
                             }
                             MouseRoute::Summary => chrome_selection = Some(Hit::SidebarSummary),
                             MouseRoute::Toggle(id) => {
-                                fold_group(&mut collapsed_groups, &id, GroupFold::Toggle);
+                                fold_group(&mut seat.collapsed_groups, &id, GroupFold::Toggle);
                                 chrome_selection = Some(Hit::GroupToggle(id));
                             }
                             MouseRoute::ScrollRoster(delta) => {
@@ -1296,7 +1215,8 @@ fn run_dashboard_inner(
                                 // trims this to the last screenful; the cap
                                 // here only keeps a held wheel from running
                                 // the counter away from the list entirely.
-                                sidebar_offset = sidebar_offset
+                                seat.sidebar_offset = seat
+                                    .sidebar_offset
                                     .saturating_add_signed(delta)
                                     .min(frame_snapshot.roster.len());
                                 reveal_sidebar = false;
@@ -1395,17 +1315,43 @@ fn run_dashboard_inner(
                                             // dialog pending: it *is* the open overlay.
                                             // `deferred_restore` (G3) is independent of
                                             // that and still owed regardless.
-                                            on_quit(
-                                                &panes,
-                                                &[],
-                                                &deferred_restore,
-                                                &requests_dir,
+                                            let pane_count =
+                                                seats.iter().map(|s| s.panes.len()).sum();
+                                            seats::quit_all_seats(
+                                                &mut seats,
+                                                active,
+                                                &overlay,
                                                 state,
-                                                repo,
+                                                &mut errors,
                                             );
-                                            render_shutting_down(&mut terminal, panes.len());
-                                            shutdown_all(&mut panes, cfg, &mut errors);
+                                            render_shutting_down(&mut terminal, pane_count);
                                             break 'main 0;
+                                        }
+                                    }
+                                    ui::Overlay::SeatIntake(dialog) => {
+                                        overlay = ui::Overlay::SeatIntake(dialog);
+                                        seats::drive_intake_dialog(
+                                            &mut overlay,
+                                            &mut intake_reply,
+                                            key,
+                                        );
+                                    }
+                                    ui::Overlay::NewSeat(draft) => {
+                                        let (next, effect) =
+                                            new_seat_overlay_reduce(draft, key, &seat.repo);
+                                        overlay = match next {
+                                            Some(d) => ui::Overlay::NewSeat(d),
+                                            None => ui::Overlay::None,
+                                        };
+                                        match effect {
+                                            Some(NewSeatEffect::Notice(note)) => {
+                                                push_notice(&mut notices, Instant::now(), note);
+                                            }
+                                            Some(NewSeatEffect::Submit { repo, agent, task }) => {
+                                                pending_seat_op =
+                                                    Some(seats::SeatOp::Open { repo, agent, task });
+                                            }
+                                            None => {}
                                         }
                                     }
                                     ui::Overlay::Spawn(draft) => {
@@ -1430,7 +1376,7 @@ fn run_dashboard_inner(
                                                     agent,
                                                     prompt,
                                                     cwd: repo.to_path_buf(),
-                                                    requested_by: dashboard_short.clone(),
+                                                    requested_by: seat.short.clone(),
                                                     // The overlay asks for an agent and
                                                     // a prompt, nothing else, so this
                                                     // spawn takes the operator's own
@@ -1489,7 +1435,7 @@ fn run_dashboard_inner(
                                                     // An overlay spawn is a root delegation with no requester seat to fence (#543).
                                                     parent_seat_generation: None,
                                                 };
-                                                let panes_before_spawn = panes.len();
+                                                let panes_before_spawn = seat.panes.len();
                                                 // `trusted_interactive: true` --
                                                 // this exact call is the
                                                 // dashboard's own live Spawn
@@ -1502,21 +1448,21 @@ fn run_dashboard_inner(
                                                     &req,
                                                     true,
                                                     // Use the dashboard-derived session ID for parent lineage, never request JSON (#249, #250).
-                                                    Some(&dashboard_short),
-                                                    &mut panes,
-                                                    &mut nudge_queues,
+                                                    Some(&seat.short),
+                                                    &mut seat.panes,
+                                                    &mut seat.nudge_queues,
                                                     cfg,
                                                     state,
                                                     repo,
                                                     pane_size,
-                                                    &requests_dir,
+                                                    &seat.requests_dir,
                                                     &mut errors,
                                                 );
                                                 // Keep a view-only selection on the same logical row after pane insertion.
-                                                selected = insert_fixup(
+                                                seat.selected = insert_fixup(
                                                     panes_before_spawn,
-                                                    panes.len(),
-                                                    selected,
+                                                    seat.panes.len(),
+                                                    seat.selected,
                                                 );
                                                 match fulfilled {
                                                     // Report a successful spawn as a transient notice.
@@ -1555,38 +1501,38 @@ fn run_dashboard_inner(
                                         if let Some(RestoreEffect::Confirm(indices)) = effect {
                                             // Apply the live-pane cap to restores as to fresh spawns.
                                             let (take, skipped) = restore_budget(
-                                                panes.len(),
+                                                seat.panes.len(),
                                                 cfg.dash.max_panes,
                                                 indices.len(),
                                             );
                                             // Carry cap-skipped restore candidates into the next roster rather than losing them when the dialog closes.
                                             let (to_spawn, deferred) = partition_restore_selection(
                                                 indices,
-                                                &restore_candidates,
+                                                &seat.restore_candidates,
                                                 take,
                                             );
-                                            let panes_before_restore = panes.len();
+                                            let panes_before_restore = seat.panes.len();
                                             for candidate in &to_spawn {
                                                 spawn_restored_pane(
                                                     candidate,
-                                                    &mut panes,
-                                                    &mut nudge_queues,
+                                                    &mut seat.panes,
+                                                    &mut seat.nudge_queues,
                                                     cfg,
                                                     state,
                                                     repo,
                                                     pane_size,
-                                                    &requests_dir,
+                                                    &seat.requests_dir,
                                                     &mut errors,
-                                                    &mut deferred_restore,
+                                                    &mut seat.deferred_restore,
                                                 );
                                             }
                                             // Shift view-only selection after restored panes are appended.
-                                            selected = insert_fixup(
+                                            seat.selected = insert_fixup(
                                                 panes_before_restore,
-                                                panes.len(),
-                                                selected,
+                                                seat.panes.len(),
+                                                seat.selected,
                                             );
-                                            deferred_restore.extend(deferred);
+                                            seat.deferred_restore.extend(deferred);
                                             if skipped > 0 {
                                                 push_error(
                                                     &mut errors,
@@ -1611,8 +1557,8 @@ fn run_dashboard_inner(
                                                 state,
                                                 repo,
                                                 cfg,
-                                                &dashboard_short,
-                                                &agent_name,
+                                                &seat.short,
+                                                &seat.agent_name,
                                                 &mut errors,
                                             );
                                         }
@@ -1629,7 +1575,7 @@ fn run_dashboard_inner(
                                                 state,
                                                 repo,
                                                 cfg,
-                                                &agent_name,
+                                                &seat.agent_name,
                                                 &mut errors,
                                             );
                                         }
@@ -1644,8 +1590,8 @@ fn run_dashboard_inner(
                                             submit_nudge(
                                                 target,
                                                 &text,
-                                                &mut panes,
-                                                &mut nudge_queues,
+                                                &mut seat.panes,
+                                                &mut seat.nudge_queues,
                                                 repo,
                                                 env,
                                                 &mut errors,
@@ -1667,18 +1613,22 @@ fn run_dashboard_inner(
                                             target_model,
                                         }) = effect
                                         {
-                                            let idx = panes
+                                            let idx = seat
+                                                .panes
                                                 .iter()
                                                 .position(|p| p.short() == target_short);
                                             match idx {
                                                 Some(idx)
-                                                    if panes[idx].state() == PaneState::Idle =>
+                                                    if seat.panes[idx].state()
+                                                        == PaneState::Idle =>
                                                 {
                                                     // Abort an already-prepared automatic seat transaction before a manual swap of that pane (#358).
-                                                    if pending_rollover.as_ref().is_some_and(
-                                                        |(short, _, _)| short == panes[idx].short(),
+                                                    if seat.pending_rollover.as_ref().is_some_and(
+                                                        |(short, _, _)| {
+                                                            short == seat.panes[idx].short()
+                                                        },
                                                     ) && let Some((short, generation, _)) =
-                                                        pending_rollover.take()
+                                                        seat.pending_rollover.take()
                                                     {
                                                         let _ = super::rollover::fail(
                                                             state,
@@ -1691,7 +1641,7 @@ fn run_dashboard_inner(
                                                         );
                                                     }
                                                     handover_pane(
-                                                        &mut panes[idx],
+                                                        &mut seat.panes[idx],
                                                         &handover::HandoverRequest {
                                                             target_agent: target_agent.clone(),
                                                             target_model: Some(
@@ -1747,7 +1697,7 @@ fn run_dashboard_inner(
                                                 (Some(action), _) => mouse_action = Some(action),
                                                 (None, Some(menu)) => {
                                                     match rows
-                                                        .get(selected)
+                                                        .get(seat.selected)
                                                         .map(|row| row.short.clone())
                                                     {
                                                         Some(target) => {
@@ -1819,17 +1769,17 @@ fn run_dashboard_inner(
                                 if let Some((target, action)) = apply_menu_action.take() {
                                     let now = Instant::now();
                                     let row = rows.iter().find(|r| r.short == target).cloned();
-                                    let cwd = row_cwd(&target, &panes, &retained_ended);
+                                    let cwd = row_cwd(&target, &seat.panes, &seat.retained_ended);
                                     // Only dashboard-wide actions can run from the summary line's menu (#354).
                                     if target == DASHBOARD_TARGET {
                                         match action {
                                             ui::MenuAction::Inspect => {
                                                 overlay = ui::Overlay::Inspector(
                                                     build_dashboard_inspector(&dashboard_facts(
-                                                        &harness_label,
-                                                        &dashboard_short,
+                                                        &seat.harness_label,
+                                                        &seat.short,
                                                         &rows,
-                                                        &panes,
+                                                        &seat.panes,
                                                         &facts_cache,
                                                         state,
                                                         launched_at,
@@ -1907,14 +1857,19 @@ fn run_dashboard_inner(
                                                 }
                                             }
                                             ui::MenuAction::Focus => {
-                                                (selected, focused) =
-                                                    select_row(&target, &rows, selected, focused);
+                                                (seat.selected, seat.focused) = select_row(
+                                                    &target,
+                                                    &rows,
+                                                    seat.selected,
+                                                    seat.focused,
+                                                );
                                                 chrome_selection = None;
                                                 reveal_sidebar = true;
                                             }
                                             ui::MenuAction::Nudge => {
                                                 overlay = ui::Overlay::Nudge(nudge_draft(
-                                                    &target, &panes,
+                                                    &target,
+                                                    &seat.panes,
                                                 ));
                                             }
                                             ui::MenuAction::Mail => {
@@ -1948,7 +1903,7 @@ fn run_dashboard_inner(
                                             ui::MenuAction::Stop => {
                                                 stop_pane(
                                                     &target,
-                                                    &mut panes,
+                                                    &mut seat.panes,
                                                     cfg,
                                                     &mut errors,
                                                     &mut notices,
@@ -1958,32 +1913,34 @@ fn run_dashboard_inner(
                                             ui::MenuAction::Restore | ui::MenuAction::Retry => {
                                                 restore_ended_row(
                                                     &target,
-                                                    &mut panes,
-                                                    &mut nudge_queues,
-                                                    &mut retained_ended,
-                                                    &mut kept_requests,
+                                                    &mut seat.panes,
+                                                    &mut seat.nudge_queues,
+                                                    &mut seat.retained_ended,
+                                                    &mut seat.kept_requests,
                                                     cfg,
                                                     state,
                                                     repo,
                                                     pane_size,
-                                                    &requests_dir,
+                                                    &seat.requests_dir,
                                                     &mut errors,
                                                     &mut notices,
                                                     now,
                                                     &rows,
-                                                    &mut selected,
+                                                    &mut seat.selected,
                                                 );
                                             }
                                             ui::MenuAction::Dismiss => {
-                                                let before = retained_ended.len();
-                                                retained_ended.retain(|row| row.short != target);
-                                                if retained_ended.len() < before {
+                                                let before = seat.retained_ended.len();
+                                                seat.retained_ended
+                                                    .retain(|row| row.short != target);
+                                                if seat.retained_ended.len() < before {
                                                     // The row left the middle of
                                                     // the combined roster, so the
                                                     // cursor has to come back
                                                     // inside it.
-                                                    selected =
-                                                        selected.min(rows.len().saturating_sub(2));
+                                                    seat.selected = seat
+                                                        .selected
+                                                        .min(rows.len().saturating_sub(2));
                                                     reveal_sidebar = true;
                                                     push_notice(
                                                         &mut notices,
@@ -2044,7 +2001,7 @@ fn run_dashboard_inner(
                                             _ => session_target(
                                                 chrome_selection.as_ref(),
                                                 &rows,
-                                                selected,
+                                                seat.selected,
                                             ),
                                         };
                                         if summary_selected {
@@ -2057,8 +2014,8 @@ fn run_dashboard_inner(
                                                 Some(row) => {
                                                     let facts = menu_facts_for(
                                                         row,
-                                                        &panes,
-                                                        &retained_ended,
+                                                        &seat.panes,
+                                                        &seat.retained_ended,
                                                     );
                                                     overlay =
                                                         ui::Overlay::Menu(build_menu_view(&facts));
@@ -2077,10 +2034,10 @@ fn run_dashboard_inner(
                                     {
                                         overlay = ui::Overlay::Inspector(
                                             build_dashboard_inspector(&dashboard_facts(
-                                                &harness_label,
-                                                &dashboard_short,
+                                                &seat.harness_label,
+                                                &seat.short,
                                                 &rows,
-                                                &panes,
+                                                &seat.panes,
                                                 &facts_cache,
                                                 state,
                                                 launched_at,
@@ -2094,13 +2051,16 @@ fn run_dashboard_inner(
                                         match session_target(
                                             chrome_selection.as_ref(),
                                             &rows,
-                                            selected,
+                                            seat.selected,
                                         )
                                         .and_then(|id| rows.iter().find(|r| r.short == id))
                                         {
                                             Some(row) => {
-                                                let cwd =
-                                                    row_cwd(&row.short, &panes, &retained_ended);
+                                                let cwd = row_cwd(
+                                                    &row.short,
+                                                    &seat.panes,
+                                                    &seat.retained_ended,
+                                                );
                                                 let view = build_inspector_view(
                                                     row,
                                                     cwd.as_deref(),
@@ -2128,24 +2088,24 @@ fn run_dashboard_inner(
                                         match session_target(
                                             chrome_selection.as_ref(),
                                             &rows,
-                                            selected,
+                                            seat.selected,
                                         ) {
                                             Some(short) => restore_ended_row(
                                                 &short,
-                                                &mut panes,
-                                                &mut nudge_queues,
-                                                &mut retained_ended,
-                                                &mut kept_requests,
+                                                &mut seat.panes,
+                                                &mut seat.nudge_queues,
+                                                &mut seat.retained_ended,
+                                                &mut seat.kept_requests,
                                                 cfg,
                                                 state,
                                                 repo,
                                                 pane_size,
-                                                &requests_dir,
+                                                &seat.requests_dir,
                                                 &mut errors,
                                                 &mut notices,
                                                 Instant::now(),
                                                 &rows,
-                                                &mut selected,
+                                                &mut seat.selected,
                                             ),
                                             None => push_notice(
                                                 &mut notices,
@@ -2161,13 +2121,14 @@ fn run_dashboard_inner(
                                     ) if tree_view.in_chat() => {
                                         let tree_facts = build_tree_facts(
                                             &facts_cache,
+                                            &seat.short,
                                             approvals_hub.as_ref(),
-                                            &panes,
-                                            focused,
+                                            &seat.panes,
+                                            seat.focused,
                                             cfg,
                                             &rows,
-                                            &retained_ended,
-                                            &kept_requests,
+                                            &seat.retained_ended,
+                                            &seat.kept_requests,
                                             repo,
                                         );
                                         let delta = if action == DashAction::CollapseGroup {
@@ -2184,20 +2145,20 @@ fn run_dashboard_inner(
                                             repo,
                                             &rows,
                                             &mut TreeDash {
-                                                selected: &mut selected,
-                                                focused: &mut focused,
+                                                selected: &mut seat.selected,
+                                                focused: &mut seat.focused,
                                                 chrome_selection: &mut chrome_selection,
                                                 reveal_sidebar: &mut reveal_sidebar,
                                                 overlay: &mut overlay,
                                                 notices: &mut notices,
                                                 errors: &mut errors,
-                                                panes: &mut panes,
-                                                nudge_queues: &mut nudge_queues,
-                                                retained: &mut retained_ended,
-                                                kept: &mut kept_requests,
+                                                panes: &mut seat.panes,
+                                                nudge_queues: &mut seat.nudge_queues,
+                                                retained: &mut seat.retained_ended,
+                                                kept: &mut seat.kept_requests,
                                                 cfg,
                                                 pane_size,
-                                                requests_dir: &requests_dir,
+                                                requests_dir: &seat.requests_dir,
                                             },
                                         );
                                     }
@@ -2208,7 +2169,7 @@ fn run_dashboard_inner(
                                         let id = group_under_cursor(
                                             chrome_selection.as_ref(),
                                             &rows,
-                                            selected,
+                                            seat.selected,
                                         );
                                         // The same reducer a click on the
                                         // header's disclosure triangle goes
@@ -2220,7 +2181,7 @@ fn run_dashboard_inner(
                                             } else {
                                                 GroupFold::Expand
                                             };
-                                            if fold_group(&mut collapsed_groups, &id, fold) {
+                                            if fold_group(&mut seat.collapsed_groups, &id, fold) {
                                                 // Collapsing folds the cursor's
                                                 // own row away, so the cursor
                                                 // moves up onto the header --
@@ -2237,13 +2198,14 @@ fn run_dashboard_inner(
                                         if !armed_before {
                                             let tree_facts = build_tree_facts(
                                                 &facts_cache,
+                                                &seat.short,
                                                 approvals_hub.as_ref(),
-                                                &panes,
-                                                focused,
+                                                &seat.panes,
+                                                seat.focused,
                                                 cfg,
                                                 &rows,
-                                                &retained_ended,
-                                                &kept_requests,
+                                                &seat.retained_ended,
+                                                &seat.kept_requests,
                                                 repo,
                                             );
                                             let outcome = tree_view.key(
@@ -2261,20 +2223,20 @@ fn run_dashboard_inner(
                                                 repo,
                                                 &rows,
                                                 &mut TreeDash {
-                                                    selected: &mut selected,
-                                                    focused: &mut focused,
+                                                    selected: &mut seat.selected,
+                                                    focused: &mut seat.focused,
                                                     chrome_selection: &mut chrome_selection,
                                                     reveal_sidebar: &mut reveal_sidebar,
                                                     overlay: &mut overlay,
                                                     notices: &mut notices,
                                                     errors: &mut errors,
-                                                    panes: &mut panes,
-                                                    nudge_queues: &mut nudge_queues,
-                                                    retained: &mut retained_ended,
-                                                    kept: &mut kept_requests,
+                                                    panes: &mut seat.panes,
+                                                    nudge_queues: &mut seat.nudge_queues,
+                                                    retained: &mut seat.retained_ended,
+                                                    kept: &mut seat.kept_requests,
                                                     cfg,
                                                     pane_size,
-                                                    requests_dir: &requests_dir,
+                                                    requests_dir: &seat.requests_dir,
                                                 },
                                             );
                                         }
@@ -2282,8 +2244,9 @@ fn run_dashboard_inner(
                                     // Send unprefixed input only to the focused pane, and mark operator typing so idle-gated injection waits for the next turn.
                                     InputVerdict::ToChild(bytes) => {
                                         // Route wrapped input as PTY bytes and native input through its composer contract (#490).
-                                        let routed_native = panes
-                                            .get_mut(focused)
+                                        let routed_native = seat
+                                            .panes
+                                            .get_mut(seat.focused)
                                             .and_then(|pane| pane.native_mut())
                                             .map(|native| {
                                                 native_pane::handle_native_key(
@@ -2304,7 +2267,7 @@ fn run_dashboard_inner(
                                             // binding must never take the
                                             // whole fleet with it.
                                             Some(native_pane::NativeKey::Quit) => {
-                                                if let Some(pane) = panes.get_mut(focused)
+                                                if let Some(pane) = seat.panes.get_mut(seat.focused)
                                                     && let Err(e) = pane.stop_now(0)
                                                 {
                                                     push_error(
@@ -2316,7 +2279,8 @@ fn run_dashboard_inner(
                                             Some(native_pane::NativeKey::Consumed) => {}
                                             None => {
                                                 if !bytes.is_empty()
-                                                    && let Some(pane) = panes.get_mut(focused)
+                                                    && let Some(pane) =
+                                                        seat.panes.get_mut(seat.focused)
                                                     && let Err(e) =
                                                         pane.write_operator_input(&bytes)
                                                 {
@@ -2329,7 +2293,7 @@ fn run_dashboard_inner(
                                         }
                                     }
                                     InputVerdict::Dash(DashAction::LiteralPrefix) => {
-                                        if let Some(pane) = panes.get_mut(focused)
+                                        if let Some(pane) = seat.panes.get_mut(seat.focused)
                                             && let Err(e) =
                                                 pane.write_operator_input(&literal_prefix_bytes())
                                         {
@@ -2346,12 +2310,12 @@ fn run_dashboard_inner(
                                         | DashAction::SelectDown),
                                     ) => {
                                         reveal_sidebar = true;
-                                        (selected, focused) = navigate_roster(
+                                        (seat.selected, seat.focused) = navigate_roster(
                                             action,
                                             &rows,
                                             &frame_snapshot.roster,
-                                            selected,
-                                            focused,
+                                            seat.selected,
+                                            seat.focused,
                                             &mut chrome_selection,
                                         );
                                         // Navigation alone cannot acknowledge unread output; only a completed visible render can (#354).
@@ -2366,7 +2330,7 @@ fn run_dashboard_inner(
                                         | DashAction::ScrollTop
                                         | DashAction::ScrollLive),
                                     ) => {
-                                        if let Some(pane) = panes.get_mut(focused) {
+                                        if let Some(pane) = seat.panes.get_mut(seat.focused) {
                                             let alt = pane.alternate_screen();
                                             let mouse = pane.wants_mouse();
                                             let before = pane.scrollback();
@@ -2419,10 +2383,10 @@ fn run_dashboard_inner(
                                         // Cancel a selection before resizing changes its grid coordinates.
                                         cancel_selection_on_resize(
                                             &mut selection,
-                                            &panes,
+                                            &seat.panes,
                                             new_size,
                                         );
-                                        for pane in panes.iter_mut() {
+                                        for pane in seat.panes.iter_mut() {
                                             if let Err(e) = pane.resize(new_size.0, new_size.1) {
                                                 push_error(&mut errors, format!("resize: {e}"));
                                             }
@@ -2444,30 +2408,19 @@ fn run_dashboard_inner(
                                         tree_view.chord_toggle()
                                     }
                                     InputVerdict::Dash(DashAction::Quit) => {
-                                        let working: Vec<String> = panes
-                                            .iter()
-                                            .filter(|p| matches!(p.state(), PaneState::Working))
-                                            .map(|p| p.title().to_string())
-                                            .collect();
-                                        if working.is_empty() {
-                                            // Reached only with no overlay open (this
-                                            // arm is the no-overlay branch), so there
-                                            // is nothing unoffered to hand back --
-                                            // `deferred_restore` (G3) aside, which is
-                                            // still owed regardless of overlay state.
-                                            on_quit(
-                                                &panes,
-                                                &[],
-                                                &deferred_restore,
-                                                &requests_dir,
-                                                state,
-                                                repo,
-                                            );
-                                            render_shutting_down(&mut terminal, panes.len());
-                                            shutdown_all(&mut panes, cfg, &mut errors);
-                                            break 'main 0;
-                                        }
-                                        overlay = ui::Overlay::QuitConfirm(working);
+                                        pending_seat_op = Some(seats::SeatOp::Quit);
+                                    }
+                                    InputVerdict::Dash(DashAction::NewSeat) => {
+                                        overlay = ui::Overlay::NewSeat(ui::NewSeatDraft::default());
+                                    }
+                                    InputVerdict::Dash(DashAction::GotoSeat(index)) => {
+                                        pending_seat_op = Some(seats::SeatOp::Switch(index));
+                                    }
+                                    InputVerdict::Dash(DashAction::NextSeat) => {
+                                        pending_seat_op = Some(seats::SeatOp::Cycle(1));
+                                    }
+                                    InputVerdict::Dash(DashAction::PrevSeat) => {
+                                        pending_seat_op = Some(seats::SeatOp::Cycle(-1));
                                     }
                                     // Opens the corresponding overlay seam Task 4
                                     // defined. Spawn's own reducer is Task 10/11's;
@@ -2481,9 +2434,9 @@ fn run_dashboard_inner(
                                         let target = match session_target(
                                             chrome_selection.as_ref(),
                                             &rows,
-                                            selected,
+                                            seat.selected,
                                         ) {
-                                            Some(short) if selected < panes.len() => {
+                                            Some(short) if seat.selected < seat.panes.len() => {
                                                 ui::NudgeTarget::AttachedPane(short)
                                             }
                                             Some(short) => ui::NudgeTarget::ViewOnlySession(short),
@@ -2496,7 +2449,11 @@ fn run_dashboard_inner(
                                     }
                                     // Handover targets the focused pane whose grid and child are on screen (#84).
                                     InputVerdict::Dash(DashAction::Handover) => {
-                                        match panes.get(focused).map(|p| p.short().to_string()) {
+                                        match seat
+                                            .panes
+                                            .get(seat.focused)
+                                            .map(|p| p.short().to_string())
+                                        {
                                             Some(target_short) => {
                                                 let mut items = Vec::new();
                                                 for agent in adapters::available_adapter_names(cfg)
@@ -2553,13 +2510,29 @@ fn run_dashboard_inner(
                                         if let Some(next) = outcome.overlay {
                                             overlay = next;
                                         }
-                                        if let Some(short) = outcome.goto {
-                                            reveal_sidebar = true;
-                                            chrome_selection = None;
-                                            (selected, focused) =
-                                                select_row(&short, &rows, selected, focused);
-                                            // From the tree the pane opens as a chat, not as the dashboard.
-                                            tree_view.open_chat();
+                                        match outcome.goto {
+                                            // The pane lives in another seat: switch there first.
+                                            Some(short)
+                                                if !seat
+                                                    .panes
+                                                    .iter()
+                                                    .any(|p| p.short() == short) =>
+                                            {
+                                                pending_seat_op = Some(seats::SeatOp::Goto(short));
+                                            }
+                                            Some(short) => {
+                                                reveal_sidebar = true;
+                                                chrome_selection = None;
+                                                (seat.selected, seat.focused) = select_row(
+                                                    &short,
+                                                    &rows,
+                                                    seat.selected,
+                                                    seat.focused,
+                                                );
+                                                // From the tree the pane opens as a chat, not as the dashboard.
+                                                tree_view.open_chat();
+                                            }
+                                            None => {}
                                         }
                                     }
                                     InputVerdict::Dash(DashAction::ShowJevErrors) => {
@@ -2578,9 +2551,9 @@ fn run_dashboard_inner(
                                         };
                                         let ctx = selected_action_context(
                                             &rows,
-                                            selected,
-                                            &panes,
-                                            &retained_ended,
+                                            seat.selected,
+                                            &seat.panes,
+                                            &seat.retained_ended,
                                             chrome_selection == Some(Hit::SidebarSummary),
                                         );
                                         overlay =
@@ -2593,7 +2566,7 @@ fn run_dashboard_inner(
                             input_errors = 0;
                             // Store the new terminal size for zoom and later fallback sizing.
                             sidebar_cols =
-                                effective_sidebar_cols(cfg, cols, sidebar_forced_visible);
+                                effective_sidebar_cols(launch_cfg, cols, sidebar_forced_visible);
                             apply_terminal_resize(
                                 cols,
                                 term_h.saturating_sub(
@@ -2607,7 +2580,7 @@ fn run_dashboard_inner(
                                 &mut term_cols,
                                 &mut term_rows,
                                 &mut full,
-                                &mut panes,
+                                &mut seat.panes,
                                 &mut errors,
                                 &mut selection,
                             );
@@ -2618,7 +2591,8 @@ fn run_dashboard_inner(
                         Ok(Event::Mouse(mouse)) => {
                             input_errors = 0;
                             // Map native overview clicks to the agent whose rendered row was hit (#490).
-                            if let Some(native) = panes.get_mut(focused).and_then(Pane::native_mut)
+                            if let Some(native) =
+                                seat.panes.get_mut(seat.focused).and_then(Pane::native_mut)
                             {
                                 match mouse.kind {
                                     MouseEventKind::Down(_) => {
@@ -2652,7 +2626,7 @@ fn run_dashboard_inner(
                                 _ => 0,
                             };
                             if delta != 0
-                                && let Some(pane) = panes.get_mut(focused)
+                                && let Some(pane) = seat.panes.get_mut(seat.focused)
                             {
                                 let alt = pane.alternate_screen();
                                 let wants_mouse = pane.wants_mouse();
@@ -2711,7 +2685,7 @@ fn run_dashboard_inner(
                                     zoomed || tree_view.in_chat(),
                                 );
                                 if main.contains(Position::new(mouse.column, mouse.row))
-                                    && let Some(pane) = panes.get_mut(focused)
+                                    && let Some(pane) = seat.panes.get_mut(seat.focused)
                                 {
                                     let (col, row) =
                                         pane_local_mouse(main, mouse.column, mouse.row);
@@ -2733,7 +2707,7 @@ fn run_dashboard_inner(
                                         sidebar_cols,
                                         zoomed || tree_view.in_chat(),
                                     );
-                                    if let Some(pane) = panes.get(focused)
+                                    if let Some(pane) = seat.panes.get(seat.focused)
                                         && press_starts_selection(main, mouse.column, mouse.row)
                                     {
                                         let (rows, cols) = pane.screen().size();
@@ -2773,7 +2747,7 @@ fn run_dashboard_inner(
                                         let pane_short =
                                             selection.as_ref().map(|s| s.pane_short.clone());
                                         if let Some(pane_short) = pane_short
-                                            && let Some(pane) = panes.get_mut(focused)
+                                            && let Some(pane) = seat.panes.get_mut(seat.focused)
                                             && pane.short() == pane_short
                                         {
                                             let before = pane.scrollback();
@@ -2801,8 +2775,9 @@ fn run_dashboard_inner(
                                             }
                                         }
                                     } else if let Some(pending) = pending_press.take() {
-                                        let matches_focus = panes
-                                            .get(focused)
+                                        let matches_focus = seat
+                                            .panes
+                                            .get(seat.focused)
                                             .is_some_and(|pane| pane.short() == pending.pane_short);
                                         if matches_focus
                                             && past_drag_threshold(
@@ -2812,7 +2787,7 @@ fn run_dashboard_inner(
                                                 mouse.row,
                                             )
                                         {
-                                            if let Some(pane) = panes.get(focused) {
+                                            if let Some(pane) = seat.panes.get(seat.focused) {
                                                 let (rows, cols) = pane.screen().size();
                                                 let end_cell = pane_local_cell(
                                                     main,
@@ -2843,7 +2818,7 @@ fn run_dashboard_inner(
                                 MouseEventKind::Up(MouseButton::Left) => {
                                     if let Some(pending) = pending_press.take() {
                                         // Replay an unmoved press and release to the same child as a click.
-                                        if let Some(pane) = panes.get_mut(focused)
+                                        if let Some(pane) = seat.panes.get_mut(seat.focused)
                                             && pane.short() == pending.pane_short
                                         {
                                             let main = effective_main(
@@ -2877,7 +2852,7 @@ fn run_dashboard_inner(
                                             }
                                         }
                                     } else if let Some(sel) = selection.take()
-                                        && let Some(pane) = panes.get(focused)
+                                        && let Some(pane) = seat.panes.get(seat.focused)
                                         && pane.short() == sel.pane_short
                                     {
                                         // Drop a selection if focus changed before its release, since the selected pane no longer owns the gesture.
@@ -2901,7 +2876,8 @@ fn run_dashboard_inner(
                         // Insert native bracketed paste as one composer operation, preserving multiline text (#490).
                         Ok(Event::Paste(text)) => {
                             input_errors = 0;
-                            if let Some(native) = panes.get_mut(focused).and_then(Pane::native_mut)
+                            if let Some(native) =
+                                seat.panes.get_mut(seat.focused).and_then(Pane::native_mut)
                             {
                                 native.handle_composer_action(
                                     native_pane::ComposerAction::InsertText(text),
@@ -2934,13 +2910,14 @@ fn run_dashboard_inner(
         if let Some(mouse) = pending_move.take() {
             let tree_facts = build_tree_facts(
                 &facts_cache,
+                &seat.short,
                 approvals_hub.as_ref(),
-                &panes,
-                focused,
+                &seat.panes,
+                seat.focused,
                 cfg,
                 &rows,
-                &retained_ended,
-                &kept_requests,
+                &seat.retained_ended,
+                &seat.kept_requests,
                 repo,
             );
             let before = tree_view.hover_signature();
@@ -2952,12 +2929,12 @@ fn run_dashboard_inner(
             }
             hover_changed = tree_view.hover_signature() != before;
         }
-        let want_hover = cfg.dash.mouse && tree_view.wants_hover(tick_term);
+        let want_hover = launch_cfg.dash.mouse && tree_view.wants_hover(tick_term);
         if want_hover != hover_on {
             hover_on = want_hover;
             let mut stdout = io::stdout();
             let _ = stdout
-                .write_all(term::dash_mouse_bytes(cfg.dash.mouse, hover_on))
+                .write_all(term::dash_mouse_bytes(launch_cfg.dash.mouse, hover_on))
                 .and_then(|()| stdout.flush());
         }
 
@@ -2968,16 +2945,9 @@ fn run_dashboard_inner(
                 "dashboard: the input stream stopped answering; quitting".to_string(),
             );
             // Return unanswered restore candidates to the next roster on exit.
-            on_quit(
-                &panes,
-                unoffered_candidates(&overlay, &restore_candidates),
-                &deferred_restore,
-                &requests_dir,
-                state,
-                repo,
-            );
-            render_shutting_down(&mut terminal, panes.len());
-            shutdown_all(&mut panes, cfg, &mut errors);
+            let pane_count = seats.iter().map(|s| s.panes.len()).sum();
+            seats::quit_all_seats(&mut seats, active, &overlay, state, &mut errors);
+            render_shutting_down(&mut terminal, pane_count);
             break 0;
         }
 
@@ -3001,7 +2971,8 @@ fn run_dashboard_inner(
                 .saturating_sub(approvals_strip_h + chat_top + chat_bottom),
         );
         // Compute sidebar width from this frame's terminal size.
-        let next_sidebar_cols = effective_sidebar_cols(cfg, term_size.0, sidebar_forced_visible);
+        let next_sidebar_cols =
+            effective_sidebar_cols(launch_cfg, term_size.0, sidebar_forced_visible);
         // Reconcile terminal size every frame because resize events may be coalesced or missed.
         if term_size != (term_cols, term_rows) || next_sidebar_cols != sidebar_cols {
             sidebar_cols = next_sidebar_cols;
@@ -3013,7 +2984,7 @@ fn run_dashboard_inner(
                 &mut term_cols,
                 &mut term_rows,
                 &mut full,
-                &mut panes,
+                &mut seat.panes,
                 &mut errors,
                 &mut selection,
             );
@@ -3029,11 +3000,11 @@ fn run_dashboard_inner(
 
         // Rebuild sidebar rows after input changes selection so its highlight is current.
         let rows = assemble_sidebar(
-            &build_pane_rows(&panes, &retained_ended),
+            &build_pane_rows(&seat.panes, &seat.retained_ended),
             &visible_registry,
             &facts_cache.disk.scores,
-            selected,
-            focused,
+            seat.selected,
+            seat.focused,
             std::process::id(),
             super::state::now_secs(),
         );
@@ -3053,18 +3024,18 @@ fn run_dashboard_inner(
             0
         };
         // Share one cached seat rollover state across footer and sidebar in this frame.
-        let seat_headroom_for_current = seat_headroom_for_current(
-            seat_headroom_pct.as_ref(),
-            facts_cache.disk.seat_full.as_ref(),
-        );
+        let owner_facts = facts_cache.owner_facts(&seat.short);
+        let seat_full = owner_facts.and_then(|o| o.seat_full.as_ref());
+        let seat_headroom_for_current =
+            seat_headroom_for_current(seat.seat_headroom_pct.as_ref(), seat_full);
         let rollover_state_now = rollover_state(
             cfg,
-            facts_cache.disk.seat_full.as_ref(),
-            facts_cache.disk.rollover_record.as_ref(),
+            seat_full,
+            owner_facts.and_then(|o| o.rollover_record.as_ref()),
             seat_headroom_for_current,
         );
         if let Some(state) = &rollover_state_now
-            && let Some(seat) = facts_cache.disk.seat_full.as_ref()
+            && let Some(seat) = seat_full
             && let Some(row) = rows.iter_mut().find(|r| r.short == seat.short)
         {
             row.rollover_badge = rollover_badge_of(state);
@@ -3117,21 +3088,22 @@ fn run_dashboard_inner(
         facts.approvals = approvals_hub
             .as_ref()
             .map_or(0, super::approvals::Hub::count);
+        facts.seats = seat_chips;
         // Build the focused pane's footer from this tick's cached sidebar row (#209).
         facts.tip = first_run_tip.then(|| ui::FIRST_RUN_TIP.as_str());
         facts.hints.alive = rows
-            .get(selected)
+            .get(seat.selected)
             .is_some_and(|r| r.state != ui::RowState::Dead);
         // Choose action hints from the selected row's actual glyph and availability (#354).
         facts.hints.needs_action =
-            rows.get(selected).map(ui::glyph_for) == Some(ui::Glyph::NeedsAction);
+            rows.get(seat.selected).map(ui::glyph_for) == Some(ui::Glyph::NeedsAction);
         facts.hints.ended = rows
-            .get(selected)
+            .get(seat.selected)
             .is_some_and(|r| r.state == ui::RowState::Dead);
         // Draw restore only when the row retains a relaunchable request (#354).
         facts.hints.restorable = facts.hints.ended
-            && rows.get(selected).is_some_and(|r| {
-                retained_ended
+            && rows.get(seat.selected).is_some_and(|r| {
+                seat.retained_ended
                     .iter()
                     .any(|e| e.short == r.short && e.request.is_some())
             });
@@ -3145,15 +3117,16 @@ fn run_dashboard_inner(
         let focused_stalled =
             focused_row.is_some_and(|row| facts_cache.disk.stalled.contains(&row.short));
         // Show rollover distance only while the orchestrator seat is focused.
-        let footer_rollover = panes
-            .get(focused)
+        let footer_rollover = seat
+            .panes
+            .get(seat.focused)
             .filter(|p| p.role() == prompt::PromptRole::Orchestrator)
             .and(rollover_state_now.as_ref())
             .map(rollover_footer_fact_of);
         let footer_facts = assemble_footer_facts(
             focused_row,
             focused_mail,
-            facts_cache.disk.workflow.as_ref(),
+            owner_facts.and_then(|o| o.workflow.as_ref()),
             last_exited.as_ref().map(|info| {
                 (
                     info.harness.as_str(),
@@ -3173,14 +3146,14 @@ fn run_dashboard_inner(
         // Repin sidebar viewport to selection only when keyboard navigation moves it; wheel scrolling is independent (#354).
         if reveal_sidebar
             && chrome_selection.is_none()
-            && let Some(group) = rows.get(selected).and_then(|row| row.group.as_ref())
+            && let Some(group) = rows.get(seat.selected).and_then(|row| row.group.as_ref())
         {
-            collapsed_groups.remove(&group.id);
+            seat.collapsed_groups.remove(&group.id);
         }
         let mut view = ui::RosterView {
-            collapsed: &collapsed_groups,
+            collapsed: &seat.collapsed_groups,
             chrome_selection: chrome_selection.as_ref(),
-            offset: sidebar_offset,
+            offset: seat.sidebar_offset,
             tick: render_tick,
             bands,
         };
@@ -3190,7 +3163,7 @@ fn run_dashboard_inner(
         let reveal_index = reveal_sidebar
             .then(|| {
                 chrome_selection.clone().or_else(|| {
-                    rows.get(selected)
+                    rows.get(seat.selected)
                         .map(|row| Hit::SidebarRow(row.short.clone()))
                 })
             })
@@ -3202,12 +3175,12 @@ fn run_dashboard_inner(
         let next_offset = ui::reveal_offset(
             roster.row_ids.len(),
             capacity,
-            reveal_index.unwrap_or(sidebar_offset),
-            sidebar_offset,
+            reveal_index.unwrap_or(seat.sidebar_offset),
+            seat.sidebar_offset,
         );
-        if next_offset != sidebar_offset {
-            sidebar_offset = next_offset;
-            view.offset = sidebar_offset;
+        if next_offset != seat.sidebar_offset {
+            seat.sidebar_offset = next_offset;
+            view.offset = seat.sidebar_offset;
             roster = ui::roster_frame(layout.sidebar, &rows, &view);
         }
         // Click affordance follow-up: mutated once more below, after the JEV
@@ -3227,7 +3200,10 @@ fn run_dashboard_inner(
         // Captured in the same breath as `next_snapshot` itself, from the
         // same `&overlay` it was built from -- see `overlay_route_is_current`.
         let next_snapshot_overlay_ident = overlay_identity(&overlay);
-        let focus_cwd = panes.get(focused).map(|p| p.cwd().display().to_string());
+        let focus_cwd = seat
+            .panes
+            .get(seat.focused)
+            .map(|p| p.cwd().display().to_string());
         // Dash refresh PR2: drop the toast once it has fully faded (5s) --
         // harmless to keep, but there is no reason to.
         if toast
@@ -3368,13 +3344,14 @@ fn run_dashboard_inner(
         let tree_facts = tree_view.is_visible().then(|| {
             build_tree_facts(
                 &facts_cache,
+                &seat.short,
                 approvals_hub.as_ref(),
-                &panes,
-                focused,
+                &seat.panes,
+                seat.focused,
                 cfg,
                 &rows,
-                &retained_ended,
-                &kept_requests,
+                &seat.retained_ended,
+                &seat.kept_requests,
                 repo,
             )
         });
@@ -3502,8 +3479,9 @@ fn run_dashboard_inner(
                         );
                     }
                 }
-                if let Some(pane) = panes
-                    .get(focused)
+                if let Some(pane) = seat
+                    .panes
+                    .get(seat.focused)
                     .filter(|_| tree_facts.is_none() || tree_view.in_chat())
                 {
                     // A selection only ever names the pane it started on
@@ -3577,15 +3555,16 @@ fn run_dashboard_inner(
         } else if draw.is_some() {
             if native_approval_rendered
                 && matches!(overlay, ui::Overlay::None)
-                && let Some(native) = panes.get_mut(focused).and_then(Pane::native_mut)
+                && let Some(native) = seat.panes.get_mut(seat.focused).and_then(Pane::native_mut)
             {
                 native.ux_mut().mark_approval_visible();
             }
             frame_snapshot = next_snapshot;
             frame_snapshot_overlay_ident = next_snapshot_overlay_ident;
             // Acknowledge unread output only after a completed frame visibly showed the focused pane without an overlay (#354).
-            let focused_pane = panes
-                .get(focused)
+            let focused_pane = seat
+                .panes
+                .get(seat.focused)
                 .map(|pane| (pane.short(), pane.scrollback()));
             done_unread_ack.observe(ack_candidate(
                 !matches!(overlay, ui::Overlay::None)
@@ -3596,6 +3575,14 @@ fn run_dashboard_inner(
         }
     };
 
+    seats::cancel_pending_intakes(
+        &mut pending_seats,
+        &mut intake_reply,
+        &mut overlay,
+        state,
+        seats::INTAKE_EXIT_WAIT,
+        &mut errors,
+    );
     teardown_terminal(keyboard_enhancement_pushed);
     restore_panic_hook(&previous_panic_hook);
     // Print teardown messages after leaving the alternate screen so they remain in shell scrollback.
@@ -3613,6 +3600,7 @@ fn run_dashboard_inner(
 #[allow(clippy::too_many_arguments)]
 fn build_tree_facts<'a>(
     facts_cache: &'a FactsCache,
+    owner_key: &str,
     approvals_hub: Option<&super::approvals::Hub>,
     panes: &[Pane],
     focused: usize,
@@ -3622,7 +3610,8 @@ fn build_tree_facts<'a>(
     kept: &HashMap<String, (spawnreq::SpawnRequest, Option<String>)>,
     repo: &Path,
 ) -> tree_view::TreeFacts<'a> {
-    let seat = facts_cache.disk.seat_full.as_ref();
+    let owner = facts_cache.owner_facts(owner_key);
+    let seat = owner.and_then(|o| o.seat_full.as_ref());
     let pane_shorts: Vec<String> = panes.iter().map(|p| p.short().to_string()).collect();
     let attention_since = |short: &str| {
         facts_cache
@@ -3735,7 +3724,7 @@ fn build_tree_facts<'a>(
                 .map(|(score, _)| *score)
         }),
         jev: facts_cache.disk.jev.as_ref(),
-        workflow: facts_cache.disk.workflow.as_ref(),
+        workflow: owner.and_then(|o| o.workflow.as_ref()),
         approvals: approvals_hub.map_or(0, super::approvals::Hub::count),
         approvals_inbox: approvals_hub.is_some(),
         approval_shorts: approvals_hub.map_or_else(Vec::new, |hub| {
@@ -3974,6 +3963,53 @@ fn abort_setup(panes: &mut [Pane], cfg: &CtxConfig, requests_dir: &Path) {
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Draw shutdown progress best-effort before pane teardown.
+/// One tick with no seat open and a seat still opening: draws the wait (and the intake dialog, if
+/// the opening seat asked one) and takes the keys that answer or cancel it.
+fn wait_for_pending_seat(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    overlay: &mut ui::Overlay,
+    intake_reply: &mut Option<mpsc::Sender<super::chat::intake::IntakeAnswer>>,
+    pending: &mut Vec<seats::PendingSeat>,
+    tick: usize,
+    state: &StateDir,
+    errors: &mut ErrorLog,
+) {
+    let waiting_on = pending
+        .first()
+        .map(|seat| seat.repo.display().to_string())
+        .unwrap_or_default();
+    let message = format!("opening a seat in {waiting_on}\u{2026} (esc cancels)");
+    let _ = terminal.draw(|f| {
+        let area = f.area();
+        ui::render_center_message(f, area, &message);
+        ui::render_overlay(f, area, overlay, tick);
+    });
+    if !event::poll(Duration::from_millis(50)).unwrap_or(false) {
+        return;
+    }
+    let Ok(Event::Key(key)) = event::read() else {
+        return;
+    };
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+    if matches!(overlay, ui::Overlay::SeatIntake(_)) {
+        seats::drive_intake_dialog(overlay, intake_reply, key);
+        return;
+    }
+    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+    if key.code == KeyCode::Esc || ctrl_c {
+        seats::cancel_pending_intakes(
+            pending,
+            intake_reply,
+            overlay,
+            state,
+            seats::INTAKE_EXIT_WAIT,
+            errors,
+        );
+    }
+}
+
 fn render_shutting_down(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, pane_count: usize) {
     let msg = format!("shutting down {pane_count} pane(s)\u{2026}");
     let _ = terminal.draw(|f| {
@@ -3985,22 +4021,40 @@ fn render_shutting_down(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, p
 /// Ask every pane to quit before waiting on one shared grace window;
 /// serial per-pane waits could hold the alternate screen for N timeouts.
 fn shutdown_all(panes: &mut [Pane], cfg: &CtxConfig, errors: &mut ErrorLog) {
-    for pane in panes.iter_mut() {
-        let quit_sequence = adapters::select(Some(pane.agent()), &[], cfg)
-            .map(|adapter| adapter.quit_sequence())
-            .unwrap_or("");
-        pane.request_quit(quit_sequence);
+    shutdown_groups(&mut [(panes, cfg)], SHUTDOWN_GRACE, errors);
+}
+
+/// [`shutdown_all`] over several groups of panes (one per seat, each with its own config): every
+/// pane is asked to quit first, then ONE `grace` window covers all of them, then stragglers are forced.
+fn shutdown_groups(
+    groups: &mut [(&mut [Pane], &CtxConfig)],
+    grace: Duration,
+    errors: &mut ErrorLog,
+) {
+    for (panes, cfg) in groups.iter_mut() {
+        for pane in panes.iter_mut() {
+            let quit_sequence = adapters::select(Some(pane.agent()), &[], cfg)
+                .map(|adapter| adapter.quit_sequence())
+                .unwrap_or("");
+            pane.request_quit(quit_sequence);
+        }
     }
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        if panes.iter_mut().all(|pane| pane.try_exited()) {
+        let mut all_exited = true;
+        for (panes, _) in groups.iter_mut() {
+            all_exited &= panes.iter_mut().all(|pane| pane.try_exited());
+        }
+        if all_exited {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    for pane in panes.iter_mut() {
-        if let Err(e) = pane.finish_shutdown() {
-            push_error(errors, format!("shutdown {}: {e}", pane.short()));
+    for (panes, _) in groups.iter_mut() {
+        for pane in panes.iter_mut() {
+            if let Err(e) = pane.finish_shutdown() {
+                push_error(errors, format!("shutdown {}: {e}", pane.short()));
+            }
         }
     }
 }
@@ -4056,10 +4110,17 @@ mod tests {
         }
     }
 
+    pub(super) fn seat_facts<'a>(cfg: &'a CtxConfig, owner: FactsOwner<'a>) -> SeatFacts<'a> {
+        SeatFacts {
+            owner,
+            cfg,
+            panes: &[],
+        }
+    }
+
     pub(super) fn owner(repo: &Path) -> FactsOwner<'_> {
         FactsOwner {
             repo,
-            agent_name: "claude",
             session_short: "sess0000",
         }
     }
@@ -4077,12 +4138,14 @@ mod tests {
         Some(collect_facts_snapshot(
             &FactsInputs {
                 state: state.clone(),
-                repo: repo.to_path_buf(),
-                agent_name: owner.agent_name.to_string(),
-                session_short: owner.session_short.to_string(),
-                mail_enabled: cfg.mail.enabled,
                 cfg: cfg.clone(),
             },
+            &[OwnerInputs {
+                short: owner.session_short.to_string(),
+                repo: repo.to_path_buf(),
+                agent_name: "claude".to_string(),
+                mail_enabled: cfg.mail.enabled,
+            }],
             &[],
         ))
     }

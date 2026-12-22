@@ -3,7 +3,7 @@
 //! orchestrator role receives cross-harness delegation guidance.
 
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::adapters::{self, AgentAdapter, DefaultOrigin};
 use super::chrome::{self, BannerFacts, ChromeCaps, HarnessRule};
@@ -22,7 +22,7 @@ use super::term;
 use super::wrap::{self, WrapArgs};
 use super::{CtxResult, handoff, resume};
 
-mod intake;
+pub(crate) mod intake;
 
 #[derive(Debug, clap::Args)]
 pub struct ChatArgs {
@@ -467,6 +467,21 @@ fn start_proxy_workflow(
     }
 }
 
+/// A seat launch that will never open still owns what its intake started: its workflow and its
+/// saved proxy profile.
+pub(crate) fn abandon_dash_seat(
+    workflow_id: Option<&str>,
+    repo: &Path,
+    session: &str,
+    state: &StateDir,
+    announce: impl FnMut(String),
+) {
+    let _ = close_proxy_workflow_on_failure(workflow_id, state, repo, announce, || {
+        CtxResult::<()>::Err("the seat did not open".to_string().into())
+    });
+    proxy::store::remove(state.root(), session);
+}
+
 /// Close started workflows only on final launch failure; runtime-attempt failures must leave them live for fallback.
 fn close_proxy_workflow_on_failure<T>(
     started_id: Option<&str>,
@@ -518,6 +533,7 @@ fn run_dash_branch(
             simple,
             proxy_layer,
             task,
+            None,
         )?;
         // Mark proxy-decided panes so downstream first-prompt handling sees the decision (#753).
         let proxied = |key: &str| {
@@ -988,22 +1004,43 @@ pub fn run_with<W: Write, E: Write>(
     )
 }
 
+/// The model disclosure event a repo-settable `chat.model` owes the operator.
+fn model_choice_event(cfg: &CtxConfig) -> Option<super::announce::Event> {
+    cfg.chat
+        .model
+        .clone()
+        .map(|model| super::announce::Event::ChatModel { model })
+}
+
+/// The disclosure event for an installation-based provider fallback or a routed seat; other rules say nothing.
+fn harness_choice_event(chosen: &str, rule: &HarnessRule) -> Option<super::announce::Event> {
+    match rule {
+        HarnessRule::FirstInstalledReady { not_found } => {
+            Some(super::announce::Event::HarnessAutoSelected {
+                chosen: chosen.to_string(),
+                not_found: not_found.to_string(),
+            })
+        }
+        HarnessRule::Routed { model, reason } => Some(super::announce::Event::HarnessRouted {
+            chosen: chosen.to_string(),
+            model: model.clone(),
+            reason: reason.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// Repo-settable models require disclosure through repo-unsilenceable events; a hideable banner is insufficient.
 /// Honor operator quiet separately because config was loaded before the flag's env fold.
 fn announce_model_choice<E: Write>(stderr: &mut E, cfg: &CtxConfig, quiet: bool) {
-    let Some(model) = &cfg.chat.model else {
+    let Some(event) = model_choice_event(cfg) else {
         return;
     };
     super::announce::Announcer::new(
         cfg.chrome.events && !quiet,
         console::colors_enabled_stderr(),
     )
-    .emit_to(
-        stderr,
-        &super::announce::Event::ChatModel {
-            model: model.clone(),
-        },
-    );
+    .emit_to(stderr, &event);
 }
 
 /// Disclose installation-based provider fallback through repo-unsilenceable events, with operator quiet still honored (#690).
@@ -1014,25 +1051,264 @@ fn announce_harness_choice<E: Write>(
     chosen: &str,
     rule: &HarnessRule,
 ) {
-    let event = match rule {
-        HarnessRule::FirstInstalledReady { not_found } => {
-            super::announce::Event::HarnessAutoSelected {
-                chosen: chosen.to_string(),
-                not_found: not_found.to_string(),
-            }
-        }
-        HarnessRule::Routed { model, reason } => super::announce::Event::HarnessRouted {
-            chosen: chosen.to_string(),
-            model: model.clone(),
-            reason: reason.clone(),
-        },
-        _ => return,
+    let Some(event) = harness_choice_event(chosen, rule) else {
+        return;
     };
     super::announce::Announcer::new(
         cfg.chrome.events && !quiet,
         console::colors_enabled_stderr(),
     )
     .emit_to(stderr, &event);
+}
+
+/// A seat opened inside the running dashboard: its repo's own config, and the orchestrator pane to spawn there.
+pub(crate) struct DashSeatLaunch {
+    pub(crate) cfg: CtxConfig,
+    pub(crate) repo: PathBuf,
+    pub(crate) spec: PaneSpec,
+    /// The intake started a workflow for this seat; the pane's registry record binds to it.
+    pub(crate) workflow_id: Option<String>,
+    /// A proxy decision shaped this launch, so hook intake must not decide again (#753).
+    pub(crate) proxy_decided: bool,
+}
+
+/// The sizing step of the intake: a decision for `request`, or the one-line reason the proxy is inactive.
+type Sizer<'a> = &'a dyn Fn(&CtxConfig, &str) -> Result<SizedRequest, String>;
+
+/// A sized request: the decision and the harnesses a "different model" choice may offer.
+type SizedRequest = (ProxyDecision, Vec<String>);
+
+/// Puts a question to the operator and returns the answer. A dashboard backs it with a dialog.
+type Asker<'a> = &'a mut dyn FnMut(intake::IntakeQuestion) -> intake::IntakeAnswer;
+
+/// The error a seat's intake ends with when the operator cancels one of its dialogs.
+pub(crate) const SEAT_CANCELLED: &str = "cancelled";
+
+/// Prefix of the error a seat's intake ends with when the operator picks "Edit the task"; the
+/// rest of the error is the request to edit.
+pub(crate) const SEAT_EDIT_TASK: &str = "edit the task: ";
+
+/// Prepares an orchestrator pane for `repo` while a dashboard owns the terminal. It blocks (the
+/// intake's Jev call may take seconds), so the dashboard runs it on a worker thread. Every line
+/// the launch would print goes to `announce`, since stderr would corrupt the alternate screen.
+pub(crate) fn prepare_dash_seat(
+    repo: &Path,
+    env: EnvLookup<'_>,
+    state: &StateDir,
+    agent: Option<&str>,
+    task: Option<&str>,
+    announce: &mut dyn FnMut(String),
+    ask: Asker<'_>,
+) -> CtxResult<DashSeatLaunch> {
+    prepare_dash_seat_with(
+        repo,
+        env,
+        state,
+        agent,
+        task,
+        announce,
+        &adapters::liveness_probe,
+        &|cfg, request| {
+            proxy::activation(cfg)?;
+            Ok((
+                proxy::decide(cfg, state.root(), repo, request, false),
+                proxy::decision::ready_harness_names(cfg, repo),
+            ))
+        },
+        ask,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_dash_seat_with(
+    repo: &Path,
+    env: EnvLookup<'_>,
+    state: &StateDir,
+    agent: Option<&str>,
+    task: Option<&str>,
+    announce: &mut dyn FnMut(String),
+    present: &dyn Fn(&str, &str) -> adapters::Liveness,
+    size: Sizer<'_>,
+    ask: Asker<'_>,
+) -> CtxResult<DashSeatLaunch> {
+    let mut cfg = CtxConfig::load_for_launch(repo, env)?;
+    let native = runtime_kind::resolve(runtime_kind::CONFIGURED, &cfg.runtime, "orchestrator")
+        .is_ok_and(|choice| choice.kind == RuntimeKind::Native);
+    if native {
+        return Err(format!(
+            "{} is configured for the native runtime; open it from a terminal with `zirv ctx chat`",
+            repo.display()
+        )
+        .into());
+    }
+    let announcer = super::announce::Announcer::new(cfg.chrome.events, false);
+    let advise = |announce: &mut dyn FnMut(String), text: String| {
+        announce(announcer.render(&super::announce::Event::ProxyAdvisory { text }));
+    };
+    // Known before intake so its Jev call is attributed to the session this seat will use, on
+    // this intake thread only: other seats sizing at the same time keep their own.
+    let session = SessionId::new_v4();
+    let sized_as_this_seat = |cfg: &CtxConfig, request: &str| {
+        super::jev::with_session(session.as_str(), || size(cfg, request))
+    };
+    let intake = dash_seat_intake(&cfg, repo, task, &sized_as_this_seat, ask)?;
+    let mut requested_agent = agent.map(str::to_string);
+    match &intake {
+        ProxyIntakeOutcome::Inactive {
+            advisory: Some(reason),
+            ..
+        } => advise(announce, reason.clone()),
+        ProxyIntakeOutcome::Decided { decision, .. } => {
+            requested_agent = Some(apply_proxy_decision(&mut cfg, decision));
+        }
+        ProxyIntakeOutcome::Inactive { advisory: None, .. } | ProxyIntakeOutcome::Refuse { .. } => {
+        }
+    }
+    let (adapter, rule) =
+        resolve_adapter_with_presence(&cfg, requested_agent.as_deref(), &[], present)?;
+    // A routed seat's model rides `chat.model` from here on, so extras and disclosures agree.
+    if let HarnessRule::Routed { model, .. } = &rule {
+        cfg.chat.model = Some(model.clone());
+    }
+    let request = match &intake {
+        ProxyIntakeOutcome::Decided { request, .. } => Some(request.clone()),
+        _ => task.map(str::to_string),
+    };
+    let started_workflow_id =
+        start_proxy_workflow(&intake, state, repo, |text| advise(announce, text));
+    if let ProxyIntakeOutcome::Decided { decision, .. } = &intake {
+        announce(intake::summary_line(
+            decision,
+            started_workflow_id.as_deref(),
+        ));
+    }
+    let proxy_layer = proxy_layer_text(&intake, started_workflow_id.as_deref());
+    save_proxy_profile(
+        &intake,
+        &cfg,
+        state,
+        session.as_str(),
+        started_workflow_id.as_deref(),
+    );
+    let seat_role = proxy_prompt_role(&intake);
+    let initial_prompt = orchestrator_initial_prompt(
+        adapter.as_ref(),
+        request.clone(),
+        &cfg,
+        crate::utils::home_dir().ok().as_deref(),
+        repo,
+        false,
+        state,
+        proxy_layer.as_deref(),
+        seat_role,
+    );
+    let extra = extra_with_model(&cfg, adapter.as_ref(), &[]);
+    let mut launch = build_launch(adapter.as_ref(), initial_prompt.as_deref(), &extra);
+    launch.role = seat_role;
+    // A routed model is disclosed by the routing line, not as if the config had named it.
+    let events = [
+        model_choice_event(&cfg).filter(|_| !matches!(rule, HarnessRule::Routed { .. })),
+        harness_choice_event(adapter.name(), &rule),
+    ];
+    for event in events.iter().flatten().filter(|_| announcer.enabled) {
+        announce(announcer.render(event));
+    }
+    let proxy_decided = proxy_layer.is_some();
+    let spec = match dash_orchestrator_pane_with_task(
+        adapter.as_ref(),
+        launch,
+        &cfg,
+        state,
+        repo,
+        session.as_str(),
+        false,
+        proxy_layer.as_deref(),
+        request.as_deref(),
+        Some(&mut *announce),
+    ) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return close_proxy_workflow_on_failure(
+                started_workflow_id.as_deref(),
+                state,
+                repo,
+                |text| advise(announce, text),
+                || Err(error),
+            );
+        }
+    };
+    Ok(DashSeatLaunch {
+        cfg,
+        repo: repo.to_path_buf(),
+        spec,
+        workflow_id: started_workflow_id,
+        proxy_decided,
+    })
+}
+
+/// The pre-dashboard intake with its dialogs asked through `ask` instead of a terminal. The task
+/// already came from the new-seat dialog, so there is no prompt step. A decision that needs a
+/// clarifying answer asks it (`intake.rs:119`'s check, answered like `run_clarify`) and re-sizes
+/// with the answer; the plan card is then asked like `run_plan`. Both questions are asked here and
+/// nowhere else, and a cancel ends the intake before anything (a workflow, a pane) has started.
+fn dash_seat_intake(
+    cfg: &CtxConfig,
+    repo: &Path,
+    task: Option<&str>,
+    size: Sizer<'_>,
+    ask: Asker<'_>,
+) -> CtxResult<ProxyIntakeOutcome> {
+    let Some(request) = task.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(ProxyIntakeOutcome::Inactive {
+            advisory: None,
+            request: None,
+        });
+    };
+    let mut request = request.to_string();
+    let inactive = |reason: String, request: String| {
+        Ok(ProxyIntakeOutcome::Inactive {
+            advisory: cfg.proxy.enabled.then_some(reason),
+            request: Some(request),
+        })
+    };
+    let (mut decision, mut ready_harnesses) = match size(cfg, &request) {
+        Ok(sized) => sized,
+        Err(reason) => return inactive(reason, request),
+    };
+    if decision.needs_clarification >= proxy::CLARIFY_THRESHOLD
+        && decision.needs_clarification_decisive
+    {
+        let question = intake::IntakeQuestion::Clarify {
+            question: intake::clarify_question(&decision).to_string(),
+        };
+        match ask(question) {
+            intake::IntakeAnswer::Skip => {}
+            intake::IntakeAnswer::Answer(addition) => {
+                request = intake::combine_answer(&request, &addition);
+                match size(cfg, &request) {
+                    Ok(sized) => (decision, ready_harnesses) = sized,
+                    Err(reason) => return inactive(reason, request),
+                }
+            }
+            _ => return Err(SEAT_CANCELLED.to_string().into()),
+        }
+    }
+    let card = intake::build_plan_card(cfg, repo, &decision, &ready_harnesses);
+    let question = intake::IntakeQuestion::Plan {
+        fallback: intake::fallback_notice(cfg, &decision),
+        card: card.clone(),
+    };
+    let intake::IntakeAnswer::Choice { choice, model } = ask(question) else {
+        return Err(SEAT_CANCELLED.to_string().into());
+    };
+    let seat = model.and_then(|index| card.model_choices.get(index));
+    match intake::plan_outcome(decision, choice, &request, seat) {
+        intake::PlanResult::Confirm(decision) => {
+            Ok(ProxyIntakeOutcome::Decided { decision, request })
+        }
+        intake::PlanResult::EditTask(request) => Err(format!("{SEAT_EDIT_TASK}{request}").into()),
+        intake::PlanResult::Abandon => Err(SEAT_CANCELLED.to_string().into()),
+    }
 }
 
 /// Match wrap's order: compile, merge explicit prompt, inject, then log (#44).
@@ -1058,9 +1334,11 @@ pub(crate) fn dash_orchestrator_pane(
         simple,
         proxy_layer,
         None,
+        None,
     )
 }
 
+/// `announce`, when given, receives each event line instead of stderr, which would corrupt a running dashboard's alternate screen.
 #[allow(clippy::too_many_arguments)]
 fn dash_orchestrator_pane_with_task(
     adapter: &dyn AgentAdapter,
@@ -1072,6 +1350,7 @@ fn dash_orchestrator_pane_with_task(
     simple: bool,
     proxy_layer: Option<&str>,
     task: Option<&str>,
+    mut announce: Option<&mut dyn FnMut(String)>,
 ) -> CtxResult<PaneSpec> {
     // Compile context and its policy report together (#44).
     let home = crate::utils::home_dir().ok();
@@ -1145,9 +1424,16 @@ fn dash_orchestrator_pane_with_task(
         state,
     );
     // Announce policy degradation on the same operator-controlled channel as other launches.
-    let announcer =
-        super::announce::Announcer::new(cfg.chrome.events, console::colors_enabled_stderr());
-    announcer.emit(&super::announce::Event::SandboxPosture {
+    let announcer = super::announce::Announcer::new(
+        cfg.chrome.events,
+        announce.is_none() && console::colors_enabled_stderr(),
+    );
+    let mut say = |event: &super::announce::Event| match announce.as_mut() {
+        Some(sink) if announcer.enabled => sink(announcer.render(event)),
+        Some(_) => {}
+        None => announcer.emit(event),
+    };
+    say(&super::announce::Event::SandboxPosture {
         detail: if sandbox_extra.is_empty() {
             "not applied (operator flags or [sandbox] enabled = false)".to_string()
         } else {
@@ -1158,7 +1444,7 @@ fn dash_orchestrator_pane_with_task(
     if let Ok(home) = crate::utils::home_dir() {
         let _ = super::hook_integrity::heal_outdated(state, &home);
         if let Some(summary) = super::hook_integrity::drift_warning_if_due(state, &home) {
-            announcer.emit(&super::announce::Event::HookIntegrity { summary });
+            say(&super::announce::Event::HookIntegrity { summary });
         }
     }
     argv.extend(sandbox_extra);
@@ -1248,6 +1534,7 @@ mod tests {
     use crate::commands::ctx::state::StateDir;
     use crate::commands::workflow::classify::{Complexity, Intent, RiskBand};
     use crate::commands::workflow::profile::{ExecutionMode, ValidationProfile};
+    use crossterm::event::{KeyCode, KeyModifiers};
     use std::collections::BTreeMap;
 
     fn handoff() -> Handoff {
@@ -1704,6 +1991,7 @@ mod tests {
                 false,
                 None,
                 Some(task),
+                None,
             )
             .expect("pane");
             handle.join().expect("Jev fixture");
@@ -1753,6 +2041,7 @@ mod tests {
             false,
             None,
             Some(task),
+            None,
         )
         .expect("baseline pane")
         .argv
@@ -1783,6 +2072,7 @@ mod tests {
             false,
             None,
             Some(explicit_task),
+            None,
         )
         .expect("explicit pane")
         .argv
@@ -1790,6 +2080,401 @@ mod tests {
         unsafe { std::env::remove_var(credential_env) };
         assert!(explicit.contains(&descriptions[0].1));
         assert!(!explicit_state.root().join("jev-decisions.jsonl").exists());
+    }
+
+    /// A seat opened from inside a running dashboard builds its orchestrator from the TARGET
+    /// repo's own config and reports every launch line to the sink instead of stderr; the task
+    /// becomes the first prompt because the pre-dashboard proxy intake cannot run there.
+    #[test]
+    fn prepare_dash_seat_builds_an_orchestrator_spec_for_another_repo_and_announces_into_the_sink()
+    {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(other.join(".zirv")).expect("mkdir");
+        std::fs::write(other.join(".zirv/ctx.toml"), "[chat]\nmodel = \"opus\"\n").expect("write");
+
+        let mut said: Vec<String> = Vec::new();
+        let launch = prepare_dash_seat_with(
+            &other,
+            &|_| None,
+            &state,
+            Some("claude"),
+            Some("map the billing module"),
+            &mut |line| said.push(line),
+            &adapters::everything_installed(),
+            &|_, _| Err("proxy: disabled; starting the orchestrator harness".to_string()),
+            &mut |_| panic!("no decision, so no question"),
+        )
+        .expect("a seat launch");
+
+        assert_eq!(launch.repo, other);
+        assert_eq!(launch.cfg.chat.model.as_deref(), Some("opus"));
+        assert_eq!(launch.spec.role, PromptRole::Orchestrator);
+        assert_eq!(launch.spec.agent_name, "claude");
+        let argv = launch.spec.argv.join(" ");
+        assert!(
+            argv.contains("opus"),
+            "the target repo's model is passed on: {argv}"
+        );
+        assert!(
+            argv.contains("map the billing module"),
+            "the task is the first prompt: {argv}"
+        );
+        assert!(
+            said.iter().any(|line| line.contains("opus")),
+            "the model disclosure goes to the sink: {said:?}"
+        );
+    }
+
+    /// A seat opened in the dashboard runs the same intake a terminal launch does: the sized
+    /// decision picks the harness and model, starts the workflow and layers the proxy prompt, and
+    /// every line it prints goes to the sink.
+    #[test]
+    fn a_new_seat_runs_the_intake_and_routes_its_output_to_the_sink() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(&other).expect("mkdir");
+
+        let mut said: Vec<String> = Vec::new();
+        let sized = std::cell::RefCell::new(Vec::new());
+        let launch = prepare_dash_seat_with(
+            &other,
+            &|_| None,
+            &state,
+            Some("codex"),
+            Some("fix the billing bug"),
+            &mut |line| said.push(line),
+            &adapters::everything_installed(),
+            &|_, request| {
+                sized.borrow_mut().push(request.to_string());
+                Ok((
+                    sample_decision(&other, "claude", "fable", Some("bugfix")),
+                    Vec::new(),
+                ))
+            },
+            &mut |question| {
+                assert!(matches!(question, intake::IntakeQuestion::Plan { .. }));
+                intake::IntakeAnswer::Choice {
+                    choice: intake::PlanChoice::Start,
+                    model: None,
+                }
+            },
+        )
+        .expect("a seat launch");
+        assert!(
+            state_files(&state) > 0,
+            "the started workflow left a record in the state dir"
+        );
+
+        assert_eq!(*sized.borrow(), vec!["fix the billing bug".to_string()]);
+        assert_eq!(
+            launch.spec.agent_name, "claude",
+            "the decision overrides the requested harness"
+        );
+        assert!(launch.proxy_decided);
+        let workflow = launch
+            .workflow_id
+            .expect("the decision started its workflow");
+        assert!(
+            said.iter().any(|line| line.contains(&workflow)),
+            "the receipt names the workflow and goes to the sink: {said:?}"
+        );
+        assert!(
+            launch.spec.argv.join(" ").contains("fix the billing bug"),
+            "the request is the first prompt"
+        );
+    }
+
+    /// Every file the state dir holds: a started workflow writes its record there.
+    fn state_files(state: &StateDir) -> usize {
+        fn count(dir: &Path) -> usize {
+            std::fs::read_dir(dir).map_or(0, |entries| {
+                entries
+                    .flatten()
+                    .map(|entry| {
+                        if entry.path().is_dir() {
+                            count(&entry.path())
+                        } else {
+                            1
+                        }
+                    })
+                    .sum()
+            })
+        }
+        count(state.root())
+    }
+
+    /// Answers each dialog the way an operator would, through the real dialog state: the keys
+    /// are typed into `IntakeDialog` for the first question of each kind.
+    fn operator<'a>(
+        clarify_keys: &'static [KeyCode],
+        plan_keys: &'static [KeyCode],
+        asked: &'a std::cell::RefCell<Vec<intake::IntakeQuestion>>,
+    ) -> impl FnMut(intake::IntakeQuestion) -> intake::IntakeAnswer + 'a {
+        move |question| {
+            asked.borrow_mut().push(question.clone());
+            let keys = match question {
+                intake::IntakeQuestion::Clarify { .. } => clarify_keys,
+                intake::IntakeQuestion::Plan { .. } => plan_keys,
+            };
+            let mut dialog = intake::IntakeDialog::new(&question);
+            for code in keys {
+                if let intake::DialogStep::Done(answer) = dialog.key(*code, KeyModifiers::NONE) {
+                    return answer;
+                }
+            }
+            panic!("the keys left the dialog open: {dialog:?}");
+        }
+    }
+
+    fn clarifying(other: &Path, request: &str) -> ProxyDecision {
+        let mut decision = sample_decision(other, "claude", "fable", None);
+        decision.needs_clarification = 0.9;
+        decision.needs_clarification_decisive = true;
+        decision.clarification_category = Some("target".to_string());
+        let _ = request;
+        decision
+    }
+
+    /// A decision that needs a clarifying answer shows the question in a dialog, re-sizes with
+    /// the answer and goes on to the plan card.
+    #[test]
+    fn a_seat_intake_asks_the_clarifying_question_in_a_dialog_and_continues_with_the_answer() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(&other).expect("mkdir");
+
+        let sized = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let launch = prepare_dash_seat_with(
+            &other,
+            &|_| None,
+            &state,
+            None,
+            Some("make it better"),
+            &mut |_| {},
+            &adapters::everything_installed(),
+            &|_, request| {
+                sized.borrow_mut().push(request.to_string());
+                let decision = if request == "make it better" {
+                    clarifying(&other, request)
+                } else {
+                    sample_decision(&other, "claude", "fable", Some("bugfix"))
+                };
+                Ok((decision, Vec::new()))
+            },
+            &mut operator(
+                &[KeyCode::Char('b'), KeyCode::Char('i'), KeyCode::Enter],
+                &[KeyCode::Enter],
+                &asked,
+            ),
+        )
+        .expect("a seat launch");
+
+        assert_eq!(
+            *sized.borrow(),
+            vec![
+                "make it better".to_string(),
+                "make it better\n\nbi".to_string()
+            ],
+            "the answer is appended and the request sized again"
+        );
+        let asked = asked.borrow();
+        assert!(
+            matches!(&asked[0], intake::IntakeQuestion::Clarify { question } if question.contains("Which part")),
+            "{asked:?}"
+        );
+        assert!(matches!(asked[1], intake::IntakeQuestion::Plan { .. }));
+        assert_eq!(asked.len(), 2);
+        assert!(
+            launch.spec.argv.join(" ").contains("make it better"),
+            "the combined request is the first prompt"
+        );
+        assert!(launch.workflow_id.is_some());
+    }
+
+    /// Esc on the clarifying question ends the intake before anything started: no seat, no
+    /// workflow left open.
+    #[test]
+    fn cancelling_the_clarify_dialog_opens_no_seat_and_closes_its_workflow() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(&other).expect("mkdir");
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let before = state_files(&state);
+        let error = prepare_dash_seat_with(
+            &other,
+            &|_| None,
+            &state,
+            None,
+            Some("make it better"),
+            &mut |_| {},
+            &adapters::everything_installed(),
+            &|_, request| Ok((clarifying(&other, request), Vec::new())),
+            &mut operator(&[KeyCode::Esc], &[], &asked),
+        )
+        .err()
+        .expect("cancelled");
+
+        assert!(error.to_string().starts_with(SEAT_CANCELLED), "{error}");
+        assert_eq!(asked.borrow().len(), 1, "no plan card after a cancel");
+        assert_eq!(
+            state_files(&state),
+            before,
+            "no workflow was started or left open"
+        );
+    }
+
+    /// Two seats sizing at once each see their own session, and neither leaves its session behind
+    /// for the rest of the process (or for the other seat).
+    #[test]
+    fn concurrent_seat_sizing_never_leaves_another_sessions_attribution() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let before = crate::commands::ctx::jev::session_and_principal().0;
+        let both_sizing = std::sync::Barrier::new(2);
+        let seen = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for name in ["one", "two"] {
+                let (dir, both_sizing, seen) = (tmp.path(), &both_sizing, &seen);
+                scope.spawn(move || {
+                    let state = StateDir::from_root(dir.join(format!("state-{name}")));
+                    let repo = dir.join(format!("repo-{name}"));
+                    std::fs::create_dir_all(&repo).expect("mkdir");
+                    prepare_dash_seat_with(
+                        &repo,
+                        &|_| None,
+                        &state,
+                        Some("claude"),
+                        Some("map the billing module"),
+                        &mut |_| {},
+                        &adapters::everything_installed(),
+                        &|_, _| {
+                            both_sizing.wait();
+                            seen.lock()
+                                .expect("lock")
+                                .push(crate::commands::ctx::jev::session_and_principal().0);
+                            both_sizing.wait();
+                            Err("proxy: disabled".to_string())
+                        },
+                        &mut |_| panic!("no decision, so no question"),
+                    )
+                    .expect("a seat launch");
+                });
+            }
+        });
+        let seen = seen.into_inner().expect("lock");
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1], "each seat sizes as itself: {seen:?}");
+        assert!(!seen.contains(&before), "and not as the process: {seen:?}");
+        assert_eq!(
+            crate::commands::ctx::jev::session_and_principal().0,
+            before,
+            "nothing is left behind"
+        );
+    }
+
+    /// "Edit the task" ends the intake with the request to edit, before anything started.
+    #[test]
+    fn edit_the_task_reopens_the_new_seat_dialog_prefilled() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(&other).expect("mkdir");
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let before = state_files(&state);
+        let error = prepare_dash_seat_with(
+            &other,
+            &|_| None,
+            &state,
+            Some("codex"),
+            Some("fix the billing bug"),
+            &mut |_| {},
+            &adapters::everything_installed(),
+            &|_, _| {
+                Ok((
+                    sample_decision(&other, "claude", "fable", Some("bugfix")),
+                    Vec::new(),
+                ))
+            },
+            // Tab, Tab: Start -> Start without a workflow -> Edit the task.
+            &mut operator(&[], &[KeyCode::Tab, KeyCode::Tab, KeyCode::Enter], &asked),
+        )
+        .err()
+        .expect("the intake ends");
+        assert_eq!(
+            error.to_string(),
+            format!("{SEAT_EDIT_TASK}fix the billing bug")
+        );
+        assert_eq!(state_files(&state), before, "nothing was started");
+    }
+
+    /// The plan card is shown with Start as the default; Enter confirms and the seat starts.
+    #[test]
+    fn a_seat_intake_shows_the_plan_card_and_starts_on_confirm() {
+        let tmp = crate::commands::ctx::testenv::repo();
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&tmp.path().join("home"));
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(&other).expect("mkdir");
+
+        let run = |plan_keys: &'static [KeyCode]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let result = prepare_dash_seat_with(
+                &other,
+                &|_| None,
+                &state,
+                None,
+                Some("fix the billing bug"),
+                &mut |_| {},
+                &adapters::everything_installed(),
+                &|_, _| {
+                    Ok((
+                        sample_decision(&other, "claude", "fable", Some("bugfix")),
+                        Vec::new(),
+                    ))
+                },
+                &mut operator(&[], plan_keys, &asked),
+            );
+            (result, asked.into_inner())
+        };
+
+        let (result, asked) = run(&[KeyCode::Enter]);
+        let launch = result.expect("Start is the default choice");
+        let intake::IntakeQuestion::Plan { card, .. } = &asked[0] else {
+            panic!("a plan card is asked: {asked:?}");
+        };
+        assert_eq!(card.choices[0], intake::PlanChoice::Start);
+        assert!(launch.workflow_id.is_some(), "the plan's workflow started");
+
+        // Tab moves to "Start without a workflow" (no alternative model is offered here): the
+        // workflow is dropped from the plan.
+        let (result, _) = run(&[KeyCode::Tab, KeyCode::Enter]);
+        let launch = result.expect("a seat");
+        assert!(launch.workflow_id.is_none(), "no workflow was chosen");
+
+        // Esc cancels the seat and leaves nothing running.
+        let before = state_files(&state);
+        let (result, _) = run(&[KeyCode::Esc]);
+        assert!(
+            result
+                .err()
+                .expect("cancelled")
+                .to_string()
+                .starts_with(SEAT_CANCELLED)
+        );
+        assert_eq!(state_files(&state), before);
     }
 
     /// Issue #537 (T2a): the dashboard orchestrator pane folds the harness

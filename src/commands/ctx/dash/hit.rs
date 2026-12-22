@@ -46,6 +46,8 @@ pub enum HintId {
 pub enum Hit {
     /// A header hint chord.
     HeaderHint(HintId),
+    /// A seat chip in the header, by seat index: a click switches to that seat.
+    SeatChip(usize),
     /// The roster's first line (`  <n> live` plus the glyph counts).
     SidebarSummary,
     /// A work group's header, including its disclosure triangle.
@@ -111,6 +113,8 @@ pub struct FrameSnapshot {
     pub roster: Vec<Hit>,
     /// The header's hint chords and where they were drawn.
     pub header_hints: Vec<(Rect, HintId)>,
+    /// The header's seat chips and where they were drawn, by seat index.
+    pub seat_chips: Vec<(Rect, usize)>,
     /// Whether this frame was drawn zoomed (no chrome at all).
     pub zoomed: bool,
     /// The open overlay's own rect, if one was open.
@@ -154,6 +158,11 @@ pub fn hit_test(snap: &FrameSnapshot, x: u16, y: u16) -> Hit {
         return Hit::Overlay;
     }
     if !snap.zoomed {
+        for (rect, index) in &snap.seat_chips {
+            if contains(*rect) {
+                return Hit::SeatChip(*index);
+            }
+        }
         for (rect, id) in &snap.header_hints {
             if contains(*rect) {
                 return Hit::HeaderHint(*id);

@@ -585,6 +585,7 @@ pub(super) fn assemble_header_facts(
         notice,
         // The event loop supplies action availability because it depends on current selection (#354).
         tip: None,
+        seats: Vec::new(),
     }
 }
 
@@ -2210,18 +2211,29 @@ mod tests {
 
         // The first due tick, with the refresher still on its first cycle.
         assert!(
-            cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || None),
+            cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || None),
             "the throttled block still ran"
         );
-        assert_eq!(cache.disk.memory_count, 0, "nothing was published yet");
+        assert_eq!(
+            cache.owner_facts("sess0000").map_or(0, |o| o.memory_count),
+            0,
+            "nothing was published yet"
+        );
 
         // 10ms later -- nowhere near due -- the refresher's first snapshot
         // finally lands.
         let soon = now + Duration::from_millis(10);
         assert!(
-            cache.refresh_if_due(&cfg, &state, owner(&repo), &[], soon, || Some(
+            cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], soon, || Some(
                 FactsSnapshot {
-                    memory_count: 9,
+                    owners: HashMap::from([(
+                        "sess0000".to_string(),
+                        OwnerSnapshot {
+                            mail: None,
+                            memory_count: 9,
+                            registry: Vec::new(),
+                        },
+                    )]),
                     ..FactsSnapshot::default()
                 }
             )),
@@ -2229,13 +2241,19 @@ mod tests {
              have to be re-keyed to the registry that came with it"
         );
         assert_eq!(
-            cache.disk.memory_count, 9,
+            cache.owner_facts("sess0000").map_or(0, |o| o.memory_count),
+            9,
             "swapped in on the very next tick, not held back for the next window"
         );
 
         // ...and a tick with neither a snapshot nor a due window is not a
         // refresh at all, so the throttled reads stay throttled.
-        assert!(!cache.refresh_if_due(&cfg, &state, owner(&repo), &[], soon, || None));
+        assert!(!cache.refresh_seats_if_due(
+            &state,
+            &[seat_facts(&cfg, owner(&repo))],
+            soon,
+            || None
+        ));
     }
 
     /// Issue #330: the spawn-request channels are read on their own cadence,
@@ -2373,9 +2391,11 @@ mod tests {
 
         let refresher = FakeRefresher::new(&state, &repo, &cfg);
         let mut cache = FactsCache::new(now);
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
+            refresher.take()
+        });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((0, 0)),
             "the refresher's first cycle lands on the first tick that asks"
         );
@@ -2399,17 +2419,21 @@ mod tests {
         )
         .expect("store");
 
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
+            refresher.take()
+        });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((0, 0)),
             "with no new cycle published, the cached counts stand"
         );
 
         let later = now + FACTS_THROTTLE;
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], later, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], later, || {
+            refresher.take()
+        });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((0, 0)),
             "and a due tick changes nothing either: the tick has no mail read \
              of its own left to make"
@@ -2418,9 +2442,11 @@ mod tests {
         // The refresher's next cycle carries it -- on a tick that is NOT due,
         // proving the swap is independent of the throttled block.
         refresher.arm();
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], later, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], later, || {
+            refresher.take()
+        });
         assert_eq!(
-            cache.disk.mail,
+            cache.owner_facts("sess0000").and_then(|o| o.mail),
             Some((1, 0)),
             "the published counts land on the next tick that asks"
         );
@@ -2444,7 +2470,9 @@ mod tests {
 
         let refresher = FakeRefresher::new(&state, &repo, &cfg);
         let mut cache = FactsCache::new(now);
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
+            refresher.take()
+        });
         assert!(cache.registry.is_empty(), "nothing is registered yet");
         assert!(
             cache.disk.scores.is_empty(),
@@ -2457,7 +2485,9 @@ mod tests {
         );
 
         let later = now + FACTS_THROTTLE;
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], later, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], later, || {
+            refresher.take()
+        });
         assert!(
             cache.registry.is_empty(),
             "a due tick lists no sessions of its own: the record is invisible \
@@ -2465,7 +2495,9 @@ mod tests {
         );
 
         refresher.arm();
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], later, || refresher.take());
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], later, || {
+            refresher.take()
+        });
         assert_eq!(
             cache.registry.len(),
             1,
@@ -2518,9 +2550,12 @@ mod tests {
         let _foreign_guard = sessions::SessionGuard::register(&state, foreign);
 
         let mut cache = FactsCache::new(Instant::now());
-        cache.refresh_if_due(&cfg, &state, owner(repo), &[], Instant::now(), || {
-            snapshot(&state, repo, &cfg)
-        });
+        cache.refresh_seats_if_due(
+            &state,
+            &[seat_facts(&cfg, owner(repo))],
+            Instant::now(),
+            || snapshot(&state, repo, &cfg),
+        );
 
         assert_eq!(cache.registry.len(), 2, "both records are on disk");
         assert!(

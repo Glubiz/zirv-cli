@@ -283,6 +283,89 @@ pub fn spawn_overlay_reduce(
     }
 }
 
+/// What confirming the new-seat dialog asks the caller to do: open a seat in `repo`, or say why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewSeatEffect {
+    Submit {
+        repo: PathBuf,
+        agent: Option<String>,
+        task: Option<String>,
+    },
+    Notice(String),
+}
+
+/// Pure: one keystroke against the new-seat dialog (`Ctrl+A S`). Tab and the arrows move
+/// between the repo, agent and task fields; `Enter` opens the seat once the repo names an
+/// existing directory (`~` and paths relative to `base`, the active seat's repo, are resolved
+/// first), and otherwise keeps the dialog open with a notice so nothing typed is lost.
+pub fn new_seat_overlay_reduce(
+    mut draft: ui::NewSeatDraft,
+    key: KeyEvent,
+    base: &Path,
+) -> (Option<ui::NewSeatDraft>, Option<NewSeatEffect>) {
+    const FIELDS: usize = 3;
+    match key.code {
+        KeyCode::Esc => (None, None),
+        KeyCode::Tab | KeyCode::Down => {
+            draft.field = (draft.field + 1) % FIELDS;
+            (Some(draft), None)
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            draft.field = (draft.field + FIELDS - 1) % FIELDS;
+            (Some(draft), None)
+        }
+        KeyCode::Enter => {
+            let typed = draft.repo.trim();
+            if typed.is_empty() {
+                let note = "new seat: type the repo directory first".to_string();
+                return (Some(draft), Some(NewSeatEffect::Notice(note)));
+            }
+            let home = |rest: &str| {
+                crate::utils::home_dir().map_or_else(|_| PathBuf::from(typed), |h| h.join(rest))
+            };
+            let expanded = match typed.strip_prefix("~/") {
+                Some(rest) => home(rest),
+                None if typed == "~" => home(""),
+                None => PathBuf::from(typed),
+            };
+            // A relative path means "next to what this dashboard is looking at", never the process cwd.
+            let repo = if expanded.is_absolute() {
+                expanded
+            } else {
+                base.join(expanded)
+            };
+            if !repo.is_dir() {
+                let note = format!("new seat: {} is not a directory", repo.display());
+                return (Some(draft), Some(NewSeatEffect::Notice(note)));
+            }
+            let optional = |text: &str| Some(text.trim().to_string()).filter(|t| !t.is_empty());
+            let effect = NewSeatEffect::Submit {
+                repo,
+                agent: optional(&draft.agent),
+                task: optional(&draft.task),
+            };
+            (None, Some(effect))
+        }
+        KeyCode::Backspace => {
+            new_seat_field(&mut draft).pop();
+            (Some(draft), None)
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            new_seat_field(&mut draft).push(c);
+            (Some(draft), None)
+        }
+        _ => (Some(draft), None),
+    }
+}
+
+fn new_seat_field(draft: &mut ui::NewSeatDraft) -> &mut String {
+    match draft.field {
+        0 => &mut draft.repo,
+        1 => &mut draft.agent,
+        _ => &mut draft.task,
+    }
+}
+
 /// Pure: the same shape as `mail_overlay_reduce`, for the memory bank. `r`
 /// (remember) seeds the edit buffer with the selected entry's current body
 /// so the operator edits rather than retypes; `d`/`v` (forget/verify) act on
@@ -1236,21 +1319,22 @@ pub(super) fn dashboard_facts<'a>(
     sidebar_cols: u16,
     now: Instant,
 ) -> DashboardFacts<'a> {
+    let owner = cache.owner_facts(short);
     DashboardFacts {
         harness,
         short,
-        seat: cache.disk.pool_seat.as_deref(),
+        seat: owner.and_then(|o| o.pool_seat.as_deref()),
         state_dir: state.root().display().to_string(),
         uptime_secs: now.saturating_duration_since(launched_at).as_secs(),
         mouse,
         sidebar_cols,
         facts_age_secs: now.saturating_duration_since(cache.last_refresh).as_secs(),
         rows,
-        spend: cache.disk.spend,
+        spend: owner.and_then(|o| o.spend),
         usage: &cache.disk.usage,
         pool: &cache.disk.pool_harnesses,
-        mail: cache.disk.mail,
-        workflow: cache.disk.workflow.as_ref(),
+        mail: owner.and_then(|o| o.mail),
+        workflow: owner.and_then(|o| o.workflow.as_ref()),
         supervised: (panes.iter().filter(|p| p.reachable()).count(), panes.len()),
     }
 }
@@ -2106,6 +2190,82 @@ mod tests {
     }
 
     // F11: the spawn dialog's own reducer.
+
+    #[test]
+    fn new_seat_overlay_expands_a_bare_tilde_and_resolves_relative_paths_against_the_active_repo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let base = tmp.path().join("active-repo");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(base.join("sibling")).expect("sibling");
+        let _home = crate::commands::ctx::testenv::HomeGuard::set(&home);
+        let submit = |typed: &str| {
+            let draft = typed.chars().fold(ui::NewSeatDraft::default(), |draft, c| {
+                new_seat_overlay_reduce(draft, press(c), &base)
+                    .0
+                    .expect("still open")
+            });
+            new_seat_overlay_reduce(draft, key(KeyCode::Enter, KeyModifiers::NONE), &base).1
+        };
+        let repo_of = |effect| match effect {
+            Some(NewSeatEffect::Submit { repo, .. }) => repo,
+            other => panic!("expected a submit, got {other:?}"),
+        };
+        assert_eq!(repo_of(submit("~")), home, "a bare ~ is the home directory");
+        assert_eq!(repo_of(submit("sibling")), base.join("sibling"));
+        match submit("missing") {
+            Some(NewSeatEffect::Notice(note)) => assert!(
+                note.contains(&base.join("missing").display().to_string()),
+                "the notice names the resolved path: {note}"
+            ),
+            other => panic!("expected a notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_seat_overlay_rejects_a_missing_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("nowhere");
+        let type_into = |draft: ui::NewSeatDraft, text: &str| {
+            text.chars().fold(draft, |draft, c| {
+                new_seat_overlay_reduce(draft, press(c), tmp.path())
+                    .0
+                    .expect("still open")
+            })
+        };
+        let draft = type_into(ui::NewSeatDraft::default(), &missing.display().to_string());
+        let (next, effect) =
+            new_seat_overlay_reduce(draft, key(KeyCode::Enter, KeyModifiers::NONE), tmp.path());
+        let next = next.expect("the dialog stays open so nothing typed is lost");
+        assert_eq!(next.repo, missing.display().to_string());
+        match effect {
+            Some(NewSeatEffect::Notice(note)) => {
+                assert!(note.contains("is not a directory"), "{note}")
+            }
+            other => panic!("expected a notice, got {other:?}"),
+        }
+
+        let existing = type_into(
+            ui::NewSeatDraft::default(),
+            &tmp.path().display().to_string(),
+        );
+        let (tab, _) =
+            new_seat_overlay_reduce(existing, key(KeyCode::Tab, KeyModifiers::NONE), tmp.path());
+        let with_agent = type_into(tab.expect("open"), "claude");
+        let (_, effect) = new_seat_overlay_reduce(
+            with_agent,
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            tmp.path(),
+        );
+        assert_eq!(
+            effect,
+            Some(NewSeatEffect::Submit {
+                repo: tmp.path().to_path_buf(),
+                agent: Some("claude".to_string()),
+                task: None,
+            })
+        );
+    }
 
     fn type_line(line: &str) -> ui::SpawnDraft {
         let mut draft = ui::SpawnDraft::default();

@@ -46,6 +46,8 @@ pub enum ActionId {
     Retry,
     Dismiss,
     Spawn,
+    NewSeat,
+    SwitchSeat,
     Memory,
     Errors,
     Zoom,
@@ -531,6 +533,29 @@ pub static ACTIONS: &[ActionDescriptor] = &[
         checks: &[(ch('s'), DashAction::Spawn)],
     },
     ActionDescriptor {
+        id: ActionId::NewSeat,
+        chord: "^A S",
+        label: "new seat",
+        description: "open another repo's orchestrator",
+        section: ActionSection::Dashboard,
+        availability: always,
+        menu: None,
+        checks: &[(ch('S'), DashAction::NewSeat)],
+    },
+    ActionDescriptor {
+        id: ActionId::SwitchSeat,
+        chord: "^A w/W",
+        label: "switch seat",
+        description: "next or previous seat",
+        section: ActionSection::Dashboard,
+        availability: always,
+        menu: None,
+        checks: &[
+            (ch('w'), DashAction::NextSeat),
+            (ch('W'), DashAction::PrevSeat),
+        ],
+    },
+    ActionDescriptor {
         id: ActionId::Memory,
         chord: "^A M",
         label: "memory",
@@ -944,6 +969,9 @@ mod tests {
         select_up: bool,
         select_down: bool,
         spawn: bool,
+        new_seat: bool,
+        next_seat: bool,
+        prev_seat: bool,
         nudge: bool,
         mail: bool,
         memory: bool,
@@ -983,7 +1011,7 @@ mod tests {
                     // absent from every descriptor's `checks` (see its own
                     // doc comment) -- covered by `route_mouse` tests
                     // instead, the same as `ContextMenu` above.
-                    DashAction::ShowJevErrors => {
+                    DashAction::ShowJevErrors | DashAction::GotoSeat(_) => {
                         panic!("mouse-only; covered by route_mouse tests")
                     }
                     DashAction::Approvals(_) => {
@@ -997,6 +1025,9 @@ mod tests {
                     DashAction::SelectUp => cov.select_up = true,
                     DashAction::SelectDown => cov.select_down = true,
                     DashAction::Spawn => cov.spawn = true,
+                    DashAction::NewSeat => cov.new_seat = true,
+                    DashAction::NextSeat => cov.next_seat = true,
+                    DashAction::PrevSeat => cov.prev_seat = true,
                     DashAction::Nudge => cov.nudge = true,
                     DashAction::Mail => cov.mail = true,
                     DashAction::Memory => cov.memory = true,
@@ -1024,6 +1055,9 @@ mod tests {
                 && cov.select_up
                 && cov.select_down
                 && cov.spawn
+                && cov.new_seat
+                && cov.next_seat
+                && cov.prev_seat
                 && cov.nudge
                 && cov.mail
                 && cov.memory

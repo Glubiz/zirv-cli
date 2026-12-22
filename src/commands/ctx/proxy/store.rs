@@ -40,6 +40,14 @@ pub fn save(state_dir: &Path, session: &str, profile: &StoredProfile) -> CtxResu
     Ok(())
 }
 
+/// Drops the profile saved for `session`'s seat; a missing one is not an error.
+pub fn remove(state_dir: &Path, session: &str) {
+    let short = sessions::short_id(session);
+    if !short.is_empty() {
+        let _ = std::fs::remove_file(dir(state_dir).join(format!("{short}.json")));
+    }
+}
+
 /// A missing, corrupt or old-format file is `None`, never an error.
 pub fn load(state_dir: &Path, session: &str) -> Option<StoredProfile> {
     let short = sessions::short_id(session);

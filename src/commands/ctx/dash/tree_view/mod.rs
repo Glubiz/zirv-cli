@@ -540,6 +540,15 @@ impl TreeView {
         self.chat = false;
     }
 
+    /// The tree is per seat: drop what belongs to the seat being left so the next gather reads the new one.
+    pub(super) fn reset_for_seat_switch(&mut self) {
+        self.chat = false;
+        self.sub = None;
+        self.focus = None;
+        self.inflight = None;
+        self.last_refresh = None;
+    }
+
     /// Show a subagent's transcript, read-only, in place of the page.
     pub(super) fn open_subagent_view(&mut self, title: String, path: std::path::PathBuf) {
         if self.visible {

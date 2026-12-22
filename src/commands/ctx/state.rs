@@ -319,6 +319,7 @@ const LEGACY_SLUG_LAYOUTS: &[(&str, SlugEntry, &[&str])] = &[
             "commands/ctx/dash/overlays.rs",
             "commands/ctx/dash/pane_rollover.rs",
             "commands/ctx/dash/reap.rs",
+            "commands/ctx/dash/seats.rs",
             "commands/ctx/dash/sidebar_facts.rs",
             "commands/ctx/dash/spawn_policy.rs",
             "commands/ctx/dash/roster.rs",

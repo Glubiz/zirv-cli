@@ -16,8 +16,6 @@ pub(super) struct DiskFacts {
     /// cheap in the steady state but still costs one `metadata` call per
     /// session, which is one per pane per frame if it is not cached here.
     pub(super) scores: ScoreMap,
-    pub(super) mail: Option<(usize, usize)>,
-    pub(super) memory_count: usize,
     /// Per-harness usage snapshot for the header row, one entry per enabled
     /// harness (`cfg.agents`) in registry order. Filled from whatever
     /// `window::load_for` already has on disk -- a file read only, never a
@@ -29,9 +27,9 @@ pub(super) struct DiskFacts {
     /// (`wrap::redraw_bar_if_due`); this dashboard's event loop must never do
     /// either itself, or a redraw could stall on a stale rollout file or the
     /// network.
+    ///
+    /// One list for the dashboard: a harness shows when ANY seat's config enables it.
     pub(super) usage: Vec<ui::HarnessUsage>,
-    /// Read the repository's active workflow on the throttled tick; absence and read failure both render as unavailable (#209).
-    pub(super) workflow: Option<workflow::ActiveWorkflowSummary>,
     /// Track unread mail per session because the aggregate mail count cannot drive the focused footer (#209).
     pub(super) mail_by_session: MailMap,
     /// Worker names by session short id, from the launch records (`zirv agent --name`).
@@ -41,18 +39,10 @@ pub(super) struct DiskFacts {
     /// Resolve each session's bound workflow on refresh; absence never implies
     /// a repo-wide workflow belongs to it.
     pub(super) workflow_by_session: HashMap<String, ui::SessionWorkflowFact>,
-    /// Read aggregate spend on the throttled tick; no ledger means unknown, not zero (#264).
-    pub(super) spend: Option<AggregateSpendFacts>,
     /// Build the configured provider pool strip on the background refresher because capacity snapshots scan session state (#358).
     pub(super) pool_harnesses: Vec<ui::HarnessStrip>,
-    /// This dashboard's own orchestrator seat's `"gen N"` label (`seat::
-    /// load`, keyed by `FactsOwner::session_short`), `None` until a seat is
-    /// registered for it.
-    pub(super) pool_seat: Option<String>,
-    /// Keep the full seat beside its generation label from the same throttled read.
-    pub(super) seat_full: Option<super::seat::Seat>,
-    /// Read rollover state beside the seat; `None` means no record for this seat.
-    pub(super) rollover_record: Option<super::rollover::runtime::Record>,
+    /// Per-seat facts, keyed by the seat's registry short id.
+    pub(super) owners: HashMap<String, OwnerFacts>,
     /// Refresh JEV on its own slower cadence; `None` hides it when all gates are off.
     pub(super) jev: Option<ui::JevSectionFact>,
     /// Load each live work group in the background, never on a render frame (#354).
@@ -62,6 +52,36 @@ pub(super) struct DiskFacts {
     pub(super) state_since: HashMap<String, (ui::RowState, u64)>,
     /// Cache one composed attention status per drawable row on refresh, never per frame; absent or corrupt status projects Unknown (#354).
     pub(super) attention: HashMap<String, super::attention::SessionStatus>,
+}
+
+/// The throttled disk reads scoped to one seat (a dashboard owner), keyed in
+/// [`DiskFacts::owners`] by [`FactsOwner::session_short`].
+#[derive(Default)]
+pub(super) struct OwnerFacts {
+    /// Read the repository's active workflow on the throttled tick; absence and read failure both render as unavailable (#209).
+    pub(super) workflow: Option<workflow::ActiveWorkflowSummary>,
+    /// Read aggregate spend on the throttled tick; no ledger means unknown, not zero (#264).
+    pub(super) spend: Option<AggregateSpendFacts>,
+    /// The seat's `"gen N"` label (`seat::load`), `None` until a seat is registered for it.
+    pub(super) pool_seat: Option<String>,
+    /// Keep the full seat beside its generation label from the same throttled read.
+    pub(super) seat_full: Option<super::seat::Seat>,
+    /// Read rollover state beside the seat; `None` means no record for this seat.
+    pub(super) rollover_record: Option<super::rollover::runtime::Record>,
+    /// Unread mail for this seat's orchestrator, published by the refresher.
+    pub(super) mail: Option<(usize, usize)>,
+    /// Size of this seat's repo memory bank, published by the refresher.
+    pub(super) memory_count: usize,
+    /// Registry rows this dashboard owns that sit in this seat's repo family; the only
+    /// view-only rows the seat may draw.
+    pub(super) registry: Vec<(sessions::Record, sessions::Liveness)>,
+}
+
+/// One seat's inputs to [`FactsCache::refresh_seats_if_due`].
+pub(super) struct SeatFacts<'a> {
+    pub(super) owner: FactsOwner<'a>,
+    pub(super) cfg: &'a CtxConfig,
+    pub(super) panes: &'a [Pane],
 }
 
 /// Aggregate spend includes the seat transcript, native subagents and delegation ledger through the shared fold (#264, #457).
@@ -78,7 +98,6 @@ pub(super) struct AggregateSpendFacts {
 #[derive(Clone, Copy)]
 pub(super) struct FactsOwner<'a> {
     pub(super) repo: &'a Path,
-    pub(super) agent_name: &'a str,
     pub(super) session_short: &'a str,
 }
 
@@ -95,47 +114,112 @@ pub(super) struct FactsOwner<'a> {
 /// this dashboard's own panes and stays on the tick.
 #[derive(Default)]
 pub(super) struct FactsSnapshot {
-    pub(super) mail: Option<(usize, usize)>,
-    pub(super) memory_count: usize,
+    /// Per-seat reads, keyed by [`OwnerInputs::short`].
+    pub(super) owners: HashMap<String, OwnerSnapshot>,
     pub(super) registry: Vec<(sessions::Record, sessions::Liveness)>,
     pub(super) groups: HashMap<String, super::group::WorkGroup>,
     /// Build provider strips on the refresher thread because capacity snapshots may scan the registry and rollout tree (#358).
     pub(super) pool_harnesses: Vec<ui::HarnessStrip>,
 }
 
+/// One seat's share of a [`FactsSnapshot`].
+#[derive(Default)]
+pub(super) struct OwnerSnapshot {
+    pub(super) mail: Option<(usize, usize)>,
+    pub(super) memory_count: usize,
+    pub(super) registry: Vec<(sessions::Record, sessions::Liveness)>,
+}
+
+/// What the refresher reads for one seat. The set travels through
+/// [`FactsRefresher::publish_owners`] because seats open and close during a run.
+#[derive(Clone)]
+pub(super) struct OwnerInputs {
+    pub(super) short: String,
+    pub(super) repo: PathBuf,
+    pub(super) agent_name: String,
+    pub(super) mail_enabled: bool,
+}
+
+impl OwnerInputs {
+    pub(super) fn of(seat: &DashSeat<'_>) -> Self {
+        Self {
+            short: seat.short.clone(),
+            repo: seat.repo.clone(),
+            agent_name: seat.agent_name.clone(),
+            mail_enabled: seat.cfg.mail.enabled,
+        }
+    }
+}
+
 /// Everything [`collect_facts_snapshot`] needs and a background thread cannot
-/// borrow from the event loop. All of it is fixed for a dashboard's whole life
-/// (the same reasoning [`FactsOwner`] documents for its own three fields), so
-/// it is cloned once at spawn; the one input that does move -- the live panes'
-/// work-group ids -- travels through [`FactsRefresher::group_ids`] instead.
+/// borrow from the event loop. All of it is fixed for a dashboard's whole life,
+/// so it is cloned once at spawn; the inputs that do move -- the live panes'
+/// work-group ids and the seats -- travel through [`FactsRefresher`] instead.
 #[derive(Clone)]
 pub(super) struct FactsInputs {
     pub(super) state: StateDir,
-    pub(super) repo: PathBuf,
-    pub(super) agent_name: String,
-    pub(super) session_short: String,
-    pub(super) mail_enabled: bool,
-    /// The dashboard's own config, cloned rather than borrowed for the same
-    /// reason the rest of this struct is: it is loaded once at launch and
-    /// never reassigned for the life of the loop.
+    /// The launch config, cloned rather than borrowed because it is loaded
+    /// once and never reassigned for the life of the loop. Retention and the
+    /// provider pool are machine-wide, so one seat's config stands for them.
     pub(super) cfg: CtxConfig,
 }
 
 /// The reads behind one [`FactsSnapshot`], in one place so the background
-/// thread, the inline fallback and the tests all run identical code.
-pub(super) fn collect_facts_snapshot(inputs: &FactsInputs, group_ids: &[String]) -> FactsSnapshot {
-    let FactsInputs {
-        state,
-        repo,
-        agent_name,
-        session_short,
-        mail_enabled,
-        cfg,
-    } = inputs;
-    let mail = mail::unread_counts(state, repo, agent_name, session_short, *mail_enabled);
-    let slug = super::state::repo_slug(repo);
-    let memory_count = memory::list(state, &slug).map(|v| v.len()).unwrap_or(0);
+/// thread, the inline fallback and the tests all run identical code. The
+/// registry is scanned once however many seats there are.
+pub(super) fn collect_facts_snapshot(
+    inputs: &FactsInputs,
+    owners: &[OwnerInputs],
+    group_ids: &[String],
+) -> FactsSnapshot {
+    let FactsInputs { state, cfg } = inputs;
     let registry = sessions::list_with_retention(state, cfg.dash.roster_max_age_secs);
+    let pid = std::process::id();
+    // This dashboard's own records, each assigned to the first seat whose repo family holds its
+    // cwd, or to the first seat when none does (the single-seat behaviour). One git lookup per
+    // distinct path, not per record per seat.
+    let mut git_family: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut family = |path: &Path| {
+        git_family
+            .entry(path.to_path_buf())
+            .or_insert_with(|| adapters::git_common_dir(path))
+            .clone()
+    };
+    let mut assigned: Vec<usize> = Vec::with_capacity(registry.len());
+    for (record, _) in &registry {
+        let home = owners.iter().position(|owner| {
+            super::spawn_policy::same_directory(&record.repo, &owner.repo)
+                || matches!(
+                    (family(&record.repo), family(&owner.repo)),
+                    (Some(a), Some(b)) if a == b
+                )
+        });
+        assigned.push(home.unwrap_or(0));
+    }
+    let owners = owners
+        .iter()
+        .enumerate()
+        .map(|(index, owner)| {
+            let slug = super::state::repo_slug(&owner.repo);
+            let snapshot = OwnerSnapshot {
+                mail: mail::unread_counts(
+                    state,
+                    &owner.repo,
+                    &owner.agent_name,
+                    &owner.short,
+                    owner.mail_enabled,
+                ),
+                memory_count: memory::list(state, &slug).map(|v| v.len()).unwrap_or(0),
+                registry: registry
+                    .iter()
+                    .zip(&assigned)
+                    .filter(|((record, _), home)| record.owner_pid == Some(pid) && **home == index)
+                    .map(|(row, _)| row.clone())
+                    .collect(),
+            };
+            (owner.short.clone(), snapshot)
+        })
+        .collect();
     // Load each distinct live work group once for sidebar headers, never per frame (#354).
     let groups = group_ids
         .iter()
@@ -147,8 +231,7 @@ pub(super) fn collect_facts_snapshot(inputs: &FactsInputs, group_ids: &[String])
         })
         .collect();
     FactsSnapshot {
-        mail,
-        memory_count,
+        owners,
         registry,
         groups,
         // The thread's own clock: `now_secs` is wall time, and this snapshot
@@ -203,6 +286,8 @@ pub(super) struct FactsRefresher {
     /// cadence. Locked only to clone in or out, never across a disk read, so
     /// the tick can never wait on a `sessions::list` in progress.
     group_ids: Arc<Mutex<Vec<String>>>,
+    /// The open seats, republished whenever one opens or closes; read the same way.
+    owners: Arc<Mutex<Vec<OwnerInputs>>>,
     rx: mpsc::Receiver<FactsSnapshot>,
     stop: Arc<AtomicBool>,
     /// Compute a snapshot inline only if the refresher thread could not start, so the sidebar still has facts.
@@ -212,28 +297,27 @@ pub(super) struct FactsRefresher {
 }
 
 impl FactsRefresher {
-    pub(super) fn spawn(state: &StateDir, owner: FactsOwner<'_>, cfg: &CtxConfig) -> Self {
+    pub(super) fn spawn(state: &StateDir, owners: Vec<OwnerInputs>, cfg: &CtxConfig) -> Self {
         let inputs = FactsInputs {
             state: state.clone(),
-            repo: owner.repo.to_path_buf(),
-            agent_name: owner.agent_name.to_string(),
-            session_short: owner.session_short.to_string(),
-            mail_enabled: cfg.mail.enabled,
             cfg: cfg.clone(),
         };
         let (tx, rx) = mpsc::channel();
         let group_ids = Arc::new(Mutex::new(Vec::new()));
+        let owners = Arc::new(Mutex::new(owners));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_groups = Arc::clone(&group_ids);
+        let thread_owners = Arc::clone(&owners);
         let thread_stop = Arc::clone(&stop);
         let thread_inputs = inputs.clone();
         let spawned = std::thread::Builder::new()
             .name("zirv-dash-facts".to_string())
             .spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
-                    let ids = lock_group_ids(&thread_groups);
+                    let ids = lock_clone(&thread_groups);
+                    let seats = lock_clone(&thread_owners);
                     if tx
-                        .send(collect_facts_snapshot(&thread_inputs, &ids))
+                        .send(collect_facts_snapshot(&thread_inputs, &seats, &ids))
                         .is_err()
                     {
                         // The dashboard dropped its receiver: nothing will
@@ -251,6 +335,7 @@ impl FactsRefresher {
             .is_ok();
         Self {
             group_ids,
+            owners,
             rx,
             stop,
             inline: (!spawned).then_some(inputs),
@@ -269,10 +354,12 @@ impl FactsRefresher {
     /// next -- the same order-of-a-second staleness every other fact on this
     /// cadence already carries.
     pub(super) fn publish_group_ids(&self, ids: Vec<String>) {
-        match self.group_ids.lock() {
-            Ok(mut guard) => *guard = ids,
-            Err(poisoned) => *poisoned.into_inner() = ids,
-        }
+        publish(&self.group_ids, ids);
+    }
+
+    /// The open seats, for the refresher's next cycle: one registry scan serves them all.
+    pub(super) fn publish_owners(&self, owners: Vec<OwnerInputs>) {
+        publish(&self.owners, owners);
     }
 
     /// Take only the latest snapshot without blocking the UI tick; the inline
@@ -283,8 +370,9 @@ impl FactsRefresher {
                 return None;
             }
             self.last_inline.set(now);
-            let ids = lock_group_ids(&self.group_ids);
-            return Some(collect_facts_snapshot(inputs, &ids));
+            let ids = lock_clone(&self.group_ids);
+            let owners = lock_clone(&self.owners);
+            return Some(collect_facts_snapshot(inputs, &owners, &ids));
         }
         let mut latest = None;
         while let Ok(snapshot) = self.rx.try_recv() {
@@ -303,12 +391,19 @@ impl Drop for FactsRefresher {
 }
 
 /// A poisoned lock is not worth failing a dashboard over -- the payload is a
-/// list of group ids, and the worst a stale one costs is a missing sidebar
-/// header for one cycle.
-pub(super) fn lock_group_ids(ids: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
-    match ids.lock() {
+/// list of group ids or seats, and the worst a stale one costs is a missing
+/// sidebar header or seat fact for one cycle.
+pub(super) fn lock_clone<T: Clone>(slot: &Arc<Mutex<T>>) -> T {
+    match slot.lock() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn publish<T>(slot: &Arc<Mutex<T>>, value: T) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => *poisoned.into_inner() = value,
     }
 }
 
@@ -326,7 +421,7 @@ pub(super) struct FactsCache {
     /// grows or is appended to for a live session, so an unchanged
     /// fingerprint means unchanged content -- and re-reading and re-pricing
     /// megabytes of transcript once a second, forever, buys nothing.
-    spend_key: Option<super::session_spend::SpendFingerprint>,
+    spend_keys: HashMap<String, super::session_spend::SpendFingerprint>,
 }
 
 impl FactsCache {
@@ -339,8 +434,13 @@ impl FactsCache {
             disk: DiskFacts::default(),
             registry: Vec::new(),
             last_refresh: now.checked_sub(FACTS_THROTTLE).unwrap_or(now),
-            spend_key: None,
+            spend_keys: HashMap::new(),
         }
+    }
+
+    /// The facts read for one seat, by its registry short id.
+    pub(super) fn owner_facts(&self, key: &str) -> Option<&OwnerFacts> {
+        self.disk.owners.get(key)
     }
 
     /// A1-4/#457: folds `disk.spend` from THIS session's own delegation rows
@@ -363,10 +463,11 @@ impl FactsCache {
             super::session_spend::TranscriptFold,
         ),
     {
-        if self.spend_key == Some(fingerprint) {
+        if self.spend_keys.get(session_short) == Some(&fingerprint) {
             return;
         }
-        self.spend_key = Some(fingerprint);
+        self.spend_keys
+            .insert(session_short.to_string(), fingerprint);
         let (delegation_rows, transcript) = read();
         let table = super::price::resolve_table(cfg);
         // 2026-09-06: the footer renders this as "$<cost> this session", so
@@ -383,7 +484,11 @@ impl FactsCache {
             &table,
         );
         // Display unknown spend only when neither transcript nor delegation source exists (#457).
-        self.disk.spend = spend.cost_micros.map(|_| AggregateSpendFacts {
+        self.disk
+            .owners
+            .entry(session_short.to_string())
+            .or_default()
+            .spend = spend.cost_micros.map(|_| AggregateSpendFacts {
             failed: spend.delegation_failed,
         });
     }
@@ -396,12 +501,21 @@ impl FactsCache {
     /// property that matters here is stated in one place: a tick that finds
     /// nothing waiting keeps the facts it already had, at whatever age they
     /// are, rather than blanking the sidebar while the refresher catches up.
-    pub(super) fn apply_snapshot(&mut self, latest: Option<FactsSnapshot>) -> bool {
+    pub(super) fn apply_snapshot(
+        &mut self,
+        latest: Option<FactsSnapshot>,
+        is_open: impl Fn(&str) -> bool,
+    ) -> bool {
         let Some(snapshot) = latest else {
             return false;
         };
-        self.disk.mail = snapshot.mail;
-        self.disk.memory_count = snapshot.memory_count;
+        // A snapshot can predate a seat closing; its entry must not come back.
+        for (key, owned) in snapshot.owners.into_iter().filter(|(key, _)| is_open(key)) {
+            let facts = self.disk.owners.entry(key).or_default();
+            facts.mail = owned.mail;
+            facts.memory_count = owned.memory_count;
+            facts.registry = owned.registry;
+        }
         self.disk.groups = snapshot.groups;
         self.disk.pool_harnesses = snapshot.pool_harnesses;
         self.registry = snapshot.registry;
@@ -409,35 +523,31 @@ impl FactsCache {
     }
 
     /// Swap background facts on every tick, independent of the disk throttle; refresh attention whenever facts change so rows and registry stay aligned (#354).
-    pub(super) fn refresh_if_due<F>(
+    pub(super) fn refresh_seats_if_due<F>(
         &mut self,
-        cfg: &CtxConfig,
         state: &StateDir,
-        owner: FactsOwner<'_>,
-        panes: &[Pane],
+        seats: &[SeatFacts<'_>],
         now: Instant,
         take_snapshot: F,
     ) -> bool
     where
         F: FnOnce() -> Option<FactsSnapshot>,
     {
-        let swapped = self.apply_snapshot(take_snapshot());
+        let swapped = self.apply_snapshot(take_snapshot(), |key| {
+            seats.iter().any(|seat| seat.owner.session_short == key)
+        });
         if !due(self.last_refresh, now, FACTS_THROTTLE) {
             return swapped;
         }
         self.last_refresh = now;
 
-        let FactsOwner {
-            repo,
-            agent_name: _,
-            session_short,
-        } = owner;
+        let all_panes = || seats.iter().flat_map(|seat| seat.panes.iter());
 
         // Update state-change time only when the row changes and prune entries for reaped panes (#354).
         self.disk
             .state_since
-            .retain(|short, _| panes.iter().any(|p| p.short() == short));
-        for pane in panes {
+            .retain(|short, _| all_panes().any(|p| p.short() == short));
+        for pane in all_panes() {
             let current = ui::row_state_for(&pane.state());
             let entry = self
                 .disk
@@ -448,14 +558,12 @@ impl FactsCache {
                 *entry = (current, super::state::now_secs());
             }
         }
-        // Read the dashboard repository's singleton workflow; worktree panes share this repository's session and state store (#119, #209).
-        self.disk.workflow = workflow::active_workflow_summary(state, repo);
 
         // Load one entry per enabled harness from files; refresh must never scan transcripts.
         let now_secs = super::state::now_secs();
         self.disk.usage = adapters::ADAPTERS
             .iter()
-            .filter(|(name, _)| cfg.agents.is_enabled(name))
+            .filter(|(name, _)| seats.iter().any(|seat| seat.cfg.agents.is_enabled(name)))
             .map(|(name, _)| {
                 // No model in hand, and none applies: this is one row per
                 // registered HARNESS name, not a specific launch, so there is
@@ -479,31 +587,47 @@ impl FactsCache {
             })
             .collect();
 
-        // The dashboard's own orchestrator seat -- `FactsOwner::session_
-        // short` is this dashboard's own registry short id (D2's own
-        // "deliberately the dashboard's own identity" convention, the same
-        // field every other per-dashboard disk read on this tick keys off).
-        let loaded_seat = seat::load(state, session_short);
-        self.disk.pool_seat = loaded_seat
-            .as_ref()
-            .map(|s| format!("gen {}", s.generation));
-        // Read seat and rollover records on the throttled tick, never per frame.
-        self.disk.rollover_record = super::rollover::runtime::load(state, session_short);
-        self.disk.seat_full = loaded_seat;
+        // Each seat's own facts, keyed by `FactsOwner::session_short` (D2: the
+        // seat's own identity, never `panes.first()`'s). A closed seat drops out.
+        self.disk
+            .owners
+            .retain(|key, _| seats.iter().any(|seat| seat.owner.session_short == key));
+        self.spend_keys
+            .retain(|key, _| seats.iter().any(|seat| seat.owner.session_short == key));
+        for seat in seats {
+            let FactsOwner {
+                repo,
+                session_short,
+            } = seat.owner;
+            let loaded_seat = seat::load(state, session_short);
+            let owned = self
+                .disk
+                .owners
+                .entry(session_short.to_string())
+                .or_default();
+            // Read the seat's repository singleton workflow; worktree panes share this repository's session and state store (#119, #209).
+            owned.workflow = workflow::active_workflow_summary(state, repo);
+            owned.pool_seat = loaded_seat
+                .as_ref()
+                .map(|s| format!("gen {}", s.generation));
+            // Read seat and rollover records on the throttled tick, never per frame.
+            owned.rollover_record = super::rollover::runtime::load(state, session_short);
+            owned.seat_full = loaded_seat;
 
-        // Fold changed spend sources only; absence of every source renders unknown rather than a fabricated zero (#264, #457).
-        let transcript = super::session_spend::resolve_transcript(state, session_short);
-        self.refresh_spend_with(
-            super::session_spend::fingerprint(state, transcript.as_deref()),
-            cfg,
-            session_short,
-            || {
-                let delegation_rows = super::log::read_delegations(state, usize::MAX);
-                let transcript_fold =
-                    super::session_spend::session_transcript_usage(transcript.as_deref(), None);
-                (delegation_rows, transcript_fold)
-            },
-        );
+            // Fold changed spend sources only; absence of every source renders unknown rather than a fabricated zero (#264, #457).
+            let transcript = super::session_spend::resolve_transcript(state, session_short);
+            self.refresh_spend_with(
+                super::session_spend::fingerprint(state, transcript.as_deref()),
+                seat.cfg,
+                session_short,
+                || {
+                    let delegation_rows = super::log::read_delegations(state, usize::MAX);
+                    let transcript_fold =
+                        super::session_spend::session_transcript_usage(transcript.as_deref(), None);
+                    (delegation_rows, transcript_fold)
+                },
+            );
+        }
 
         // Rebuilt rather than updated in place: a reaped pane or a released
         // registry record must drop out of the map, not linger as a stale
@@ -511,25 +635,32 @@ impl FactsCache {
         // sidebar row is scored -- a view-only session's transcript is
         // readable by short id and repo just like a pane's.
         self.disk.scores.clear();
-        for pane in panes {
-            if let Some(score) = score::cached_score(state, repo, pane.session_id(), pane.agent()) {
-                self.disk.scores.insert(pane.short().to_string(), score);
+        for seat in seats {
+            for pane in seat.panes {
+                if let Some(score) =
+                    score::cached_score(state, seat.owner.repo, pane.session_id(), pane.agent())
+                {
+                    self.disk.scores.insert(pane.short().to_string(), score);
+                }
             }
         }
-        for (record, liveness) in &self.registry {
-            if *liveness != sessions::Liveness::Live
-                || self.disk.scores.contains_key(&record.short)
-                // Undisplayable: `assemble_sidebar` will drop this row for
-                // the same reason (a foreign dashboard's session, or an
-                // unowned pre-upgrade record), so scoring it is wasted work.
-                || record.owner_pid != Some(std::process::id())
-            {
-                continue;
-            }
-            if let Some(score) =
-                score::cached_score(state, &record.repo, &record.session, &record.agent)
-            {
-                self.disk.scores.insert(record.short.clone(), score);
+        for seat in seats {
+            let registry = self
+                .disk
+                .owners
+                .get(seat.owner.session_short)
+                .map_or(&[][..], |owned| owned.registry.as_slice());
+            for (record, liveness) in registry {
+                if *liveness != sessions::Liveness::Live
+                    || self.disk.scores.contains_key(&record.short)
+                {
+                    continue;
+                }
+                if let Some(score) =
+                    score::cached_score(state, &record.repo, &record.session, &record.agent)
+                {
+                    self.disk.scores.insert(record.short.clone(), score);
+                }
             }
         }
 
@@ -539,20 +670,24 @@ impl FactsCache {
 
         // Rebuild mail counts for attached and registry sessions so reaped shorts cannot retain stale values (#209).
         self.disk.mail_by_session.clear();
-        if cfg.mail.enabled {
-            for pane in panes {
+        for seat in seats.iter().filter(|seat| seat.cfg.mail.enabled) {
+            for pane in seat.panes {
                 if let Some(counts) =
-                    mail::unread_counts(state, repo, pane.agent(), pane.short(), true)
+                    mail::unread_counts(state, seat.owner.repo, pane.agent(), pane.short(), true)
                 {
                     self.disk
                         .mail_by_session
                         .insert(pane.short().to_string(), counts);
                 }
             }
-            for (record, liveness) in &self.registry {
+            let registry = self
+                .disk
+                .owners
+                .get(seat.owner.session_short)
+                .map_or(&[][..], |owned| owned.registry.as_slice());
+            for (record, liveness) in registry {
                 if *liveness != sessions::Liveness::Live
                     || self.disk.mail_by_session.contains_key(&record.short)
-                    || record.owner_pid != Some(std::process::id())
                 {
                     continue;
                 }
@@ -568,48 +703,62 @@ impl FactsCache {
 
         // Rebuild stall latches for attached and registry sessions so cleared or reaped entries disappear (#310).
         self.disk.stalled.clear();
-        for pane in panes {
+        for pane in all_panes() {
             if sessions::stall_marker(state, pane.short()).is_some() {
                 self.disk.stalled.insert(pane.short().to_string());
             }
         }
-        for (record, liveness) in &self.registry {
-            if *liveness != sessions::Liveness::Live
-                || self.disk.stalled.contains(&record.short)
-                || record.owner_pid != Some(std::process::id())
-            {
-                continue;
-            }
-            if sessions::stall_marker(state, &record.short).is_some() {
-                self.disk.stalled.insert(record.short.clone());
+        for seat in seats {
+            let registry = self
+                .disk
+                .owners
+                .get(seat.owner.session_short)
+                .map_or(&[][..], |owned| owned.registry.as_slice());
+            for (record, liveness) in registry {
+                if *liveness != sessions::Liveness::Live
+                    || self.disk.stalled.contains(&record.short)
+                {
+                    continue;
+                }
+                if sessions::stall_marker(state, &record.short).is_some() {
+                    self.disk.stalled.insert(record.short.clone());
+                }
             }
         }
 
         // Resolve each pane's bound workflow by session ID; the repo-wide active pointer can change independently.
         let now = super::state::now_secs();
         self.disk.workflow_by_session.clear();
-        for pane in panes {
-            if let Some(fact) = sessions::workflow_id_for(state, pane.short())
-                .and_then(|id| resolve_session_workflow(state, repo, &id, now))
-            {
-                self.disk
-                    .workflow_by_session
-                    .insert(pane.short().to_string(), fact);
+        for seat in seats {
+            for pane in seat.panes {
+                if let Some(fact) = sessions::workflow_id_for(state, pane.short())
+                    .and_then(|id| resolve_session_workflow(state, seat.owner.repo, &id, now))
+                {
+                    self.disk
+                        .workflow_by_session
+                        .insert(pane.short().to_string(), fact);
+                }
             }
         }
-        for (record, liveness) in &self.registry {
-            if *liveness != sessions::Liveness::Live
-                || self.disk.workflow_by_session.contains_key(&record.short)
-                || record.owner_pid != Some(std::process::id())
-            {
-                continue;
-            }
-            if let Some(fact) = sessions::workflow_id_for(state, &record.short)
-                .and_then(|id| resolve_session_workflow(state, repo, &id, now))
-            {
-                self.disk
-                    .workflow_by_session
-                    .insert(record.short.clone(), fact);
+        for seat in seats {
+            let registry = self
+                .disk
+                .owners
+                .get(seat.owner.session_short)
+                .map_or(&[][..], |owned| owned.registry.as_slice());
+            for (record, liveness) in registry {
+                if *liveness != sessions::Liveness::Live
+                    || self.disk.workflow_by_session.contains_key(&record.short)
+                {
+                    continue;
+                }
+                if let Some(fact) = sessions::workflow_id_for(state, &record.short)
+                    .and_then(|id| resolve_session_workflow(state, seat.owner.repo, &id, now))
+                {
+                    self.disk
+                        .workflow_by_session
+                        .insert(record.short.clone(), fact);
+                }
             }
         }
         true
@@ -656,7 +805,9 @@ mod tests {
         // 40 frames inside one throttle window -- the dashboard's own poll is
         // 10-50ms, so this is well under a second of real time.
         for _ in 0..40 {
-            if cache.refresh_if_due(&cfg, &state, owner(&repo), &[], start, || refresher.take()) {
+            if cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], start, || {
+                refresher.take()
+            }) {
                 cache.refresh_attention(&shorts, &counting);
             }
         }
@@ -671,7 +822,9 @@ mod tests {
         refresher.arm();
         let later = start + FACTS_THROTTLE + Duration::from_millis(1);
         for _ in 0..40 {
-            if cache.refresh_if_due(&cfg, &state, owner(&repo), &[], later, || refresher.take()) {
+            if cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], later, || {
+                refresher.take()
+            }) {
                 cache.refresh_attention(&shorts, &counting);
             }
         }
@@ -711,7 +864,7 @@ mod tests {
         // `window::load_for` reads, and a real one would have the refresher's
         // pool read (`fallback::capacity_snapshot` -> `pace::refresh_sources`)
         // store a provider window of its own into this very state dir first.
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || {
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
             Some(FactsSnapshot::default())
         });
 
@@ -787,7 +940,7 @@ mod tests {
         );
 
         let mut cache = FactsCache::new(now);
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || {
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
             Some(FactsSnapshot::default())
         });
 
@@ -840,7 +993,7 @@ mod tests {
         // `window::load_for` reads, and a real one would have the refresher's
         // pool read (`fallback::capacity_snapshot` -> `pace::refresh_sources`)
         // store a provider window of its own into this very state dir first.
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], now, || {
+        cache.refresh_seats_if_due(&state, &[seat_facts(&cfg, owner(&repo))], now, || {
             Some(FactsSnapshot::default())
         });
 
@@ -870,6 +1023,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let refresher = FactsRefresher {
             group_ids: Arc::new(Mutex::new(Vec::new())),
+            owners: Arc::new(Mutex::new(Vec::new())),
             rx,
             stop: Arc::new(AtomicBool::new(false)),
             inline: None,
@@ -883,32 +1037,49 @@ mod tests {
             }
             for (memory_count, unread) in [(4usize, 1usize), (7, 3)] {
                 let _ = tx.send(FactsSnapshot {
-                    mail: Some((unread, 0)),
-                    memory_count,
+                    owners: HashMap::from([(
+                        "sess0000".to_string(),
+                        OwnerSnapshot {
+                            mail: Some((unread, 0)),
+                            memory_count,
+                            registry: Vec::new(),
+                        },
+                    )]),
                     ..FactsSnapshot::default()
                 });
             }
         });
 
         let mut cache = FactsCache::new(Instant::now());
-        cache.disk.mail = Some((0, 0));
-        cache.disk.memory_count = 2;
+        let owned = |cache: &FactsCache| {
+            cache
+                .owner_facts("sess0000")
+                .map(|o| (o.mail, o.memory_count))
+        };
+        cache.disk.owners.insert(
+            "sess0000".to_string(),
+            OwnerFacts {
+                mail: Some((0, 0)),
+                memory_count: 2,
+                ..OwnerFacts::default()
+            },
+        );
         assert!(
-            !cache.apply_snapshot(refresher.take_latest(Instant::now())),
+            !cache.apply_snapshot(refresher.take_latest(Instant::now()), |_| true),
             "a refresher mid-cycle has published nothing to swap in"
         );
         assert_eq!(
-            (cache.disk.mail, cache.disk.memory_count),
-            (Some((0, 0)), 2),
+            owned(&cache),
+            Some((Some((0, 0)), 2)),
             "the tick keeps the facts it already had rather than blanking them"
         );
 
         release.store(true, Ordering::Relaxed);
         publisher.join().expect("the publisher finishes");
-        assert!(cache.apply_snapshot(refresher.take_latest(Instant::now())));
+        assert!(cache.apply_snapshot(refresher.take_latest(Instant::now()), |_| true));
         assert_eq!(
-            (cache.disk.mail, cache.disk.memory_count),
-            (Some((3, 0)), 7),
+            owned(&cache),
+            Some((Some((3, 0)), 7)),
             "the newest snapshot wins; a tick never replays a stale backlog"
         );
     }
@@ -922,20 +1093,16 @@ mod tests {
     fn the_inline_facts_fallback_collects_at_most_once_per_throttle() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = StateDir::from_root(tmp.path().join("state"));
-        let repo = tmp.path().join("repo");
         let cfg = CtxConfig::default();
         let now = Instant::now();
         let (_tx, rx) = mpsc::channel();
         let refresher = FactsRefresher {
             group_ids: Arc::new(Mutex::new(Vec::new())),
+            owners: Arc::new(Mutex::new(Vec::new())),
             rx,
             stop: Arc::new(AtomicBool::new(false)),
             inline: Some(FactsInputs {
                 state: state.clone(),
-                repo: repo.clone(),
-                agent_name: "claude".to_string(),
-                session_short: "sess0000".to_string(),
-                mail_enabled: cfg.mail.enabled,
                 cfg: cfg.clone(),
             }),
             last_inline: std::cell::Cell::new(now.checked_sub(FACTS_THROTTLE).unwrap_or(now)),
@@ -993,9 +1160,12 @@ mod tests {
         .expect("store");
 
         let mut cache = FactsCache::new(Instant::now());
-        cache.refresh_if_due(&cfg, &state, owner(&repo), &[], Instant::now(), || {
-            snapshot(&state, &repo, &cfg)
-        });
+        cache.refresh_seats_if_due(
+            &state,
+            &[seat_facts(&cfg, owner(&repo))],
+            Instant::now(),
+            || snapshot(&state, &repo, &cfg),
+        );
 
         assert_eq!(
             cache.disk.mail_by_session.get(&short).copied(),
@@ -1085,10 +1255,269 @@ mod tests {
             },
         );
 
-        let spend = cache.disk.spend.expect("the owner's own row is not empty");
+        let spend = cache.disk.owners["orch0001"]
+            .spend
+            .expect("the owner's own row is not empty");
         assert_eq!(
             spend.failed, 0,
             "another session's failed delegation is not this footer's failure"
         );
+    }
+
+    /// Two seats in two repos, each with a live record this dashboard owns.
+    struct TwoSeats {
+        _tmp: tempfile::TempDir,
+        state: StateDir,
+        repo_a: PathBuf,
+        repo_b: PathBuf,
+        owners: Vec<OwnerInputs>,
+        guards: Vec<sessions::SessionGuard>,
+        shorts: (String, String),
+    }
+
+    fn two_seats() -> TwoSeats {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        let (repo_a, repo_b) = (tmp.path().join("repo-a"), tmp.path().join("repo-b"));
+        std::fs::create_dir_all(&repo_a).expect("mkdir a");
+        std::fs::create_dir_all(&repo_b).expect("mkdir b");
+        let record_a = sessions::Record::new(
+            "5c0d0a01-4444-4222-8333-555555555555",
+            "claude",
+            &repo_a,
+            sessions::Verb::Chat,
+        );
+        let record_b = sessions::Record::new(
+            "5c0d0b01-4444-4222-8333-555555555555",
+            "claude",
+            &repo_b,
+            sessions::Verb::Chat,
+        );
+        let shorts = (record_a.short.clone(), record_b.short.clone());
+        let guards = vec![
+            sessions::SessionGuard::register(&state, record_a),
+            sessions::SessionGuard::register(&state, record_b),
+        ];
+        let owner_of = |short: &str, repo: &Path| OwnerInputs {
+            short: short.to_string(),
+            repo: repo.to_path_buf(),
+            agent_name: "claude".to_string(),
+            mail_enabled: true,
+        };
+        let owners = vec![owner_of("seat000a", &repo_a), owner_of("seat000b", &repo_b)];
+        TwoSeats {
+            _tmp: tmp,
+            state,
+            repo_a,
+            repo_b,
+            owners,
+            guards,
+            shorts,
+        }
+    }
+
+    #[test]
+    fn a_record_in_no_seats_repo_family_goes_to_the_first_seat() {
+        let seats = two_seats();
+        let elsewhere = seats._tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir");
+        let stray = sessions::Record::new(
+            "5c0d0c01-4444-4222-8333-555555555555",
+            "claude",
+            &elsewhere,
+            sessions::Verb::Chat,
+        );
+        let stray_short = stray.short.clone();
+        let _guard = sessions::SessionGuard::register(&seats.state, stray);
+
+        let snapshot = collect_facts_snapshot(
+            &FactsInputs {
+                state: seats.state.clone(),
+                cfg: CtxConfig::default(),
+            },
+            &seats.owners,
+            &[],
+        );
+
+        let holds = |key: &str, short: &str| {
+            snapshot.owners[key]
+                .registry
+                .iter()
+                .any(|(record, _)| record.short == short)
+        };
+        assert!(
+            holds("seat000a", &stray_short),
+            "single-seat parity: shown on the first seat"
+        );
+        assert!(!holds("seat000b", &stray_short));
+        assert!(
+            holds("seat000b", &seats.shorts.1),
+            "a matching record still goes to its own seat"
+        );
+        assert!(!holds("seat000a", &seats.shorts.1));
+    }
+
+    #[test]
+    fn a_stale_snapshot_never_recreates_a_closed_seats_entry() {
+        let seats = two_seats();
+        let snapshot = collect_facts_snapshot(
+            &FactsInputs {
+                state: seats.state.clone(),
+                cfg: CtxConfig::default(),
+            },
+            &seats.owners,
+            &[],
+        );
+        let mut cache = FactsCache::new(Instant::now());
+        cache.apply_snapshot(Some(snapshot), |key| key == "seat000a");
+        assert!(cache.owner_facts("seat000a").is_some());
+        assert!(
+            cache.owner_facts("seat000b").is_none(),
+            "the closed seat's entry stays gone"
+        );
+    }
+
+    #[test]
+    fn closing_a_seat_prunes_its_spend_fingerprint() {
+        let seats = two_seats();
+        let cfg = CtxConfig::default();
+        let now = Instant::now();
+        let mut cache = FactsCache::new(now);
+        cache
+            .spend_keys
+            .insert("seat000b".to_string(), Default::default());
+        let facts = [SeatFacts {
+            owner: FactsOwner {
+                repo: &seats.repo_a,
+                session_short: "seat000a",
+            },
+            cfg: &cfg,
+            panes: &[],
+        }];
+        cache.refresh_seats_if_due(&seats.state, &facts, now, || None);
+        assert!(!cache.spend_keys.contains_key("seat000b"));
+    }
+
+    #[test]
+    fn refresh_seats_reads_each_seats_workflow_from_its_own_repo_with_one_registry_scan() {
+        let seats = two_seats();
+        let cfg = CtxConfig::default();
+        let classification = || workflow::classify::Classification {
+            intent: workflow::classify::Intent::Feature,
+            complexity: workflow::classify::Complexity::Bounded,
+            risk: workflow::classify::RiskBand::Low,
+            risk_score: 0,
+            changed_files: 1,
+            changed_lines: 10,
+            changed_paths: Vec::new(),
+            declared_scope: true,
+            work_domain: workflow::classify::DomainClassification::default(),
+            risk_measurement: workflow::classify::RiskMeasurement::default(),
+            reasons: Vec::new(),
+        };
+        for (repo, title) in [(&seats.repo_a, "task in a"), (&seats.repo_b, "task in b")] {
+            let wf = workflow::engine::WorkflowState::start(
+                repo.clone(),
+                title.into(),
+                workflow::engine::WorkflowKind::Feature,
+                None,
+                true,
+                classification(),
+            );
+            workflow::engine::save(&seats.state, &wf, true).expect("save workflow");
+        }
+
+        let snapshot = collect_facts_snapshot(
+            &FactsInputs {
+                state: seats.state.clone(),
+                cfg: cfg.clone(),
+            },
+            &seats.owners,
+            &[],
+        );
+        let scanned: HashSet<&str> = snapshot
+            .registry
+            .iter()
+            .map(|(record, _)| record.short.as_str())
+            .collect();
+        assert!(
+            scanned.contains(seats.shorts.0.as_str()) && scanned.contains(seats.shorts.1.as_str()),
+            "the one scan saw both seats' records: {scanned:?}"
+        );
+
+        let now = Instant::now();
+        let mut cache = FactsCache::new(now);
+        let facts = [
+            SeatFacts {
+                owner: FactsOwner {
+                    repo: &seats.repo_a,
+                    session_short: "seat000a",
+                },
+                cfg: &cfg,
+                panes: &[],
+            },
+            SeatFacts {
+                owner: FactsOwner {
+                    repo: &seats.repo_b,
+                    session_short: "seat000b",
+                },
+                cfg: &cfg,
+                panes: &[],
+            },
+        ];
+        cache.refresh_seats_if_due(&seats.state, &facts, now, || Some(snapshot));
+
+        let title_of = |key: &str| {
+            cache
+                .owner_facts(key)
+                .and_then(|o| o.workflow.as_ref())
+                .map(|w| w.title.clone())
+        };
+        assert_eq!(title_of("seat000a").as_deref(), Some("task in a"));
+        assert_eq!(title_of("seat000b").as_deref(), Some("task in b"));
+        drop(seats.guards);
+    }
+
+    #[test]
+    fn assemble_sidebar_excludes_a_view_only_record_from_another_seats_repo() {
+        let seats = two_seats();
+        let snapshot = collect_facts_snapshot(
+            &FactsInputs {
+                state: seats.state.clone(),
+                cfg: CtxConfig::default(),
+            },
+            &seats.owners,
+            &[],
+        );
+        let registry_of = |key: &str| {
+            snapshot
+                .owners
+                .get(key)
+                .map(|o| o.registry.clone())
+                .expect("owner snapshot")
+        };
+        let rows_of = |key: &str| {
+            assemble_sidebar(
+                &[],
+                &registry_of(key),
+                &HashMap::new(),
+                0,
+                0,
+                std::process::id(),
+                super::super::state::now_secs(),
+            )
+            .into_iter()
+            .map(|row| row.short)
+            .collect::<Vec<_>>()
+        };
+        let rows_a = rows_of("seat000a");
+        assert!(rows_a.contains(&seats.shorts.0), "{rows_a:?}");
+        assert!(
+            !rows_a.contains(&seats.shorts.1),
+            "seat A must not list seat B's repo record as a view-only row: {rows_a:?}"
+        );
+        let rows_b = rows_of("seat000b");
+        assert!(rows_b.contains(&seats.shorts.1) && !rows_b.contains(&seats.shorts.0));
+        drop(seats.guards);
     }
 }
