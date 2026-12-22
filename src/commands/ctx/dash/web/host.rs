@@ -7,6 +7,7 @@ use std::net::{Ipv6Addr, TcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::super::commands::CommandSender;
 use super::auth::Auth;
 use super::bridge::Bridge;
 use super::server::{Server, Shared};
@@ -42,6 +43,7 @@ enum Mode {
 pub(in crate::commands::ctx::dash) struct WebHost {
     port: u16,
     state: StateDir,
+    control: CommandSender,
     self_check: Box<dyn Fn() -> bool>,
     verdict: Option<bool>,
     mode: Mode,
@@ -51,15 +53,25 @@ pub(in crate::commands::ctx::dash) struct WebHost {
 }
 
 impl WebHost {
-    pub(in crate::commands::ctx::dash) fn live(port: u16, state: StateDir) -> Self {
+    pub(in crate::commands::ctx::dash) fn live(
+        port: u16,
+        state: StateDir,
+        control: CommandSender,
+    ) -> Self {
         Self::new(
             port,
             state,
+            control,
             Box::new(crate::commands::ctx::proc_tree::passes_self_check),
         )
     }
 
-    fn new(port: u16, state: StateDir, self_check: Box<dyn Fn() -> bool>) -> Self {
+    fn new(
+        port: u16,
+        state: StateDir,
+        control: CommandSender,
+        self_check: Box<dyn Fn() -> bool>,
+    ) -> Self {
         let port_notice = (port == 0).then(|| {
             format!("web UI: web_port 0 is not allowed; using the default {DEFAULT_PORT}")
         });
@@ -68,6 +80,7 @@ impl WebHost {
             port_notice,
             port,
             state,
+            control,
             self_check,
             verdict: None,
             mode: Mode::Off,
@@ -168,6 +181,7 @@ impl WebHost {
             Auth::mint(),
             self.port,
             self.state.clone(),
+            self.control.clone(),
         ));
         let server = Server::start(listeners, Arc::clone(&shared))
             .map_err(|e| format!("cannot start the server: {e}"))?;
@@ -376,7 +390,12 @@ mod tests {
     }
 
     fn host(port: u16, state: &StateDir, passes: bool) -> WebHost {
-        WebHost::new(port, state.clone(), Box::new(move || passes))
+        WebHost::new(
+            port,
+            state.clone(),
+            crate::commands::ctx::dash::commands::channel().0,
+            Box::new(move || passes),
+        )
     }
 
     fn state() -> (tempfile::TempDir, StateDir) {

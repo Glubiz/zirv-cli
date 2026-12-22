@@ -1,6 +1,6 @@
 //! Browser-originated control of the dashboard (the web UI's write path), without the HTTP.
 //!
-//! The web server (a later phase) holds a [`CommandSender`]; the dashboard drains the matching
+//! The web server (`web/control.rs`) holds a [`CommandSender`]; the dashboard drains the matching
 //! [`CommandReceiver`] once per tick, like the clipboard channel, and answers each command on its
 //! own reply channel. Everything here is a decision about what a remote caller may do:
 //!
@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use super::super::approvals::{Decision, Hub, Resolved};
+use super::super::chat::intake::{IntakeAnswer, IntakeQuestion, PlanChoice, model_display_name};
 use super::super::config::EnvLookup;
 use super::super::sessions::{self, KillArgs, NudgeArgs};
 use super::super::state::StateDir;
@@ -24,7 +25,8 @@ use super::pane_rollover::{ErrorLog, push_error};
 use super::reap::insert_fixup;
 use super::seats::{DashSeat, SeatOp};
 use super::selection_clipboard::Notice;
-use super::spawn_policy::fulfill_spawn_request;
+use super::spawn_policy::{SpawnRefusal, fulfill_spawn_request};
+use super::web::view::IntakeIn;
 use super::{spawnreq, ui};
 
 /// The longest message a browser may send, after control characters are stripped.
@@ -35,8 +37,6 @@ const MAX_PER_TICK: usize = 32;
 
 /// What the browser may ask for. Never raw keystrokes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-// Constructed by the web server in the next phase; only tests build them for now.
-#[allow(dead_code)]
 pub(super) enum WebCommand {
     Send {
         short: String,
@@ -53,6 +53,8 @@ pub(super) enum WebCommand {
         conn: u64,
         short: String,
         allow: bool,
+        /// The digest of the request text the browser showed; an allow-once must match the live one.
+        digest: String,
     },
     NewSeat {
         repo: String,
@@ -62,9 +64,36 @@ pub(super) enum WebCommand {
     NewWorker {
         /// The seat's key (`DashSeat::short`).
         seat: String,
-        agent: String,
+        /// `None` takes the seat's own agent.
+        agent: Option<String>,
         prompt: String,
     },
+    /// An answer to the seat-intake question the dashboard has open (the browser's side of it).
+    IntakeAnswer {
+        id: u64,
+        answer: WebAnswer,
+    },
+}
+
+/// How a browser answers an intake question. Indexes are validated against the open question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WebAnswer {
+    Cancel,
+    Skip,
+    Text(String),
+    /// A plan choice by its position in the card; `model` indexes the model list for the
+    /// "different model" choice.
+    Choice {
+        index: usize,
+        model: Option<usize>,
+    },
+}
+
+/// The intake question on screen: its id (new for every question) and what it asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OpenIntake {
+    pub(super) id: u64,
+    pub(super) question: IntakeQuestion,
 }
 
 /// A command that went through.
@@ -115,11 +144,8 @@ pub(super) struct Envelope {
 
 /// The web server's end: cheap to clone, one per connection if it likes.
 #[derive(Clone)]
-// Held by the web server in the next phase; nothing in this crate sends yet.
-#[allow(dead_code)]
 pub(super) struct CommandSender(mpsc::Sender<Envelope>);
 
-#[allow(dead_code)]
 impl CommandSender {
     /// Queue a command; the receiver yields its outcome once the dashboard has run it.
     pub(super) fn submit(&self, command: WebCommand) -> Result<mpsc::Receiver<Outcome>, Refusal> {
@@ -132,6 +158,23 @@ impl CommandSender {
 }
 
 pub(super) struct CommandReceiver(mpsc::Receiver<Envelope>);
+
+#[cfg(test)]
+impl CommandReceiver {
+    /// The next queued command, taken off the queue without running it.
+    pub(super) fn pending(&self) -> Option<WebCommand> {
+        self.0.try_recv().ok().map(|envelope| envelope.command)
+    }
+
+    /// Answers the next queued command with what `answer` makes of it; false when none waits.
+    pub(super) fn answer_next(&self, answer: impl FnOnce(&WebCommand) -> Outcome) -> bool {
+        let Ok(envelope) = self.0.try_recv() else {
+            return false;
+        };
+        let _ = envelope.reply.send(answer(&envelope.command));
+        true
+    }
+}
 
 pub(super) fn channel() -> (CommandSender, CommandReceiver) {
     let (tx, rx) = mpsc::channel();
@@ -150,6 +193,11 @@ pub(super) struct Control<'c, 'a> {
     pub(super) active: usize,
     /// The same slot the keyboard's new-seat dialog fills; applied at the top of the next tick.
     pub(super) pending_seat_op: &'c mut Option<SeatOp>,
+    /// The open intake question (if any), the channel its answer goes back on, and the overlay
+    /// showing it: whichever side answers first takes the reply and closes the other.
+    pub(super) intake_open: Option<&'c OpenIntake>,
+    pub(super) intake_reply: &'c mut Option<mpsc::Sender<IntakeAnswer>>,
+    pub(super) overlay: &'c mut ui::Overlay,
     pub(super) errors: &'c mut ErrorLog,
     pub(super) notices: &'c mut Vec<Notice>,
 }
@@ -256,13 +304,19 @@ fn apply(command: WebCommand, cx: &mut Control<'_, '_>) -> Outcome {
         WebCommand::Send { short, text } => send(&short, &text, cx),
         WebCommand::Interrupt { short } => interrupt(&short, cx),
         WebCommand::Stop { short } => stop(&short, cx),
-        WebCommand::Approve { conn, short, allow } => approve(conn, &short, allow, cx),
+        WebCommand::Approve {
+            conn,
+            short,
+            allow,
+            digest,
+        } => approve(conn, &short, allow, &digest, cx),
         WebCommand::NewSeat { repo, agent, task } => new_seat(&repo, agent, task, cx),
         WebCommand::NewWorker {
             seat,
             agent,
             prompt,
         } => new_worker(&seat, agent, prompt, cx),
+        WebCommand::IntakeAnswer { id, answer } => intake_answer(id, answer, cx),
     }
 }
 
@@ -290,12 +344,18 @@ fn send(short: &str, text: &str, cx: &mut Control<'_, '_>) -> Outcome {
             )),
         };
     }
-    if foreign_record(cx.state, short).is_none() {
+    let Some(record) = foreign_record(cx.state, short) else {
         return Err(not_found(short));
-    }
+    };
     // Mail plus a wake-up marker, exactly what `zirv ctx nudge` does: never typed into a TTY.
-    let Some(repo) = cx.seats.first().map(|seat| seat.repo.clone()) else {
-        return Err(Refusal::new(RefusalKind::Unavailable, "no seat is open"));
+    // It is sent from the target's own repo, so that repo's mail settings and slug apply.
+    let repo = if record.repo.is_dir() {
+        record.repo.clone()
+    } else {
+        cx.seats
+            .get(cx.active)
+            .map(|seat| seat.repo.clone())
+            .ok_or_else(|| Refusal::new(RefusalKind::Unavailable, "no seat is open"))?
     };
     let args = NudgeArgs {
         prefix: short.to_string(),
@@ -391,7 +451,7 @@ fn stop(short: &str, cx: &mut Control<'_, '_>) -> Outcome {
     Ok(Reply::Done(first_line(&out, "stopped")))
 }
 
-fn approve(conn: u64, short: &str, allow: bool, cx: &mut Control<'_, '_>) -> Outcome {
+fn approve(conn: u64, short: &str, allow: bool, digest: &str, cx: &mut Control<'_, '_>) -> Outcome {
     if own_seat(cx.seats, short).is_none() {
         return match foreign_record(cx.state, short) {
             Some(record) => Err(read_only(&record, "an approval")),
@@ -412,13 +472,17 @@ fn approve(conn: u64, short: &str, allow: bool, cx: &mut Control<'_, '_>) -> Out
     } else {
         Decision::Deny
     };
-    match hub.resolve_conn(conn, short, decision) {
+    match hub.resolve_conn(conn, short, decision, digest) {
         Resolved::Sent => Ok(Reply::Done(
             if allow { "allowed once" } else { "denied" }.to_string(),
         )),
         Resolved::NotFullyShown => Err(Refusal::new(
             RefusalKind::Conflict,
-            "that command is not shown in full, so it cannot be allowed from here; answer in its pane",
+            "that command is too long to show in full, so it cannot be allowed from here; answer in its pane",
+        )),
+        Resolved::DigestMismatch => Err(Refusal::new(
+            RefusalKind::Conflict,
+            "that request is not the one you were shown; answer in its pane (^A g goes there)",
         )),
         Resolved::InPane => Err(in_pane()),
         Resolved::Nothing => Err(Refusal::new(
@@ -429,6 +493,106 @@ fn approve(conn: u64, short: &str, allow: bool, cx: &mut Control<'_, '_>) -> Out
             RefusalKind::BadRequest,
             "only allow once or deny can be answered from here",
         )),
+    }
+}
+
+/// Answer the open intake question from the browser. The overlay and the browser share one reply
+/// channel: the first answer takes it and closes the overlay, every later one is a conflict.
+fn intake_answer(id: u64, answer: WebAnswer, cx: &mut Control<'_, '_>) -> Outcome {
+    let late = || {
+        Refusal::new(
+            RefusalKind::Conflict,
+            "that question was already answered or is gone",
+        )
+    };
+    let Some(open) = cx.intake_open.filter(|open| open.id == id) else {
+        return Err(late());
+    };
+    if cx.intake_reply.is_none() {
+        return Err(late());
+    }
+    let answer = match (answer, &open.question) {
+        (WebAnswer::Cancel, _) => IntakeAnswer::Cancel,
+        (WebAnswer::Skip, IntakeQuestion::Clarify { .. }) => IntakeAnswer::Skip,
+        (WebAnswer::Text(text), IntakeQuestion::Clarify { .. }) if !text.trim().is_empty() => {
+            IntakeAnswer::Answer(text.trim().to_string())
+        }
+        (WebAnswer::Choice { index, model }, IntakeQuestion::Plan { card, .. }) => {
+            let Some(&choice) = card.choices.get(index) else {
+                return Err(Refusal::new(RefusalKind::BadRequest, "no such choice"));
+            };
+            let model_ok = match (choice, model) {
+                (PlanChoice::DifferentModel, Some(m)) => m < card.model_choices.len(),
+                (PlanChoice::DifferentModel, None) => false,
+                (_, None) => true,
+                (_, Some(_)) => false,
+            };
+            if !model_ok {
+                return Err(Refusal::new(
+                    RefusalKind::BadRequest,
+                    "pick a model for that choice",
+                ));
+            }
+            IntakeAnswer::Choice { choice, model }
+        }
+        _ => {
+            return Err(Refusal::new(
+                RefusalKind::BadRequest,
+                "that answer does not fit the question",
+            ));
+        }
+    };
+    if let Some(reply) = cx.intake_reply.take() {
+        let _ = reply.send(answer);
+    }
+    if matches!(cx.overlay, ui::Overlay::SeatIntake(_)) {
+        *cx.overlay = ui::Overlay::None;
+    }
+    Ok(Reply::Done("answered".to_string()))
+}
+
+/// The open question as the browser draws it.
+pub(super) fn intake_view(open: &OpenIntake) -> IntakeIn {
+    match &open.question {
+        IntakeQuestion::Clarify { question } => IntakeIn {
+            id: open.id,
+            kind: "clarify",
+            title: "New seat: one question".to_string(),
+            lines: vec![question.clone()],
+            choices: Vec::new(),
+            models: Vec::new(),
+            model_at: None,
+        },
+        IntakeQuestion::Plan { card, fallback } => {
+            let mut lines = Vec::new();
+            if let Some((warning, details)) = fallback {
+                lines.push(warning.clone());
+                lines.push(details.clone());
+            }
+            lines.push(card.sentence.clone());
+            lines.extend(
+                card.seat_rows
+                    .iter()
+                    .chain([&card.workflow_row, &card.why_row])
+                    .map(|(label, value)| format!("{label}: {value}")),
+            );
+            IntakeIn {
+                id: open.id,
+                kind: "plan",
+                title: "New seat: plan".to_string(),
+                lines,
+                choices: card.choices.iter().map(|c| c.text().to_string()).collect(),
+                models: card
+                    .model_choices
+                    .iter()
+                    .map(|seat| model_display_name(&seat.harness, &seat.model))
+                    .collect(),
+                model_at: card
+                    .choices
+                    .iter()
+                    .position(|c| *c == PlanChoice::DifferentModel),
+            }
+        }
     }
 }
 
@@ -461,21 +625,25 @@ fn new_seat(
         ));
     };
     let message = format!(
-        "opening a seat in {}; its intake questions are asked in the dashboard",
+        "opening a seat in {}; its intake questions are asked here and in the dashboard",
         repo.display()
     );
-    // Seam for the browser relay: the intake dialog is driven from `Overlay::SeatIntake` in the
-    // dashboard today; relaying each question and answer here is the next phase.
+    // The intake questions then show in the overlay and, through `OpenIntake`, in the browser.
     *cx.pending_seat_op = Some(SeatOp::Open { repo, agent, task });
     Ok(Reply::Accepted(message))
 }
 
-fn new_worker(seat_key: &str, agent: String, prompt: String, cx: &mut Control<'_, '_>) -> Outcome {
-    let (agent, prompt) = (agent.trim().to_string(), prompt.trim().to_string());
-    if agent.is_empty() || prompt.is_empty() {
+fn new_worker(
+    seat_key: &str,
+    agent: Option<String>,
+    prompt: String,
+    cx: &mut Control<'_, '_>,
+) -> Outcome {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
         return Err(Refusal::new(
             RefusalKind::BadRequest,
-            "a worker needs an agent and a prompt",
+            "a worker needs a prompt",
         ));
     }
     let Some(index) = cx.seats.iter().position(|seat| seat.short == seat_key) else {
@@ -485,6 +653,10 @@ fn new_worker(seat_key: &str, agent: String, prompt: String, cx: &mut Control<'_
         ));
     };
     let seat = &mut cx.seats[index];
+    let agent = agent
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| seat.agent_name.clone());
     let req = overlay_spawn_request(agent, prompt, &seat.repo, &seat.short);
     let mut scratch = Scratch::new();
     let panes_before = seat.panes.len();
@@ -511,21 +683,20 @@ fn new_worker(seat_key: &str, agent: String, prompt: String, cx: &mut Control<'_
             push_spawn_notice(cx, &note, advisory.as_deref());
             Ok(Reply::Done(note))
         }
-        Err(refusal) => {
-            let kind = if refusal.reason.contains(PANE_LIMIT_REASON) {
-                RefusalKind::PaneCap
-            } else if refusal.retryable {
-                RefusalKind::Conflict
-            } else {
-                RefusalKind::Policy
-            };
-            Err(Refusal::new(kind, refusal.reason))
-        }
+        Err(refusal) => Err(Refusal::new(spawn_refusal_kind(&refusal), refusal.reason)),
     }
 }
 
-/// The start of `fulfill_spawn_request`'s pane-cap refusal text.
-const PANE_LIMIT_REASON: &str = "pane limit reached";
+/// The pane cap is a typed flag on the refusal, never a match on its text.
+fn spawn_refusal_kind(refusal: &SpawnRefusal) -> RefusalKind {
+    if refusal.pane_cap {
+        RefusalKind::PaneCap
+    } else if refusal.retryable {
+        RefusalKind::Conflict
+    } else {
+        RefusalKind::Policy
+    }
+}
 
 fn push_spawn_notice(cx: &mut Control<'_, '_>, note: &str, advisory: Option<&str>) {
     let now = Instant::now();
@@ -690,6 +861,49 @@ mod tests {
         seats: &mut [DashSeat<'_>],
         pending: &mut Option<SeatOp>,
     ) -> Outcome {
+        run_with(command, rig, seats, pending, &mut IntakeRig::none())
+    }
+
+    /// The intake side of a control context: what is open, where its answer goes, what shows it.
+    struct IntakeRig {
+        open: Option<OpenIntake>,
+        reply: Option<mpsc::Sender<IntakeAnswer>>,
+        overlay: ui::Overlay,
+    }
+
+    impl IntakeRig {
+        fn none() -> Self {
+            Self {
+                open: None,
+                reply: None,
+                overlay: ui::Overlay::None,
+            }
+        }
+
+        /// A clarify question shown in the overlay, with the receiving end of its reply.
+        fn clarify(id: u64) -> (Self, mpsc::Receiver<IntakeAnswer>) {
+            let question = IntakeQuestion::Clarify {
+                question: "Which part should change?".to_string(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let rig = Self {
+                overlay: ui::Overlay::SeatIntake(
+                    crate::commands::ctx::chat::intake::IntakeDialog::new(&question),
+                ),
+                open: Some(OpenIntake { id, question }),
+                reply: Some(tx),
+            };
+            (rig, rx)
+        }
+    }
+
+    fn run_with(
+        command: WebCommand,
+        rig: &Rig,
+        seats: &mut [DashSeat<'_>],
+        pending: &mut Option<SeatOp>,
+        intake: &mut IntakeRig,
+    ) -> Outcome {
         let env = |k: &str| rig.env.get(k).cloned();
         let (tx, rx) = channel();
         let outcome = tx.submit(command).expect("queue");
@@ -703,6 +917,9 @@ mod tests {
             pane_size: (80, 24),
             active: 0,
             pending_seat_op: pending,
+            intake_open: intake.open.as_ref(),
+            intake_reply: &mut intake.reply,
+            overlay: &mut intake.overlay,
             errors: &mut errors,
             notices: &mut notices,
         };
@@ -781,6 +998,7 @@ mod tests {
                 conn: 1,
                 short: short.clone(),
                 allow: true,
+                digest: String::new(),
             },
         ] {
             let refusal = run(command, &rig, &mut [], &mut pending).expect_err("read-only");
@@ -854,6 +1072,7 @@ mod tests {
             conn: 1,
             short: String::new(),
             allow: true,
+            digest: String::new(),
         }) else {
             unreachable!("constructed as Approve")
         };
@@ -872,7 +1091,7 @@ mod tests {
         let refusal = run(
             WebCommand::NewWorker {
                 seat,
-                agent: "claude".to_string(),
+                agent: Some("claude".to_string()),
                 prompt: "do the work".to_string(),
             },
             &rig,
@@ -952,5 +1171,162 @@ mod tests {
         );
         assert!(pending.is_none());
         let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn pane_cap_is_detected_without_matching_message_text() {
+        // The kind follows the typed flag: other wording is still the cap, and the cap's old
+        // wording on an ordinary policy refusal is not.
+        assert_eq!(
+            spawn_refusal_kind(&SpawnRefusal::pane_cap("too many")),
+            RefusalKind::PaneCap
+        );
+        assert_eq!(
+            spawn_refusal_kind(&SpawnRefusal::policy("pane limit reached (0 live panes)")),
+            RefusalKind::Policy
+        );
+        assert_eq!(
+            spawn_refusal_kind(&SpawnRefusal::channel("channel down")),
+            RefusalKind::Conflict
+        );
+    }
+
+    #[test]
+    fn foreign_send_mails_from_the_target_sessions_repo() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut seats = vec![open_seat(
+            &rig.state,
+            &env,
+            &rig.repo,
+            &CtxConfig::default(),
+        )];
+        // The target lives in another repo whose own settings cap a message at 64 bytes: that
+        // repo's mail limits apply to the send, not the first seat's (4096).
+        let other = rig._tmp.path().join("other-repo");
+        std::fs::create_dir_all(other.join(".zirv")).expect("mkdir");
+        std::fs::write(
+            other.join(".zirv").join("ctx.toml"),
+            "[mail]\nmax_message_bytes = 64\n",
+        )
+        .expect("config");
+        let mut record = sessions::Record::new(
+            "dddddddd-2222-4333-8444-555555555555",
+            "claude",
+            &other,
+            Verb::Exec,
+        );
+        record.pid = std::process::id();
+        let short = record.short.clone();
+        let slug = record.repo_slug.clone();
+        let _guard = SessionGuard::register(&rig.state, record);
+        let mut pending = None;
+        let reply = run(
+            WebCommand::Send {
+                short: short.clone(),
+                text: "long ".repeat(40),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert!(reply.is_ok(), "{reply:?}");
+        let listed =
+            crate::commands::ctx::mail::list(&rig.state, &slug, None, Some(&short)).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].1.body.contains("[truncated"),
+            "the target repo's 64-byte cap applied: {}",
+            listed[0].1.body
+        );
+        let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn an_intake_question_reaches_the_browser_and_the_first_answer_wins() {
+        let rig = rig();
+        let (mut intake, answers) = IntakeRig::clarify(9);
+        // The question is published for the browser with its id.
+        let open = intake.open.clone().expect("open");
+        let view = intake_view(&open);
+        assert_eq!((view.id, view.kind), (9, "clarify"));
+        // The browser answers first: the overlay closes and the intake thread gets the text.
+        let mut pending = None;
+        let reply = run_with(
+            WebCommand::IntakeAnswer {
+                id: 9,
+                answer: WebAnswer::Text("  the parser  ".to_string()),
+            },
+            &rig,
+            &mut [],
+            &mut pending,
+            &mut intake,
+        );
+        assert!(reply.is_ok(), "{reply:?}");
+        assert_eq!(
+            answers.try_recv(),
+            Ok(IntakeAnswer::Answer("the parser".to_string()))
+        );
+        assert!(matches!(intake.overlay, ui::Overlay::None));
+        assert!(intake.reply.is_none());
+        // The overlay answering first is the other order: the reply is already taken.
+        let (mut intake, answers) = IntakeRig::clarify(10);
+        let mut overlay = std::mem::replace(&mut intake.overlay, ui::Overlay::None);
+        super::super::seats::drive_intake_dialog(
+            &mut overlay,
+            &mut intake.reply,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(answers.try_recv(), Ok(IntakeAnswer::Cancel));
+        let late = run_with(
+            WebCommand::IntakeAnswer {
+                id: 10,
+                answer: WebAnswer::Text("too late".to_string()),
+            },
+            &rig,
+            &mut [],
+            &mut pending,
+            &mut intake,
+        );
+        assert_eq!(late.expect_err("late").kind, RefusalKind::Conflict);
+        assert!(
+            answers.try_recv().is_err(),
+            "nothing more reached the thread"
+        );
+    }
+
+    #[test]
+    fn a_late_intake_answer_is_a_conflict() {
+        let rig = rig();
+        let mut pending = None;
+        let (mut intake, answers) = IntakeRig::clarify(3);
+        let first = WebCommand::IntakeAnswer {
+            id: 3,
+            answer: WebAnswer::Skip,
+        };
+        assert!(run_with(first.clone(), &rig, &mut [], &mut pending, &mut intake).is_ok());
+        assert_eq!(answers.try_recv(), Ok(IntakeAnswer::Skip));
+        // The same answer again, an answer for another id, and one with nothing open: all conflicts.
+        let again = run_with(first, &rig, &mut [], &mut pending, &mut intake);
+        assert_eq!(again.expect_err("answered").kind, RefusalKind::Conflict);
+        let (mut other, _rx) = IntakeRig::clarify(4);
+        let wrong_id = run_with(
+            WebCommand::IntakeAnswer {
+                id: 3,
+                answer: WebAnswer::Cancel,
+            },
+            &rig,
+            &mut [],
+            &mut pending,
+            &mut other,
+        );
+        assert_eq!(
+            wrong_id.expect_err("another question").kind,
+            RefusalKind::Conflict
+        );
+        assert!(other.reply.is_some(), "the open question is untouched");
     }
 }

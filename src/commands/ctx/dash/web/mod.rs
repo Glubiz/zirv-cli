@@ -22,6 +22,7 @@
 
 pub(super) mod auth;
 pub(super) mod bridge;
+pub(super) mod control;
 pub(super) mod glue;
 pub(super) mod host;
 pub(super) mod screen;

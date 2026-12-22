@@ -306,6 +306,40 @@ impl Request {
         Some(self.cleaned_details())
     }
 
+    /// A hash of exactly what a browser is shown for this request. An allow-once from the browser
+    /// must echo it back, so it can only be answered for the text the operator actually saw.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let fields = [
+            self.id.as_str(),
+            &self.nonce.to_string(),
+            &self.tool,
+            &self.command,
+            self.cwd.as_deref().unwrap_or_default(),
+            self.reason.as_deref().unwrap_or_default(),
+            if self.outside_sandbox {
+                "outside"
+            } else {
+                "inside"
+            },
+        ];
+        let mut hasher = Sha256::new();
+        for field in fields {
+            hasher.update(field.as_bytes());
+            hasher.update([0u8]);
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// The full command is on offer: it was not clipped at `COMMAND_COLS`.
+    pub fn command_complete(&self) -> bool {
+        !(self.command.ends_with('\u{2026}') && self.command.chars().count() >= COMMAND_COLS)
+    }
+
     pub fn waited_secs(&self) -> u64 {
         now_secs().saturating_sub(self.ts)
     }
@@ -750,6 +784,8 @@ pub enum Resolved {
     NotFullyShown,
     /// The harness offered no "always allow" rule for this request, so there is nothing to apply.
     NoAlways,
+    /// A browser answered for text other than the live request's (it changed, or the digest was wrong).
+    DigestMismatch,
     /// The hold already ended; the pane's own dialog is the only way to answer.
     #[cfg_attr(not(unix), allow(dead_code))]
     InPane,
@@ -1038,8 +1074,15 @@ impl Hub {
 
 impl Hub {
     /// Answer one named request for a remote caller (the browser): allow once or deny only.
-    /// Always-allow and release are refused outright, and an allow needs the request shown in full.
-    pub fn resolve_conn(&mut self, conn: u64, short: &str, decision: Decision) -> Resolved {
+    /// Always-allow and release are refused outright. An allow must carry the digest of the live
+    /// request (what the page showed in full); a deny needs nothing, refusing blind is safe.
+    pub fn resolve_conn(
+        &mut self,
+        conn: u64,
+        short: &str,
+        decision: Decision,
+        digest: &str,
+    ) -> Resolved {
         if !matches!(decision, Decision::Allow | Decision::Deny) {
             return Resolved::Refused;
         }
@@ -1050,8 +1093,14 @@ impl Hub {
         else {
             return Resolved::Nothing;
         };
-        if decision == Decision::Allow && !self.items[pos].request.fully_shown {
-            return Resolved::NotFullyShown;
+        if decision == Decision::Allow {
+            let request = &self.items[pos].request;
+            if !request.command_complete() {
+                return Resolved::NotFullyShown;
+            }
+            if request.digest() != digest {
+                return Resolved::DigestMismatch;
+            }
         }
         #[cfg(unix)]
         {
@@ -1610,7 +1659,7 @@ mod tests {
         assert_eq!(hub.resolve_current(Decision::AllowAlways), Resolved::InPane);
     }
 
-    /// A hub holding one request per `(conn, short, fully_shown)` whose hook is still waiting on `rx`.
+    /// A hub holding one request per `(conn, short, command_complete)` whose hook is still waiting on `rx`.
     #[cfg(unix)]
     fn hub_with_waiting_hooks(
         specs: &[(u64, &str, bool)],
@@ -1618,9 +1667,11 @@ mod tests {
     ) -> (Hub, Vec<mpsc::Receiver<Decision>>) {
         let requests = specs
             .iter()
-            .map(|(conn, short, fully_shown)| {
+            .map(|(conn, short, complete)| {
                 let mut req = request(short);
-                req.fully_shown = *fully_shown;
+                if !complete {
+                    req.command = format!("{}\u{2026}", "x".repeat(COMMAND_COLS - 1));
+                }
                 (*conn, req)
             })
             .collect();
@@ -1636,27 +1687,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resolve_conn_allows_once_only_a_fully_shown_request() {
+    fn browser_allow_needs_the_digest_of_the_live_request() {
         let tmp = tempfile::tempdir().expect("tmp");
         let (mut hub, hooks) =
-            hub_with_waiting_hooks(&[(1, "aaaa", false), (2, "bbbb", true)], tmp.path());
-        assert_eq!(
-            hub.resolve_conn(1, "aaaa", Decision::Allow),
-            Resolved::NotFullyShown
-        );
+            hub_with_waiting_hooks(&[(1, "aaaa", true), (2, "bbbb", false)], tmp.path());
+        let digest = |hub: &Hub, conn: u64| {
+            hub.items()
+                .iter()
+                .find(|item| item.conn == conn)
+                .map(|item| item.request.digest())
+                .expect("item")
+        };
+        let (first, second) = (digest(&hub, 1), digest(&hub, 2));
+        assert_ne!(first, second, "each request has its own digest");
+        // No digest, a wrong digest, or another request's digest never allows.
+        for wrong in ["", "deadbeef", second.as_str()] {
+            assert_eq!(
+                hub.resolve_conn(1, "aaaa", Decision::Allow, wrong),
+                Resolved::DigestMismatch
+            );
+        }
         assert!(hooks[0].try_recv().is_err(), "nothing was sent for it");
-        assert_eq!(hub.count(), 2);
         // The connection and the session must both match.
         assert_eq!(
-            hub.resolve_conn(2, "aaaa", Decision::Allow),
+            hub.resolve_conn(1, "bbbb", Decision::Allow, &first),
             Resolved::Nothing
         );
-        assert_eq!(hub.resolve_conn(2, "bbbb", Decision::Allow), Resolved::Sent);
-        assert_eq!(hooks[1].try_recv(), Ok(Decision::Allow));
-        assert_eq!(hub.count(), 1);
-        // A deny needs no full view: refusing blind is always safe.
-        assert_eq!(hub.resolve_conn(1, "aaaa", Decision::Deny), Resolved::Sent);
-        assert_eq!(hooks[0].try_recv(), Ok(Decision::Deny));
+        // A command clipped at the cap is never allowed from the browser, digest or not.
+        assert_eq!(
+            hub.resolve_conn(2, "bbbb", Decision::Allow, &second),
+            Resolved::NotFullyShown
+        );
+        assert_eq!(hub.count(), 2);
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Allow, &first),
+            Resolved::Sent
+        );
+        assert_eq!(hooks[0].try_recv(), Ok(Decision::Allow));
+        // A deny needs no digest: refusing blind is always safe.
+        assert_eq!(
+            hub.resolve_conn(2, "bbbb", Decision::Deny, ""),
+            Resolved::Sent
+        );
+        assert_eq!(hooks[1].try_recv(), Ok(Decision::Deny));
     }
 
     #[cfg(unix)]
@@ -1665,7 +1738,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let (mut hub, hooks) = hub_with_waiting_hooks(&[(1, "aaaa", true)], tmp.path());
         for decision in [Decision::AllowAlways, Decision::Release] {
-            assert_eq!(hub.resolve_conn(1, "aaaa", decision), Resolved::Refused);
+            assert_eq!(hub.resolve_conn(1, "aaaa", decision, ""), Resolved::Refused);
         }
         assert!(hooks[0].try_recv().is_err(), "the hook heard nothing");
         assert_eq!(hub.count(), 1, "the request is still pending");
@@ -1677,13 +1750,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut released = request("aaaa");
         released.released = true;
+        let digest = released.digest();
         let mut hub = hub_with(vec![(1, released)], tmp.path());
         assert_eq!(
-            hub.resolve_conn(1, "aaaa", Decision::Allow),
+            hub.resolve_conn(1, "aaaa", Decision::Allow, &digest),
             Resolved::InPane
         );
         assert_eq!(
-            hub.resolve_conn(1, "aaaa", Decision::Deny),
+            hub.resolve_conn(1, "aaaa", Decision::Deny, &digest),
             Resolved::InPane
         );
         assert_eq!(hub.count(), 1);

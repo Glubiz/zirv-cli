@@ -329,8 +329,8 @@ fn run_dashboard_inner(
     let mut pending_press: Option<PendingPress> = None;
     // Receive clipboard fallback results without blocking the render loop (#697).
     let (clipboard_tx, clipboard_rx) = mpsc::channel::<ClipboardOutcome>();
-    // The browser's control channel; the web server takes the sender in the next phase.
-    let (_control_tx, control_rx) = commands::channel();
+    // The browser's control channel: the web host's server holds the sender.
+    let (control_tx, control_rx) = commands::channel();
     // Hold native Ctrl+C confirmation in dashboard state across pane changes (#490).
     let mut native_ctrl_c: Option<Instant> = None;
     // Refresh hot-poll time only on operator input, not streaming pane output.
@@ -344,7 +344,7 @@ fn run_dashboard_inner(
     };
     let mut facts_cache = FactsCache::new(Instant::now());
     // The local web UI: hosted while a pane lives, dropped (port released) with the dashboard.
-    let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone());
+    let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone(), control_tx);
     let mut last_web_publish = Instant::now()
         .checked_sub(WEB_PUBLISH_EVERY)
         .unwrap_or_else(Instant::now);
@@ -448,6 +448,9 @@ fn run_dashboard_inner(
     let mut pending_seats: Vec<seats::PendingSeat> = Vec::new();
     // Where the open intake dialog's answer goes: back to the pending seat's waiting thread.
     let mut intake_reply: Option<mpsc::Sender<super::chat::intake::IntakeAnswer>> = None;
+    // The question that reply answers, with an id the browser quotes back; only live while `intake_reply` is.
+    let mut intake_open: Option<commands::OpenIntake> = None;
+    let mut intake_seq: u64 = 0;
     // The pane an approval's `g` named in another seat, selected once that seat's rows exist.
     let mut goto_after_switch: Option<String> = None;
     // Task B: per-pane dedup for the orchestrator mail advisory
@@ -524,6 +527,11 @@ fn run_dashboard_inner(
             overlay =
                 ui::Overlay::SeatIntake(super::chat::intake::IntakeDialog::new(&ask.question));
             intake_reply = Some(ask.reply);
+            intake_seq += 1;
+            intake_open = Some(commands::OpenIntake {
+                id: intake_seq,
+                question: ask.question,
+            });
         }
         // The key overlay closes itself: the key stays on screen only briefly.
         if let ui::Overlay::WebKey(_, opened) = &overlay
@@ -961,6 +969,9 @@ fn run_dashboard_inner(
                 pane_size,
                 active,
                 pending_seat_op: &mut pending_seat_op,
+                intake_open: intake_open.as_ref().filter(|_| intake_reply.is_some()),
+                intake_reply: &mut intake_reply,
+                overlay: &mut overlay,
                 errors: &mut errors,
                 notices: &mut notices,
             },
@@ -1010,13 +1021,18 @@ fn run_dashboard_inner(
         if web.is_hosting() && due(last_web_publish, facts_now, WEB_PUBLISH_EVERY) {
             last_web_publish = facts_now;
             web.publish(|| {
-                web::glue::overview_input(
+                let mut input = web::glue::overview_input(
                     &seats,
                     active,
                     &facts_cache,
                     approvals_hub.as_ref(),
                     super::state::now_secs(),
-                )
+                );
+                input.intake = intake_open
+                    .as_ref()
+                    .filter(|_| intake_reply.is_some())
+                    .map(commands::intake_view);
+                input
             });
         }
         let seat = &mut seats[active];
@@ -4155,7 +4171,11 @@ mod tests {
     #[test]
     fn ctrl_a_u_never_replaces_an_open_dialog() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let web = web::host::WebHost::live(0, StateDir::from_root(tmp.path().to_path_buf()));
+        let web = web::host::WebHost::live(
+            0,
+            StateDir::from_root(tmp.path().to_path_buf()),
+            commands::channel().0,
+        );
         let now = Instant::now();
         let question = crate::commands::ctx::chat::intake::IntakeQuestion::Clarify {
             question: "Which part?".to_string(),

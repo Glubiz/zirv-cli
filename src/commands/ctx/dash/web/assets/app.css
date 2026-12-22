@@ -83,3 +83,32 @@ h2{margin:0 0 10px;font-size:15px}
 .screen{background:var(--term-bg);color:var(--term-fg);font:13px/1.25 var(--mono);padding:12px;border-radius:10px;overflow:auto;margin:0;max-height:70vh;white-space:pre}
 .screen .cur{outline:1px solid var(--term-fg)}
 .ro{font-size:12.5px;color:var(--mut)}
+
+.controls{display:flex;flex-direction:column;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
+.controls:empty{display:none}
+.approvals{display:flex;flex-direction:column;gap:12px}
+.approval{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:10px;padding:12px 16px;display:flex;flex-direction:column;gap:8px}
+.approval h2{margin:0;color:var(--warn-ink)}
+.cmd{margin:0;padding:10px 12px;background:var(--term-bg);color:var(--term-fg);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+.compose,.form{display:flex;flex-direction:column;gap:8px}
+.field{display:flex;flex-direction:column;gap:4px}
+label,legend{font-weight:600}
+textarea,select,.field input,.form input[type=text]{font:inherit;border:1px solid var(--line);border-radius:8px;padding:9px 12px;background:var(--bg);color:var(--ink);width:100%}
+textarea{resize:vertical;min-height:72px}
+.ctl-row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.btn.danger{border-color:var(--bad-ink);color:var(--bad-ink)}
+.status{margin:0;min-height:1.4em;font-size:13px}
+.status.ok{color:var(--ok-ink)}
+.status.warn{color:var(--warn-ink)}
+.status.bad,.bad-text{color:var(--bad-ink);font-weight:600}
+.status.busy{color:var(--mut)}
+.forms{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 18px}
+.forms summary{cursor:pointer;font-weight:600;min-height:32px;display:flex;align-items:center}
+.form-row{display:flex;flex-wrap:wrap;gap:24px;margin-top:12px}
+.form-row .form{flex:1 1 320px;min-width:0}
+.dialog{position:fixed;right:20px;bottom:20px;z-index:20;width:min(460px,calc(100vw - 40px));max-height:calc(100vh - 40px);overflow:auto;background:var(--panel);border:2px solid var(--accent);border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;gap:10px;box-shadow:0 8px 32px rgba(0,0,0,.25)}
+.dialog h2{margin:0;font-size:17px}
+.dialog-body p{margin:0 0 6px}
+.choices{border:1px solid var(--line);border-radius:8px;padding:8px 12px;display:flex;flex-direction:column;gap:6px}
+.choice{display:flex;gap:8px;align-items:center;min-height:32px}
+.choice label{font-weight:400}
