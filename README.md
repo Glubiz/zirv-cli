@@ -760,14 +760,19 @@ Other dashboards below); it never grants more than the keyboard does.
   `POST /api/control/challenge`, which answers 204, never echoes, and refuses any request
   carrying an `Origin` so no page can reach it; the peer must echo the nonce within 2
   s); the peer's process ancestry has no agent edge and no pid the registry lists as a
-  supervised child (a registry record can only refuse here, never grant); the peer runs
-  the very same zirv binary (canonical executable path, not just a file named `zirv`; an
-  unreadable or replaced image refuses), so a dev build next to the installed one never
-  matches and falls back to mail and stop, as does an old dashboard after an in-place
-  upgrade on Linux (its exe shows as deleted) or when the install path changes (on macOS a
-  binary replaced at the same path still matches); and its pid and start stamp are the same
-  before and after. The host verifies the OWNER the same way before it writes a byte (the socket's peer pid is the registry's `owner_pid`, the
-  same binary, clean ancestry), because agents can write the state dir and squat a socket
+  supervised child (a registry record can only refuse here, never grant); the peer's
+  executable has the same canonical path as this dashboard's own (a file merely named
+  `zirv` is not enough; an unreadable or replaced image refuses), so a dev build next to
+  the installed one never matches and falls back to mail and stop, as does an old
+  dashboard after an in-place upgrade on Linux (its exe shows as deleted) or when the
+  install path changes (on macOS a binary replaced at the same path still matches); and
+  its pid and start stamp are the same before and after. That exe check compares the path
+  only and does not prove the process runs zirv's code: library injection (`LD_PRELOAD`,
+  or `DYLD_INSERT_LIBRARIES` on non-hardened builds) and, on Linux, a bind mount in a
+  private mount namespace can run other code under that path. The host verifies the OWNER
+  the same way before it writes a byte (the socket's peer pid is the registry's
+  `owner_pid`, the same executable path, clean ancestry), because agents can write the
+  state dir and squat a socket
   name. The owner's dashboard shows a one-line notice for every remote send, interrupt or
   approval it carries out. A remote Allow once is only as strong as the ancestry check
   plus the web-port lock. A command from another dashboard is
@@ -780,8 +785,8 @@ Other dashboards below); it never grants more than the keyboard does.
   silent mail). Approvals from an owner are shown only for that owner's listed sessions
   and only if their text survives a re-clean unchanged. Windows has no control socket
   yet: mail and stop only. Residuals: a double-forked or reparented agent passes the
-  ancestry check; a forged `owner_pid` pointing at a reparented process that runs the real
-  zirv binary could receive typed text if it also wins the web port; and an agent can
+  ancestry check; a forged `owner_pid` pointing at a reparented process running under
+  zirv's executable path could receive typed text if it also wins the web port; and an agent can
   deny class A by forging a registry record but never gain class A over another
   dashboard's real panes.
 

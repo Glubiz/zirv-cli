@@ -567,7 +567,8 @@
     var shown = "";
     function update() {
       var current = findSession(short);
-      var now = !!current && (current.own || current.s.control === "a");
+      // A session that left the overview keeps the last answer.
+      var now = current ? current.own || current.s.control === "a" : own;
       if (now !== own) { own = now; applyOwn(); }
       var mine = ((overview && overview.approvals) || []).filter(function (a) { return a.short === short; });
       var sig = mine.map(function (a) { return [a.conn, a.digest, a.released, a.complete].join(":"); }).join("|") + (own ? "o" : "f");

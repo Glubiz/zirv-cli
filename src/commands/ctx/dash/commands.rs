@@ -267,7 +267,13 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
         // A browser that stopped waiting is no reason to skip the command.
         let outcome = apply(command, cx);
         // Every remote command that was carried out is shown to the operator.
-        if let (Some(note), Ok(_)) = (note, &outcome) {
+        if let (Some(mut note), Ok(reply)) = (note, &outcome) {
+            // This notice covers the send's own, so it has to say the message is still waiting.
+            if let Reply::Done(message) = reply
+                && message.starts_with("nudge queued")
+            {
+                note = format!("{note} ({message})");
+            }
             push_notice(cx.notices, Instant::now(), note);
         }
         let _ = reply.send(outcome);
@@ -277,7 +283,9 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
 /// The one-line notice for a command another dashboard (`pid`) is about to run here.
 fn remote_note(command: &WebCommand, pid: u32, cx: &Control<'_, '_>) -> String {
     match command {
-        WebCommand::Send { short, .. } => format!("web: sent to {short} from dashboard pid {pid}"),
+        WebCommand::Send { short, .. } => {
+            format!("web: message for {short} from dashboard pid {pid}")
+        }
         WebCommand::Interrupt { short } => {
             format!("web: interrupted {short} from dashboard pid {pid}")
         }
@@ -1455,12 +1463,13 @@ mod tests {
         let ours: Vec<&str> = notices
             .iter()
             .map(|n| n.text.as_str())
-            .filter(|t| t.starts_with("web: sent to"))
+            .filter(|t| t.starts_with("web:"))
             .collect();
+        // The pane is still starting, so the message is queued and the notice says so.
         assert_eq!(
             ours,
             [format!(
-                "web: sent to {short} from dashboard pid {REMOTE_PID}"
+                "web: message for {short} from dashboard pid {REMOTE_PID} (nudge queued -- delivers when idle)"
             )]
         );
         // A refused remote command and a local one raise none of their own.

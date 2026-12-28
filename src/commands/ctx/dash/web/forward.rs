@@ -534,6 +534,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn the_host_refuses_an_owner_that_is_not_its_own_executable() {
+        let other_exe = Checks {
+            same_exe: Arc::new(|_| Some(false)),
+            ..checks(true)
+        };
+        let fx = fixture_with(other_exe, FOREIGN_HOST);
+        let me = std::process::id();
+        let listener =
+            transport::Listener::bind(&Endpoint::for_control(&fx.shared.state, me)).expect("bind");
+        let reader = std::thread::spawn(move || {
+            let mut connection = listener.accept().expect("accept");
+            connection.set_read_deadline(Some(Duration::from_secs(3)));
+            (connection.read_line().ok().flatten(), listener)
+        });
+        let error = fx
+            .shared
+            .links
+            .dial(me, &ClientMsg::Feed)
+            .expect_err("the dial is refused");
+        assert!(error.refused);
+        let (line, _listener) = reader.join().expect("reader");
+        assert_eq!(line, None, "not a byte was written to the owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn end_to_end_a_trusted_host_types_into_an_owner_pane() {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
         let owner = owner(&fx, checks(true));

@@ -471,7 +471,11 @@ mod tests {
             &real_s,
             &dir.join("missing").display().to_string()
         ));
-        assert!(!same_exe(&format!("{real_s} (deleted)"), &real_s));
+        // A real file with the suffix, so only the suffix check can refuse it.
+        let deleted = dir.join("real (deleted)");
+        std::fs::write(&deleted, b"binary").expect("write");
+        let deleted_s = deleted.display().to_string();
+        assert!(!same_exe(&deleted_s, &deleted_s));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
