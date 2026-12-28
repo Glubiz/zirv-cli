@@ -666,7 +666,8 @@
     }
     function showScreen() {
       chatTab.setAttribute("aria-selected", "false"); screenTab.setAttribute("aria-selected", "true");
-      // Each open stream holds a slot here and on the owner, so one at a time.
+      // Each open stream holds a slot here and on the owner until a later write fails, so keep this one.
+      if (screenSource && screenSource.short === short && screenSource.readyState !== EventSource.CLOSED) { return; }
       if (screenSource) { screenSource.close(); screenSource = null; }
       if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
       var pre = h("pre", { class: "screen", "aria-label": "Live terminal screen", tabindex: "0" });
@@ -675,6 +676,7 @@
       body.appendChild(pre);
       pre.textContent = "Waiting for output";
       var src = new EventSource("/api/session/" + encodeURIComponent(short) + "/screen?k=" + encodeURIComponent(getKey()));
+      src.short = short;
       screenSource = src;
       var unavailable = "The live screen is not available right now. Open this tab again to retry.";
       // An event still queued from a replaced source must not touch this one.
