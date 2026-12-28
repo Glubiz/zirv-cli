@@ -681,39 +681,31 @@ fn stream_foreign_screen(stream: &mut TcpStream, shared: &Arc<Shared>, owner: u3
             .is_ok_and(|row| row.get("owner_pid").and_then(Value::as_u64) == Some(owner.into()))
     };
     let mut listed_at = Instant::now();
-    loop {
+    let end = loop {
         let next = watching.next();
         if shared.bridge.is_stopped() {
-            let _ = event(stream, "stopped", "{}");
-            return;
+            break "stopped";
         }
         if !shared.links.is_trusted(owner) {
-            let _ = event(stream, "unavailable", "{}");
-            return;
+            break "unavailable";
         }
         if listed_at.elapsed() >= RELIST_EVERY {
             if !still_listed() {
-                let _ = event(stream, "ended", "{}");
-                return;
+                break "ended";
             }
             listed_at = Instant::now();
         }
         let sent = match next {
             Next::Frame(frame) => event(stream, "screen", &frame),
             Next::Ping => ping(stream),
-            Next::Ended => {
-                let _ = event(stream, "ended", "{}");
-                return;
-            }
-            Next::Lost => {
-                let _ = event(stream, "unavailable", "{}");
-                return;
-            }
+            Next::Ended => break "ended",
+            Next::Lost => break "unavailable",
         };
         if sent.is_err() {
             return;
         }
-    }
+    };
+    let _ = event(stream, end, "{}");
 }
 
 #[cfg(test)]
@@ -775,41 +767,6 @@ pub(super) mod tests {
         let mut out = Vec::new();
         let _ = stream.read_to_end(&mut out);
         String::from_utf8_lossy(&out).into_owned()
-    }
-
-    /// Sets which panes the hosting dashboard owns.
-    fn own(fx: &Fixture, shorts: &[&str]) {
-        use crate::commands::ctx::dash::web::view::{OverviewInput, PaneIn, SeatIn};
-        let panes = shorts
-            .iter()
-            .map(|short| PaneIn {
-                short: short.to_string(),
-                title: String::new(),
-                agent: String::new(),
-                role: String::new(),
-                state: "working",
-                attention: None,
-                activity: String::new(),
-                workflow: None,
-                parent: None,
-                unread_mail: 0,
-                rot: None,
-            })
-            .collect();
-        fx.shared.bridge.publish_input(OverviewInput {
-            host_pid: 1,
-            now: 0,
-            seats: vec![SeatIn {
-                key: "orch0001".to_string(),
-                name: String::new(),
-                agent: String::new(),
-                active: true,
-                panes,
-            }],
-            foreign: vec![],
-            approvals: vec![],
-            intake: None,
-        });
     }
 
     fn get(port: u16, path: &str, extra: &str) -> String {
@@ -1113,7 +1070,9 @@ pub(super) mod tests {
         fx.shared
             .bridge
             .set_overview("{\"seats\":[{\"panes\":[{\"short\":\"aaaa1111\"}]}]}".to_string());
-        own(&fx, &["aaaa1111"]);
+        fx.shared
+            .bridge
+            .set_own(["aaaa1111".to_string()].into_iter().collect());
         let mut stream = TcpStream::connect(("127.0.0.1", fx.port)).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1142,7 +1101,7 @@ pub(super) mod tests {
             "event: screen\ndata: {\"rows\":1}\n\n",
         );
         assert!(seen.contains("text/event-stream"), "{seen}");
-        own(&fx, &[]);
+        fx.shared.bridge.set_own(Default::default());
         read_until(&mut stream, &mut seen, "event: ended\ndata: {}\n\n");
     }
 

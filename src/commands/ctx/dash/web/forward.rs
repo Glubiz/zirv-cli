@@ -412,9 +412,7 @@ impl Links {
             _ => Err("the owner did not answer".to_string()),
         }
     }
-}
 
-impl Links {
     /// Asks `owner` for `short`'s live screen, over the same verified dial as everything else.
     /// The dial slot is free again once this returns.
     pub(super) fn watch(&self, owner: u32, short: &str) -> Result<Watching<'_>, Refusal> {
