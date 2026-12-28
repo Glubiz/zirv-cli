@@ -745,7 +745,9 @@ own sessions (see Control below); it never grants more than the keyboard does.
   approve are refused as read-only. A foreign stop runs off the dashboard loop (it can
   wait seconds for the process to die, so the page may see 202 first) and only signals a
   pid that is a zirv process or whose start time matches the record, else 409 "not a
-  zirv session".
+  zirv session"; that check is a stale or recycled-pid guard, not authentication (an agent
+  can forge a record carrying a real start time): the key and the operator's click remain
+  the boundary.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does

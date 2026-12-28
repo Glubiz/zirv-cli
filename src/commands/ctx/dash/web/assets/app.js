@@ -92,6 +92,7 @@
     var data = res.data || {};
     if (res.code === 200) { setStatus(el, "ok", data.message || okText); return "done"; }
     // 202 is not success: the dashboard has not run it yet, so nothing is cleared or closed.
+    if (res.code === 202 && data.status === "accepted") { setStatus(el, "ok", data.message || okText); return "done"; }
     if (res.code === 202) {
       setStatus(el, "warn", data.status === "pending" ? "Pending: the dashboard has not answered yet. Look at the session before sending again." : (data.message || okText));
       return "pending";
@@ -104,7 +105,11 @@
   // Posts, keeping the buttons off while it runs. Resolves "done" (200), "pending" (202),
   // "conflict" (409) or "refused".
   function act(path, payload, statusEl, buttons, okText) {
+    // Disabling the clicked button drops focus to the body: keep it inside, on the status line.
+    var held = buttons.indexOf(document.activeElement) >= 0;
     buttons.forEach(function (b) { b.disabled = true; });
+    statusEl.setAttribute("tabindex", "-1");
+    if (held) { statusEl.focus(); }
     setStatus(statusEl, "busy", "Sending");
     return postJson(path, payload).then(function (res) {
       return report(statusEl, res, okText);
@@ -537,7 +542,7 @@
     if (blocked) { allow.disabled = true; deny.disabled = true; }
     else if (!a.complete) {
       allow.disabled = true;
-      blocked = "This command is too long to show in full, so it cannot be allowed here. Deny it, or answer in the pane.";
+      blocked = "This request can't be shown in full (long, multi-line, masked or invisible characters), so it can't be allowed here: answer in the pane. You can still deny it.";
     }
     function decide(decision, okText) {
       act("/api/session/" + encodeURIComponent(short) + "/approve", { conn: a.conn, decision: decision, digest: a.digest }, status, [allow, deny], okText);

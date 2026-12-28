@@ -515,11 +515,18 @@ fn stop_foreign(short: &str, cx: &mut Control<'_, '_>, reply: mpsc::Sender<Outco
     let args = KillArgs {
         prefix: short.to_string(),
     };
+    let Some(slot) = StopSlot::take() else {
+        return refuse(Refusal::new(
+            RefusalKind::Unavailable,
+            "other stops are still running; try again in a moment",
+        ));
+    };
     let spawned = std::thread::Builder::new()
         .name("web-foreign-stop".to_string())
         .spawn({
             let reply = reply.clone();
             move || {
+                let _slot = slot;
                 let mut out = Vec::new();
                 let outcome = sessions::run_kill_with(&args, &mut out, &|k| keep.get(k).cloned())
                     .map(|_| Reply::Done(first_line(&out, "stopped")))
@@ -535,11 +542,37 @@ fn stop_foreign(short: &str, cx: &mut Control<'_, '_>, reply: mpsc::Sender<Outco
     }
 }
 
+/// Foreign stops running now: each holds a thread for up to the kill grace period.
+static STOPS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_STOPS: usize = 4;
+
+/// One of the few places a foreign stop may run; released when dropped.
+struct StopSlot;
+
+impl StopSlot {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if STOPS_RUNNING.fetch_add(1, SeqCst) >= MAX_STOPS {
+            STOPS_RUNNING.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for StopSlot {
+    fn drop(&mut self) {
+        STOPS_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Whether the pid in a registry record is a zirv process, or at least the process that registered.
+/// A stale or recycled-pid guard, not authentication: a forged record can carry a real start time.
 fn stop_target_is_zirv_session(record: &sessions::Record) -> bool {
     match super::super::proc_tree::pid_is_zirv(record.pid) {
-        Some(true) | None => true,
-        Some(false) => {
+        Some(true) => true,
+        // Not zirv, or unreadable: only the process that registered at that start time counts.
+        Some(false) | None => {
             let current = sessions::process_start_secs(record.pid);
             record.start_time.is_some()
                 && current.is_some()
@@ -575,7 +608,7 @@ fn approve(conn: u64, short: &str, allow: bool, digest: &str, cx: &mut Control<'
         )),
         Resolved::NotFullyShown => Err(Refusal::new(
             RefusalKind::Conflict,
-            "that command is too long to show in full, so it cannot be allowed from here; answer in its pane",
+            "that request can't be shown in full (long, multi-line, masked or invisible characters): answer in the pane",
         )),
         Resolved::DigestMismatch => Err(Refusal::new(
             RefusalKind::Conflict,
@@ -1459,15 +1492,29 @@ mod tests {
         assert!(other.reply.is_some(), "the open question is untouched");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_slow_foreign_stop_never_blocks_the_drain() {
         let rig = rig();
-        // Ignores SIGTERM, so the stop has to wait out its grace period before it kills.
+        // Ignores SIGTERM, so the stop has to wait out its grace period before it kills. It
+        // writes a marker once the trap is in place.
+        let marker = rig._tmp.path().join("trapped");
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .args([
+                "-c",
+                "trap '' TERM; : > \"$1\"; while :; do sleep 1; done",
+                "sh",
+            ])
+            .arg(&marker)
             .spawn()
             .expect("spawn a stubborn process");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(marker.exists(), "the child installed its trap");
         let (_guard, short) = foreign_session(&rig, child.id());
         let mut pending = None;
         let started = Instant::now();
@@ -1495,6 +1542,7 @@ mod tests {
         assert!(outcome.is_ok(), "{outcome:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_foreign_stop_refuses_a_pid_that_is_not_the_registered_process() {
         let rig = rig();
@@ -1619,5 +1667,32 @@ mod tests {
         assert_eq!(seat.expect_err("web off").kind, RefusalKind::NotFound);
         assert!(pending.is_none());
         let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_stops_beyond_the_cap_are_refused() {
+        let rig = rig();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        let (_guard, short) = foreign_session(&rig, child.id());
+        let held: Vec<StopSlot> = (0..MAX_STOPS)
+            .map(|_| StopSlot::take().expect("a free slot"))
+            .collect();
+        assert!(StopSlot::take().is_none(), "the cap is {MAX_STOPS}");
+        let mut pending = None;
+        let refusal = run(WebCommand::Stop { short }, &rig, &mut [], &mut pending)
+            .expect_err("no slot is free");
+        assert_eq!(refusal.kind, RefusalKind::Unavailable);
+        assert!(
+            child.try_wait().expect("wait").is_none(),
+            "nothing was signalled"
+        );
+        drop(held);
+        assert!(StopSlot::take().is_some(), "slots come back when released");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

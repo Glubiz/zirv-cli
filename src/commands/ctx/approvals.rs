@@ -240,6 +240,20 @@ pub fn clean(text: &str, max_cols: usize) -> String {
     format!("{kept}\u{2026}")
 }
 
+/// Characters that can make text read differently from what it is: any control character but a
+/// plain space, non-ASCII whitespace (NBSP, line and paragraph separators), format characters and
+/// combining marks. A request holding one is never "fully shown", so Allow stays inert.
+fn hides_or_reshapes(c: char) -> bool {
+    (c.is_control() && c != ' ')
+        || (c.is_whitespace() && c != ' ')
+        || is_format_char(c)
+        || matches!(c as u32,
+            0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05C7 | 0x0610..=0x061A
+            | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED | 0x0E31..=0x0E3A | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF)
+}
+
 /// The preview the operator sees: always redacted with the snapshot scrubber, never the raw input.
 pub fn redacted_preview(raw: &str) -> String {
     clean(&super::snapshot::redact_text(raw), PREVIEW_COLS)
@@ -260,7 +274,7 @@ impl Request {
             tool: clean(tool, FIELD_COLS),
             fully_shown: preview == clean(preview_source, usize::MAX)
                 && !preview_source.trim().contains('\n')
-                && !preview_source.chars().any(is_format_char),
+                && !preview_source.trim().chars().any(hides_or_reshapes),
             preview,
             ts: now_secs(),
             dash_pid,
@@ -1725,6 +1739,22 @@ mod tests {
                 Resolved::Sent
             );
         }
+    }
+
+    #[test]
+    fn combining_marks_or_odd_whitespace_block_allow() {
+        for source in [
+            "ls e\u{301}tc",
+            "rm\u{a0}-rf x",
+            "ls\u{2028}-la",
+            "ls a\u{FE0F}",
+            "ls\ta",
+        ] {
+            let req = Request::new("aaaa", "Bash", source, source, 1);
+            assert!(!req.fully_shown, "{source:?}");
+            assert!(!req.web_allowable(), "{source:?}");
+        }
+        assert!(Request::new("aaaa", "Bash", "ls -la ~/x", "ls -la ~/x", 1).web_allowable());
     }
 
     #[test]
