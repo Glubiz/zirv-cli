@@ -71,7 +71,7 @@ impl Drop for Held {
     }
 }
 
-pub(in crate::commands::ctx::dash) struct ControlServer {
+pub(in crate::commands::ctx) struct ControlServer {
     serve: Arc<Serve>,
     /// Kept so the socket file is unlinked when the server drops, after the accept thread ended.
     _listener: Arc<Listener>,
@@ -81,7 +81,7 @@ pub(in crate::commands::ctx::dash) struct ControlServer {
 impl ControlServer {
     /// Binds `c<pid>.sock` and starts accepting. `board` carries what feeds read (the approvals
     /// document); `port` is this dashboard's own effective web port.
-    pub(in crate::commands::ctx::dash) fn start(
+    pub(in crate::commands::ctx) fn start(
         state: &StateDir,
         pid: u32,
         port: u16,
@@ -126,7 +126,7 @@ impl ControlServer {
     }
 
     /// The registry's supervised-child pids, refreshed by the loop after each facts refresh.
-    pub(in crate::commands::ctx::dash) fn set_agent_pids(&self, pids: HashSet<u32>) {
+    pub(in crate::commands::ctx) fn set_agent_pids(&self, pids: HashSet<u32>) {
         if let Ok(mut held) = self.serve.agent_pids.lock() {
             *held = Arc::new(pids);
         }

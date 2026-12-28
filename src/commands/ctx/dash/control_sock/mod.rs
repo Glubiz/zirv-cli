@@ -29,7 +29,7 @@
     )
 )]
 
-pub(super) mod serve;
+pub(in crate::commands::ctx) mod serve;
 pub(super) mod trust;
 pub(super) mod wire;
 
@@ -39,12 +39,13 @@ use std::sync::Arc;
 use super::super::proc_tree;
 
 /// `(pid, registry pids that may only refuse)` -> whether the ancestry is clean.
-pub(super) type AncestryCheck = Arc<dyn Fn(u32, &HashSet<u32>) -> bool + Send + Sync>;
+pub(in crate::commands::ctx) type AncestryCheck =
+    Arc<dyn Fn(u32, &HashSet<u32>) -> bool + Send + Sync>;
 
 /// What the dialler or the owner reads about a peer process. Injected so a test never asserts a
 /// live ancestry verdict (the test binary itself runs under zirv and an agent).
 #[derive(Clone)]
-pub(super) struct Checks {
+pub(in crate::commands::ctx) struct Checks {
     /// Whether `pid`'s ancestry is clean, given the registry pids that may only refuse.
     pub ancestry: AncestryCheck,
     /// Whether `pid` runs THIS process's own executable (canonical path, not just a name).
@@ -54,7 +55,7 @@ pub(super) struct Checks {
 }
 
 impl Checks {
-    pub(super) fn live() -> Self {
+    pub(in crate::commands::ctx) fn live() -> Self {
         Self {
             ancestry: Arc::new(|pid, refused| {
                 proc_tree::peer_ancestry_clean(pid, &|p| refused.contains(&p))
@@ -67,7 +68,7 @@ impl Checks {
 
 /// Injected checks that always agree: `ancestry` as given, a zirv exe and a stable start stamp.
 #[cfg(test)]
-pub(super) fn checks(ancestry: bool) -> Checks {
+pub(in crate::commands::ctx) fn checks(ancestry: bool) -> Checks {
     Checks {
         ancestry: Arc::new(move |_, _| ancestry),
         same_exe: Arc::new(|_| Some(true)),

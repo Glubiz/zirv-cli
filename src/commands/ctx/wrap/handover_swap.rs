@@ -132,6 +132,7 @@ pub(super) fn perform_handover_swap(
     last_size: (u16, u16),
     announcer: &Announcer,
     req: &super::handover::HandoverRequest,
+    remote: Option<&mut super::remote::RemoteOwner>,
 ) -> CtxResult<HandoverOutcome> {
     let from_agent = adapter.name().to_string();
     let from_model = turn_env
@@ -315,12 +316,21 @@ pub(super) fn perform_handover_swap(
         state_dir,
         session.as_str(),
     )?;
+    // Before the new reader starts, so only the successor's bytes reach the web screen.
+    let tap = remote.map(|remote| {
+        let (tap, notice) = remote.handover(relaunch_size(bar, last_size), new_adapter.name());
+        if let Some(detail) = notice {
+            super::remote::notify(&detail);
+        }
+        tap
+    });
     spawn_output_thread(
         fresh_reader,
         tx.clone(),
         generation.clone(),
         new_generation,
         bar.stdout_lock.clone(),
+        tap,
     );
     if let Ok(mut sink) = writer.lock() {
         *sink = fresh_writer;

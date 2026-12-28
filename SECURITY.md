@@ -31,6 +31,8 @@ trailing `*` means "this directory, any file directly or nested inside it".
 
 ```text
 src/commands/ctx/wrap/*: spawns and supervises the PTY-wrapped child process
+src/commands/ctx/dash/control_sock/*: grants another process typed control of a session
+src/commands/ctx/dash/web/*: serves the web UI and dials the control sockets
 src/commands/ctx/exec/*: builds and launches the adapter subprocess argv
 src/commands/ctx/run_loop.rs: drives the supervised run loop around the child
 src/commands/ctx/adapters/*: construct the exact argv handed to each harness

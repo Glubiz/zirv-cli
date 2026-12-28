@@ -15,7 +15,7 @@ use super::view::OverviewInput;
 use super::{StateDir, endpoint_path};
 
 /// The port a configured `0` falls back to: a random port could never be found by a browser.
-pub(in crate::commands::ctx::dash) const DEFAULT_PORT: u16 = 7676;
+pub(in crate::commands::ctx) const DEFAULT_PORT: u16 = 7676;
 /// How long the `^A U` key overlay stays open without a key press.
 pub(in crate::commands::ctx::dash) const KEY_OVERLAY_TTL: Duration = Duration::from_secs(10);
 

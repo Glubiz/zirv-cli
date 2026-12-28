@@ -41,7 +41,7 @@ const QUEUE_CAP: usize = 64;
 
 /// What the browser may ask for. Never raw keystrokes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WebCommand {
+pub(in crate::commands::ctx) enum WebCommand {
     Send {
         short: String,
         text: String,
@@ -81,7 +81,7 @@ pub(super) enum WebCommand {
 
 /// How a browser answers an intake question. Indexes are validated against the open question.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WebAnswer {
+pub(in crate::commands::ctx) enum WebAnswer {
     Cancel,
     Skip,
     Text(String),
@@ -102,7 +102,7 @@ pub(super) struct OpenIntake {
 
 /// A command that went through.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Reply {
+pub(in crate::commands::ctx) enum Reply {
     Done(String),
     /// Started but not finished within the tick (a new seat runs its intake first).
     Accepted(String),
@@ -110,7 +110,7 @@ pub(super) enum Reply {
 
 /// Why a command did not go through; each kind maps onto one HTTP status later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RefusalKind {
+pub(in crate::commands::ctx) enum RefusalKind {
     NotFound,
     /// The session belongs to another process; only stop and mail reach it.
     ReadOnly,
@@ -125,9 +125,9 @@ pub(super) enum RefusalKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Refusal {
-    pub(super) kind: RefusalKind,
-    pub(super) message: String,
+pub(in crate::commands::ctx) struct Refusal {
+    pub(in crate::commands::ctx) kind: RefusalKind,
+    pub(in crate::commands::ctx) message: String,
 }
 
 impl Refusal {
@@ -139,7 +139,7 @@ impl Refusal {
     }
 }
 
-pub(super) type Outcome = Result<Reply, Refusal>;
+pub(in crate::commands::ctx) type Outcome = Result<Reply, Refusal>;
 
 pub(super) struct Envelope {
     command: WebCommand,
@@ -151,7 +151,7 @@ pub(super) struct Envelope {
 
 /// The web server's end: cheap to clone, one per connection if it likes.
 #[derive(Clone)]
-pub(super) struct CommandSender(mpsc::SyncSender<Envelope>);
+pub(in crate::commands::ctx) struct CommandSender(mpsc::SyncSender<Envelope>);
 
 impl CommandSender {
     /// Queue a command; the receiver yields its outcome once the dashboard has run it.
@@ -160,7 +160,7 @@ impl CommandSender {
     }
 
     /// [`Self::submit`] for a command from another dashboard's control socket.
-    pub(super) fn submit_remote(
+    pub(in crate::commands::ctx) fn submit_remote(
         &self,
         command: WebCommand,
         peer_pid: u32,
@@ -193,7 +193,24 @@ impl CommandSender {
     }
 }
 
-pub(super) struct CommandReceiver(mpsc::Receiver<Envelope>);
+pub(in crate::commands::ctx) struct CommandReceiver(mpsc::Receiver<Envelope>);
+
+impl CommandReceiver {
+    /// Answers the next queued command with what `answer` makes of it and the remote peer's pid;
+    /// false when none waits.
+    pub(in crate::commands::ctx) fn answer_next_with(
+        &self,
+        answer: impl FnOnce(&WebCommand, Option<u32>) -> Outcome,
+    ) -> bool {
+        let Ok(envelope) = self.0.try_recv() else {
+            return false;
+        };
+        let _ = envelope
+            .reply
+            .send(answer(&envelope.command, envelope.remote));
+        true
+    }
+}
 
 #[cfg(test)]
 impl CommandReceiver {
@@ -204,15 +221,11 @@ impl CommandReceiver {
 
     /// Answers the next queued command with what `answer` makes of it; false when none waits.
     pub(super) fn answer_next(&self, answer: impl FnOnce(&WebCommand) -> Outcome) -> bool {
-        let Ok(envelope) = self.0.try_recv() else {
-            return false;
-        };
-        let _ = envelope.reply.send(answer(&envelope.command));
-        true
+        self.answer_next_with(|command, _| answer(command))
     }
 }
 
-pub(super) fn channel() -> (CommandSender, CommandReceiver) {
+pub(in crate::commands::ctx) fn channel() -> (CommandSender, CommandReceiver) {
     let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
     (CommandSender(tx), CommandReceiver(rx))
 }
@@ -362,7 +375,7 @@ pub(super) fn drain_without_seats(
 
 /// Control characters never reach a pane: line breaks and tabs become spaces (a typed newline would
 /// submit early), every other control character is dropped.
-pub(super) fn sanitise_message(text: &str) -> Result<String, Refusal> {
+pub(in crate::commands::ctx) fn sanitise_message(text: &str) -> Result<String, Refusal> {
     let clean: String = text
         .chars()
         .filter_map(|c| match c {
@@ -1031,6 +1044,24 @@ pub(super) fn overlay_spawn_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_receiver_answers_with_the_remote_peer_pid() {
+        let (sender, rx) = channel();
+        let command = WebCommand::Interrupt {
+            short: "abcd1234".to_string(),
+        };
+        let reply = sender.submit_remote(command.clone(), 77).expect("queued");
+        assert!(rx.answer_next_with(|seen, peer| {
+            assert_eq!((seen, peer), (&command, Some(77)));
+            Ok(Reply::Done("ok".to_string()))
+        }));
+        assert_eq!(
+            reply.recv().expect("reply"),
+            Ok(Reply::Done("ok".to_string()))
+        );
+        assert!(!rx.answer_next_with(|_, _| Ok(Reply::Done(String::new()))));
+    }
+
     use super::super::pane::tests::long_lived_argv;
     use super::super::seats::FirstPane;
     use super::super::{PaneSpec, prompt};

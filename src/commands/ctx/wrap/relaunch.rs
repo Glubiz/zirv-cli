@@ -244,6 +244,19 @@ pub(super) fn apply_session_env(builder: &mut CommandBuilder, turn_env: &[(Strin
     }
 }
 
+/// The terminal gets the bytes first; the web screen's copy never blocks and never comes first.
+fn forward_chunk(
+    out: &mut dyn Write,
+    tap: Option<&super::remote::ScreenTap>,
+    chunk: &[u8],
+) -> std::io::Result<()> {
+    out.write_all(chunk).and_then(|()| out.flush())?;
+    if let Some(tap) = tap {
+        tap.feed(chunk);
+    }
+    Ok(())
+}
+
 /// Pump only the current pty generation; an old reader may outlive a
 /// relaunch and must not report its closure as the new pty's.
 pub(super) fn spawn_output_thread(
@@ -252,6 +265,7 @@ pub(super) fn spawn_output_thread(
     generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     my_generation: u64,
     stdout_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    tap: Option<super::remote::ScreenTap>,
 ) {
     std::thread::spawn(move || {
         // Raise the output thread itself so worker load does not delay
@@ -279,7 +293,7 @@ pub(super) fn spawn_output_thread(
                     // poisoned locks so child output is never dropped.
                     let write_result = {
                         let _guard = stdout_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        stdout.write_all(&buf[..n]).and_then(|()| stdout.flush())
+                        forward_chunk(&mut stdout, tap.as_ref(), &buf[..n])
                     };
                     if write_result.is_err() {
                         if still_current() {
@@ -464,6 +478,54 @@ pub(super) fn compiled_context_for_launch(
 
 #[cfg(test)]
 mod tests {
+    /// Fails the test if the screen already has the bytes while stdout is being written.
+    struct Terminal<'a>(&'a mpsc::Receiver<super::super::remote::Chunk>, bool);
+
+    impl Write for Terminal<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(self.0.try_recv().is_err(), "the tap was fed first");
+            if self.1 {
+                return Err(std::io::Error::other("terminal gone"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_chunk_reaches_stdout_before_the_tap() {
+        let (tap, rx) = super::super::remote::tap_for_test();
+        forward_chunk(&mut Terminal(&rx, false), Some(&tap), b"hi").expect("write");
+        assert_eq!(rx.try_recv().expect("fed").bytes, b"hi");
+        forward_chunk(&mut Terminal(&rx, true), Some(&tap), b"no").expect_err("write");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stale_generation_feeds_nothing() {
+        for (mine, fed) in [(1, true), (0, false)] {
+            let (tap, rx) = super::super::remote::tap_for_test();
+            let (tx, _events) = mpsc::channel();
+            spawn_output_thread(
+                Box::new(std::io::Cursor::new(b"x".to_vec())),
+                tx,
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                mine,
+                std::sync::Arc::new(std::sync::Mutex::new(())),
+                Some(tap),
+            );
+            // The thread drops its tap when the reader ends, so this cannot hang.
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                fed,
+                "{mine}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     use super::super::tests::fixture;
     use super::*;

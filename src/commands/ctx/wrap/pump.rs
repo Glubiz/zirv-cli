@@ -46,6 +46,8 @@ pub(super) fn pump(
     // Resolve the supervising session once at launch. (#249)
     parent_short: Option<&str>,
     native_successor: &mut Option<super::dash::Pane>,
+    // The web UI's control of this session; dropped once supervision degrades.
+    remote: &mut Option<super::remote::RemoteOwner>,
 ) -> CtxResult<i32> {
     let mut last_size = window_size(STDIN_FD).unwrap_or(DEFAULT_SIZE);
     let mut mail_watch = MailWatch::default();
@@ -297,6 +299,7 @@ pub(super) fn pump(
                     last_size,
                     announcer,
                     &req,
+                    remote.as_mut(),
                 ) {
                     Ok(mut outcome) => {
                         let stored_text = match &outcome.stored {
@@ -615,6 +618,7 @@ pub(super) fn pump(
         // typed into a child just given compact or restart. Mail failures
         // remain advisory and never degrade the session.
         let now = Instant::now();
+        let mut mail_typed = false;
         if mail_polling_enabled(bar.mail_enabled, &bar.session_short, supervision.degraded)
             && mail_watch.due(now)
         {
@@ -638,7 +642,10 @@ pub(super) fn pump(
                     debounce,
                     Duration::from_millis(cfg.dash.idle_quiet_ms),
                 );
-                let mut action = mail_watch.decide(&facts, ready);
+                let web_submit_owed = remote
+                    .as_ref()
+                    .is_some_and(super::remote::RemoteOwner::has_pending_submit);
+                let mut action = mail_watch.decide(&facts, ready && !web_submit_owed);
                 if matches!(action, MailAction::Inject { .. }) {
                     let now_secs = super::state::now_secs();
                     let gate_facts = super::inject_gate::InjectFacts {
@@ -704,6 +711,7 @@ pub(super) fn pump(
                             is_parent,
                         );
                         if wrote {
+                            mail_typed = true;
                             mail_watch.commit_injected(&ids);
                             inject_gate.injected(
                                 super::inject_gate::InjectKind::MailPty,
@@ -727,6 +735,23 @@ pub(super) fn pump(
             && super::dash::pane::write_submit_cr(&mut *sink).is_ok()
         {
             mail_watch.clear_pending_submit();
+        }
+
+        super::remote::retire_if_degraded(remote, supervision);
+        if let Some(remote) = remote.as_mut() {
+            let tick = super::remote::Tick {
+                writer,
+                supervision,
+                turn_signal: adapter.capabilities().turn_signal,
+                debounce,
+                idle_quiet: Duration::from_millis(cfg.dash.idle_quiet_ms),
+                other_pending: mail_watch.has_pending_submit(),
+                other_typed: mail_typed,
+                now: Instant::now(),
+            };
+            for detail in remote.tick(tick) {
+                super::remote::notify(&detail);
+            }
         }
 
         if let Ok(size) = window_size(STDIN_FD)
@@ -774,6 +799,11 @@ pub(super) fn pump(
 
         // Recover once whether resize or redraw disabled the bar.
         recover_bar_to_full_size(bar, pair, last_size);
+        if let Some(remote) = remote.as_ref()
+            && let Ok(size) = pair.master.get_size()
+        {
+            remote.resize((size.cols, size.rows));
+        }
 
         std::thread::sleep(PUMP_POLL);
     }

@@ -479,6 +479,25 @@ pub fn run_with(
     // can mark the first turn in flight. (#281)
     session_guard.stamp_in_flight(verb.as_str(), 1);
 
+    // The web UI's control of this session. Any failure leaves the session as it was.
+    let mut remote = match super::remote::RemoteOwner::start_with(
+        &cfg,
+        &state_dir,
+        std::process::id(),
+        &session_short,
+        (pty_cols, pty_rows),
+        adapter.name(),
+        super::remote::live_gates(server.is_some(), args.no_supervise),
+    ) {
+        Ok(remote) => remote,
+        Err(reason) => {
+            announcer.emit(&Event::RemoteControl {
+                detail: format!("web control unavailable: {reason}"),
+            });
+            None
+        }
+    };
+
     let reader = pair.master.try_clone_reader()?;
     let (tx, rx) = mpsc::channel::<PumpEvent>();
     // Bumped on every restart so a stale reader thread from an abandoned pty
@@ -494,6 +513,7 @@ pub fn run_with(
         generation.clone(),
         0,
         stdout_lock.clone(),
+        remote.as_ref().map(super::remote::RemoteOwner::tap),
     );
 
     // Re-arm the console probe filter for every new pty.
@@ -639,6 +659,7 @@ pub fn run_with(
         role,
         parent_short.as_deref(),
         &mut native_successor,
+        &mut remote,
     );
     input_stop.store(true, std::sync::atomic::Ordering::Release);
     #[cfg(unix)]
@@ -651,6 +672,10 @@ pub fn run_with(
     // Final capture; waits at most `capture_timeout_secs` and never fails the exit.
     drop(checkpointer);
     drop(pr_watch);
+    // Before the registry record goes and before a successor dashboard binds this pid's socket.
+    if let Some(detail) = super::remote::stop_before_successor(&mut remote) {
+        super::remote::notify(&detail);
+    }
     if native_successor.is_some() {
         session_guard.disown();
     } else {

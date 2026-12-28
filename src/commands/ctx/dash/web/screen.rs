@@ -24,7 +24,7 @@ fn colour(c: vt100::Color) -> Value {
 /// One frame: `{rows, cols, cursor: {row, col, hidden}, lines: [[[text, fg, bg, flags], ...]]}`.
 /// `fg`/`bg` are `null` (default), a palette index or an `rrggbb` string; `flags` is a bit set
 /// (1 bold, 2 dim, 4 italic, 8 underline, 16 inverse). Trailing default-styled blanks are cut.
-pub(in crate::commands::ctx::dash) fn frame(screen: &vt100::Screen) -> String {
+pub(in crate::commands::ctx) fn frame(screen: &vt100::Screen) -> String {
     let (rows, cols) = screen.size();
     let mut lines: Vec<Value> = Vec::with_capacity(usize::from(rows));
     for row in 0..rows {
