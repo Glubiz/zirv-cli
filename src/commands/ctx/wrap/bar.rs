@@ -26,6 +26,12 @@ pub(super) struct BarRuntime {
     /// The port this session serves the web UI on, while it does.
     web_port: Option<u16>,
     flash: Flash,
+    /// A blocking pump call has taken the key off the row since the last tick.
+    paused: bool,
+    /// When the pump last came back from such a call: output read before then is old news.
+    resumed: Option<Instant>,
+    /// Where the bar row is written.
+    out: Box<dyn Write + Send>,
 }
 
 /// The web key's time on the bar row: once when hosting starts, and once more at the operator's
@@ -86,17 +92,28 @@ impl BarRuntime {
             collector_max_age_secs,
             web_port: None,
             flash: Flash::Off,
+            paused: false,
+            resumed: None,
+            out: Box::new(std::io::stdout()),
         }
     }
 
-    /// Follows hosting and the key's flash. `input` is the operator's last keystroke.
+    /// Follows hosting and the key's flash. `input` is the operator's last keystroke, `output` the
+    /// child's last: the flash starts only after `quiet` without any, never over a redraw.
     pub(super) fn web_tick(
         &mut self,
         port: Option<u16>,
         key: impl FnOnce() -> Option<String>,
         input: Instant,
+        output: Instant,
+        quiet: Duration,
         now: Instant,
     ) {
+        if std::mem::take(&mut self.paused) {
+            self.resumed = Some(now);
+        }
+        let output = self.resumed.map_or(output, |at| at.max(output));
+        let idle = now.saturating_duration_since(output) >= quiet;
         if port != self.web_port {
             self.web_port = port;
             self.flash = match port {
@@ -109,10 +126,8 @@ impl BarRuntime {
             return;
         };
         let next = match &self.flash {
-            Flash::Pending { again } if self.active() => key()
-                .map(|key| format!("web key {key}  http://127.0.0.1:{port}/"))
-                // Never truncated: a row that cannot hold it shows nothing yet.
-                .filter(|line| line.len() <= usize::from(self.cols))
+            Flash::Pending { again } if idle && self.active() => key()
+                .and_then(|key| key_line(&key, port, self.cols))
                 .map(|line| Flash::Showing {
                     again: *again,
                     since: now,
@@ -160,17 +175,43 @@ impl BarRuntime {
             return;
         }
         if let Ok(_guard) = self.stdout_lock.lock() {
-            let mut stdout = std::io::stdout();
-            let _ = stdout
+            let _ = self
+                .out
                 .write_all(super::chrome::bar_redraw_sequence(self.rows, "").as_bytes())
-                .and_then(|()| stdout.flush());
+                .and_then(|()| self.out.flush());
         }
         self.redraw_now(Instant::now());
+    }
+
+    /// Before a call that blocks the pump: the key leaves the row, and returns only once the
+    /// child is quiet again.
+    pub(super) fn withdraw_key(&mut self) {
+        self.paused = true;
+        let Flash::Showing { again, .. } = self.flash else {
+            return;
+        };
+        self.erase_key_row();
+        self.flash = Flash::Pending { again };
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn showing_key(&self) -> bool {
+        matches!(self.flash, Flash::Showing { .. })
     }
 
     pub(super) fn active(&self) -> bool {
         self.chrome.bar && !self.disabled
     }
+}
+
+/// The flash's line in the longest form the row holds whole. A key is never truncated.
+fn key_line(key: &str, port: u16, cols: u16) -> Option<String> {
+    [
+        format!("web key {key}  http://127.0.0.1:{port}/"),
+        format!("web key {key}  :{port}"),
+    ]
+    .into_iter()
+    .find(|line| line.len() <= usize::from(cols))
 }
 
 /// Disk-backed bar data is read at most once per redraw interval.
@@ -314,12 +355,10 @@ pub(super) fn redraw_bar_if_due(
 fn draw_bar(bar: &mut BarRuntime, text: String) {
     let sequence = super::chrome::bar_redraw_sequence(bar.rows, &text);
     let wrote = match bar.stdout_lock.lock() {
-        Ok(_guard) => {
-            let mut stdout = std::io::stdout();
-            stdout
-                .write_all(sequence.as_bytes())
-                .and_then(|()| stdout.flush())
-        }
+        Ok(_guard) => bar
+            .out
+            .write_all(sequence.as_bytes())
+            .and_then(|()| bar.out.flush()),
         Err(_) => Err(std::io::Error::other("stdout lock poisoned")),
     };
     bar.disabled = super::chrome::after_redraw_attempt(bar.disabled, wrote.is_ok());
@@ -546,12 +585,42 @@ mod tests {
     fn web_bar(cols: u16) -> (tempfile::TempDir, BarRuntime, StateDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = StateDir::from_root(tmp.path().join("state"));
-        (tmp, test_bar((cols, 24)), state)
+        let mut bar = test_bar((cols, 24));
+        bar.out = Box::new(Row::default());
+        (tmp, bar, state)
+    }
+
+    /// What the bar wrote to its row.
+    #[derive(Clone, Default)]
+    struct Row(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Row {
+        fn take(&self) -> String {
+            String::from_utf8_lossy(&std::mem::take(&mut *self.0.lock().expect("row"))).into_owned()
+        }
+    }
+
+    impl Write for Row {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("row").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// One pump tick: the flash moves on, then the bar is drawn if due.
     fn pump_tick(bar: &mut BarRuntime, state: &StateDir, input: Instant, now: Instant) -> String {
-        bar.web_tick(Some(7676), || Some(KEY.to_string()), input, now);
+        bar.web_tick(
+            Some(7676),
+            || Some(KEY.to_string()),
+            input,
+            now,
+            Duration::ZERO,
+            now,
+        );
         redraw_bar_if_due(bar, &InjectionState::new(), state, Path::new("."), now);
         bar.last_text.clone().unwrap_or_default()
     }
@@ -596,20 +665,20 @@ mod tests {
             "only once"
         );
         // A new hosting period shows it again.
-        bar.web_tick(None, || None, at(90), at(90));
+        bar.web_tick(None, || None, at(90), at(90), Duration::ZERO, at(90));
         assert!(pump_tick(&mut bar, &state, at(90), at(91)).contains(KEY));
     }
 
     #[test]
     fn a_bar_too_narrow_for_the_whole_key_shows_no_key() {
-        let (_tmp, mut bar, state) = web_bar(40);
+        let (_tmp, mut bar, state) = web_bar(30);
         let t0 = Instant::now();
         let shown = pump_tick(&mut bar, &state, t0, t0);
         assert!(!shown.contains("ABCDE"), "{shown}");
         bar.cols = 80;
         let widened = pump_tick(&mut bar, &state, t0, t0 + Duration::from_secs(30));
         assert!(widened.contains(KEY), "it re-arms: {widened}");
-        bar.cols = 40;
+        bar.cols = 30;
         let narrowed = pump_tick(&mut bar, &state, t0, t0 + Duration::from_secs(31));
         assert!(!narrowed.contains("ABCDE"), "{narrowed}");
     }
@@ -617,10 +686,77 @@ mod tests {
     #[test]
     fn a_resize_erases_the_key_row_and_redraws() {
         let (_tmp, mut bar, state) = web_bar(80);
+        let row = Row::default();
+        bar.out = Box::new(row.clone());
         let t0 = Instant::now();
         pump_tick(&mut bar, &state, t0, t0);
+        assert!(row.take().contains(KEY));
         bar.erase_key_row();
+        assert_eq!(row.take(), "\u{1b}7\u{1b}[24;1H\u{1b}[2K\u{1b}8");
         assert!(bar.last_text.is_none(), "the next tick draws again");
+    }
+
+    #[test]
+    fn a_key_taken_off_for_a_blocking_call_returns_only_after_quiet() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let row = Row::default();
+        bar.out = Box::new(row.clone());
+        let t0 = Instant::now();
+        pump_tick(&mut bar, &state, t0, t0);
+        row.take();
+        bar.withdraw_key();
+        assert_eq!(row.take(), "\u{1b}7\u{1b}[24;1H\u{1b}[2K\u{1b}8");
+        let quiet = Duration::from_secs(3);
+        // The call took a minute; the child's output from before it looks old by now.
+        let back = t0 + Duration::from_secs(60);
+        for (after, shown) in [(0, false), (2, false), (3, true)] {
+            let now = back + Duration::from_secs(after);
+            bar.web_tick(Some(7676), || Some(KEY.to_string()), t0, t0, quiet, now);
+            redraw_bar_if_due(
+                &mut bar,
+                &InjectionState::new(),
+                &state,
+                Path::new("."),
+                now,
+            );
+            assert_eq!(row.take().contains(KEY), shown, "{after} s after");
+        }
+    }
+
+    #[test]
+    fn the_flash_waits_until_the_childs_output_is_quiet() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let t0 = Instant::now();
+        let quiet = Duration::from_secs(3);
+        let mut tick = |output: u64, now: u64| {
+            let (output, now) = (
+                t0 + Duration::from_secs(output),
+                t0 + Duration::from_secs(now),
+            );
+            bar.web_tick(Some(7676), || Some(KEY.to_string()), t0, output, quiet, now);
+            redraw_bar_if_due(
+                &mut bar,
+                &InjectionState::new(),
+                &state,
+                Path::new("."),
+                now,
+            );
+            bar.last_text.clone().unwrap_or_default()
+        };
+        assert!(!tick(0, 0).contains(KEY), "the startup redraw");
+        assert!(!tick(20, 22).contains(KEY), "mid-turn");
+        assert!(tick(20, 23).contains(KEY), "quiet");
+        assert!(tick(24, 25).contains(KEY), "output does not take it back");
+    }
+
+    #[test]
+    fn a_narrow_bar_shows_the_key_with_the_port_alone() {
+        for cols in [40, 48] {
+            let (_tmp, mut bar, state) = web_bar(cols);
+            let t0 = Instant::now();
+            let shown = pump_tick(&mut bar, &state, t0, t0);
+            assert_eq!(shown, format!("web key {KEY}  :7676"), "{cols}");
+        }
     }
 
     #[test]
@@ -640,7 +776,14 @@ mod tests {
             idle.ends_with("web :7676") && !idle.contains("key"),
             "{idle}"
         );
-        bar.web_tick(None, || None, t0, t0 + KEY_OVERLAY_TTL);
+        bar.web_tick(
+            None,
+            || None,
+            t0,
+            t0 + KEY_OVERLAY_TTL,
+            Duration::ZERO,
+            t0 + KEY_OVERLAY_TTL,
+        );
         redraw_bar_if_due(
             &mut bar,
             &InjectionState::new(),
@@ -657,7 +800,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(pump_tick(&mut bar, &state, t0, t0).contains(KEY));
         let soon = t0 + Duration::from_millis(100);
-        bar.web_tick(None, || None, t0, soon);
+        bar.web_tick(None, || None, t0, soon, Duration::ZERO, soon);
         redraw_bar_if_due(
             &mut bar,
             &InjectionState::new(),

@@ -696,26 +696,32 @@ Other dashboards below); it never grants more than the keyboard does.
   its own screen, and only in the overlay `^A U` opens: it closes on any key or by
   itself after about 10 seconds. The header shows the address, never the key, because a
   header repeats on every frame. A terminal multiplexer (tmux or screen `capture-pane`)
-  can still read the key while the overlay is open. `^A U` also copies the address. On a
+  can still read the key while the overlay is open, and a session recorder records it. `^A U` also copies the address. On a
   dashboard that does not host, the overlay names the hosting pid and shows no key. The page asks for it, keeps it in `sessionStorage` and sends it as
   `Authorization: Bearer`; the event streams, which cannot set a header, pass it as
   `?k=`. It is never put in a link, the clipboard (`^A U` copies the address only),
-  a cookie (no `Set-Cookie` is ever sent), a file, argv, a log or `zirv ctx status`. It exists only in the hosting dashboard's memory
+  a cookie (no `Set-Cookie` is ever sent), argv or `zirv ctx status`, and zirv itself writes
+  it to no log, file, agent PTY or socket. It exists only in the host's memory
   and is served only on loopback. Comparison is constant time; after ten failed keys
   in a minute further wrong keys answer 429, but the correct key is always accepted, so
   key spam from a local agent cannot lock you out. The throttle does not limit
   guessing (a local process can reconnect and keep trying); the 74-bit key is what
   prevents guessing.
 - **Key of a terminal session.** When a session starts hosting, its status bar (the
-  reserved bottom row, never sent to the agent) shows the key and address for 10
-  seconds; if you typed nothing in those 10 seconds it shows them once more at your
-  next keystroke. There is no hotkey, nothing remote can make it appear, and a bar too
-  narrow for the whole key shows none until it is widened. Afterwards the bar shows
-  `web :7676`. The notice printed with it carries no key. Residuals: a multiplexer
-  `capture-pane` can read the row during the flash, which is not of your choosing (a
-  process of yours that stops the current host can time it); and the row is part of the
-  terminal's screen, so an agent that resets the scroll region or clears the screen, or
-  a terminal that reflows on resize, can carry the line into scrollback.
+  reserved bottom row) shows the key and address for 10 seconds, starting only once the
+  agent's output has been quiet for `wrap.debounce_ms`; if you typed nothing in those 10
+  seconds it shows them once more at your next keystroke. There is no hotkey and nothing
+  remote can make it appear. A bar under 49 columns shows the key with the port alone.
+  Afterwards the bar shows `web :7676`. The notice printed with it carries no key.
+  **Residuals.** zirv itself never writes the key to a log, a file, the agent's PTY or a
+  socket. But the row is part of your terminal's screen: terminal session recorders
+  (`script`, asciinema, `tmux pipe-pane`, iTerm session logging) record the key whenever
+  it is shown, and `tmux capture-pane`, including by the session's own agent, can read it
+  while it is on screen or in scrollback (an agent that resets the scroll region or clears
+  the screen, or a terminal that reflows on resize, can carry the line there). The flash
+  is not of your choosing: a process of yours that stops the current host can time it. A
+  leaked key stays valid for as long as that session hosts, and it grants the web UI's
+  full control, including approvals in class-A dashboard panes.
 - **Self-check.** A dashboard binds the port and shows a key only if none of its
   ancestors is an agent edge (a process that is not a zirv executable but whose
   parent is one: an agent, hook or MCP child of a supervisor). A dashboard started

@@ -25,12 +25,15 @@ Expect acknowledgement within 7 days.
 
 The host of the web UI (a dashboard, or a `zirv` terminal session while no dashboard
 hosts) keeps the key in memory only. A dashboard shows it in the `^A U` overlay; a
-terminal session shows it in its status bar for 10 seconds when it starts hosting, and
-once more at the next keystroke if nothing was typed. It never goes over a socket, into
-a log or to the agent. A terminal multiplexer's `capture-pane` can read it while it is
-on screen, and a terminal session's status row can reach scrollback if the agent clears
-the screen or resets the scroll region during those seconds. Processes of the same user
-are outside what the key protects against.
+terminal session shows it in its status bar for 10 seconds when it starts hosting and the
+agent's output is quiet, and once more at the next keystroke if nothing was typed. zirv
+itself never writes the key to a log, a file, the agent's PTY or a socket. What is on
+screen can still be read: terminal session recorders (`script`, asciinema, `tmux
+pipe-pane`, iTerm session logging) record the key whenever it is shown, and `tmux
+capture-pane`, including by the session's own agent, can read it while it is on screen or
+in scrollback. A leaked key stays valid for as long as that session hosts, and it grants
+the web UI's full control, including approvals in class-A dashboard panes. Processes of
+the same user are outside what the key protects against.
 
 ## Critical files
 

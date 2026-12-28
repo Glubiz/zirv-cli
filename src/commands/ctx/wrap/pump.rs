@@ -89,6 +89,7 @@ pub(super) fn pump(
                 agent: adapter.name().to_string(),
                 code,
             });
+            bar.withdraw_key();
             harvest_at_clean_exit(
                 adapter.as_ref(),
                 transcript,
@@ -111,6 +112,7 @@ pub(super) fn pump(
                     agent: adapter.name().to_string(),
                     code,
                 });
+                bar.withdraw_key();
                 harvest_at_clean_exit(
                     adapter.as_ref(),
                     transcript,
@@ -522,6 +524,7 @@ pub(super) fn pump(
                     supervision.signals_seen,
                 );
                 let defer = adapter.capabilities().defer_injection_submit;
+                bar.withdraw_key();
                 // Gate and bound Jev selection before reading a transcript
                 // on the pty pump path. (#798)
                 let compact_focus = handoff::compaction_focus_for_transcript(
@@ -777,6 +780,8 @@ pub(super) fn pump(
                     .and_then(super::remote::RemoteOwner::display_key)
             },
             supervision.last_input,
+            supervision.last_output,
+            debounce,
             Instant::now(),
         );
 

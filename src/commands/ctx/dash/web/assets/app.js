@@ -94,7 +94,7 @@
     // 202 is not success: the dashboard has not run it yet, so nothing is cleared or closed.
     if (res.code === 202 && data.status === "accepted") { setStatus(el, "ok", data.message || okText); return "done"; }
     if (res.code === 202) {
-      setStatus(el, "warn", data.status === "pending" ? "Pending: the dashboard has not answered yet. Look at the session before sending again." : (data.message || okText));
+      setStatus(el, "warn", data.status === "pending" ? "Pending: the host has not answered yet. Look at the session before sending again." : (data.message || okText));
       return "pending";
     }
     if (res.code === 401) { clearKey(); keyScreen("Enter the key again."); return "refused"; }
@@ -139,13 +139,13 @@
     var err = h("p", { class: "err", role: "alert", text: message || "" });
     var form = h("form", { class: "keyform" },
       h("label", { for: "key", text: "Access key" }), input,
-      h("p", { class: "muted", id: "key-help", text: "The key is shown in the header of the zirv dashboard that hosts this page. It is never put in a link." }),
+      h("p", { class: "muted", id: "key-help", text: "The key is shown by whatever hosts this page: the ^A U overlay of a zirv dashboard, or the status bar of a zirv terminal session. It is never put in a link." }),
       err,
       h("button", { class: "btn pri", type: "submit", text: "Open" }));
     form.addEventListener("submit", function (ev) {
       ev.preventDefault();
       var typed = input.value.trim();
-      if (!typed) { err.textContent = "Type the key from the dashboard header."; return; }
+      if (!typed) { err.textContent = "Type the key the host shows."; return; }
       setKey(typed);
       start();
     });
@@ -166,7 +166,7 @@
     stopStreams();
     closeIntake();
     setConn("server stopped", true);
-    stateBox("The web server stopped", "The dashboard that hosted this page closed. If another dashboard takes over, this page reconnects and asks for the new key. Retrying every few seconds.", true);
+    stateBox("The web server stopped", "The host of this page closed. If another one takes over, this page reconnects and asks for the new key. Retrying every few seconds.", true);
     announce("The web server stopped");
     retryTimer = setTimeout(retry, 3000);
   }
@@ -769,9 +769,9 @@
       route();
       openEvents();
     }).catch(function (e) {
-      if (e.code === 401) { clearKey(); keyScreen("That key was not accepted. Check it against the dashboard header."); return; }
+      if (e.code === 401) { clearKey(); keyScreen("That key was not accepted. Check it against the one the host shows."); return; }
       if (e.code === 429) { clearKey(); keyScreen("Too many wrong keys. Wait a minute and try again."); return; }
-      if (e.code === 503) { stateBox("Starting", "The dashboard is still collecting sessions. Retrying.", false); retryTimer = setTimeout(start, 1500); return; }
+      if (e.code === 503) { stateBox("Starting", "The host is still collecting sessions. Retrying.", false); retryTimer = setTimeout(start, 1500); return; }
       serverStopped();
     });
   }

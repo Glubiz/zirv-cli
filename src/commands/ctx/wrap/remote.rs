@@ -278,6 +278,8 @@ pub(in crate::commands::ctx) struct RemoteOwner {
     /// The socket and the page this wrap serves share one queue.
     sender: CommandSender,
     commands: CommandReceiver,
+    /// Page commands for other sessions that a handover held back; the next tick runs them.
+    deferred: Vec<(WebCommand, Sender<Outcome>)>,
     tap: ScreenTap,
     state: StateDir,
     short: String,
@@ -360,6 +362,7 @@ impl RemoteOwner {
             board: Arc::clone(&board),
             sender: sender.clone(),
             commands,
+            deferred: Vec::new(),
             tap,
             state: state.clone(),
             short: short.to_string(),
@@ -431,21 +434,35 @@ impl RemoteOwner {
         self.tap.shared.size.store(pack(size), Ordering::SeqCst);
     }
 
-    /// The child is being replaced: nothing queued for the old one reaches the new one. Returns the
-    /// new child's tap and, when messages were lost, the notice saying so.
+    /// The child is being replaced: nothing queued for the old one reaches the new one, while what
+    /// the page asked of other sessions runs at the next tick. Returns the new child's tap and,
+    /// when messages were lost, the notice saying so.
     pub(in crate::commands::ctx) fn handover(
         &mut self,
         size: (u16, u16),
         agent: &str,
     ) -> (ScreenTap, Option<String>) {
+        let mut refused_send = false;
         for _ in 0..MAX_PER_TICK {
-            if !self.commands.answer_next_with(|_, _| {
-                refused(RefusalKind::Conflict, "a handover is in progress")
-            }) {
+            let Some((command, peer, reply)) = self.commands.take_next() else {
                 break;
+            };
+            let elsewhere = matches!(
+                &command,
+                WebCommand::Send { short, .. } | WebCommand::Stop { short } if *short != self.short
+            );
+            if peer.is_none() && elsewhere && self.deferred.len() < MAX_PER_TICK {
+                self.deferred.push((command, reply));
+                continue;
             }
+            refused_send |= peer.is_none() && matches!(command, WebCommand::Send { .. });
+            let _ = reply.send(refused(RefusalKind::Conflict, "a handover is in progress"));
         }
-        let notice = self.drop_queued("the session was handed over");
+        let mut notice = self.drop_queued("the session was handed over");
+        if refused_send {
+            let lost = "web: a message from the web page was refused during the handover; resend";
+            notice = Some(notice.map_or_else(|| lost.to_string(), |n| format!("{n}; {lost}")));
+        }
         self.resize(size);
         self.tap
             .shared
@@ -505,6 +522,9 @@ impl RemoteOwner {
             self.held_at_signal = Some(cx.supervision.signals_seen);
             self.held_since = None;
             cx.supervision.unsent_input = false;
+        }
+        for (command, reply) in std::mem::take(&mut self.deferred) {
+            self.run(command, None, reply, &cx, &mut notices);
         }
         for _ in 0..MAX_PER_TICK {
             let Some((command, peer, reply)) = self.commands.take_next() else {
@@ -2319,5 +2339,67 @@ mod tests {
                 "{path:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_runs_the_pages_commands_for_other_sessions_at_the_next_tick() {
+        let (mut rig, _port) = hosting();
+        let (guard, mut child, short) = other_session(&rig, "sleep 30");
+        let send = local(
+            &rig,
+            WebCommand::Send {
+                short: short.clone(),
+                text: "look at this".to_string(),
+            },
+        );
+        let stop = local(
+            &rig,
+            WebCommand::Stop {
+                short: short.clone(),
+            },
+        );
+        let own = local(
+            &rig,
+            WebCommand::Send {
+                short: SHORT.to_string(),
+                text: "hi".to_string(),
+            },
+        );
+        let (_, notice) = rig.owner.handover((60, 12), "claude");
+        let refusal = own.recv().expect("reply").expect_err("the old child's");
+        assert_eq!(refusal.kind, RefusalKind::Conflict);
+        assert!(
+            notice.is_some_and(|n| n.contains("from the web page was refused")),
+            "a refused page send is shown"
+        );
+        assert!(
+            send.try_recv().is_err() && stop.try_recv().is_err(),
+            "held back"
+        );
+        tick_env(&mut rig);
+        let sent = send.recv().expect("reply");
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(mail_of(&rig, &guard.record().repo_slug, &short), 1);
+        let reaper = std::thread::spawn(move || child.wait());
+        let stopped = stop.recv_timeout(Duration::from_secs(30)).expect("reply");
+        assert!(stopped.is_ok(), "{stopped:?}");
+        let _ = reaper.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_hosts_refusals_do_not_speak_of_a_dashboard() {
+        let (mut rig, _port) = hosting();
+        let reply = local(
+            &rig,
+            WebCommand::Interrupt {
+                short: "gone0000".to_string(),
+            },
+        );
+        rig.tick();
+        let refusal = reply.recv().expect("reply").expect_err("unknown");
+        assert_eq!(refusal.kind, RefusalKind::NotFound);
+        assert!(!refusal.message.contains("dashboard"), "{refusal:?}");
     }
 }

@@ -91,7 +91,7 @@ pub fn status_line(state: &StateDir) -> Option<String> {
     let (pid, port) = live_endpoint(state)?;
     Some(match wrap_host_short(state) {
         Some(short) => format!(
-            "http://127.0.0.1:{port} (hosted by zirv session {short}, pid {pid}; the access key is shown in that session's status bar when it starts hosting)"
+            "http://127.0.0.1:{port} (hosted by zirv session {short}, pid {pid}; the access key is shown in that session's status bar when it starts hosting and is idle)"
         ),
         None => format!(
             "http://127.0.0.1:{port} (hosted by dashboard pid {pid}; the access key is shown in that dashboard's header)"

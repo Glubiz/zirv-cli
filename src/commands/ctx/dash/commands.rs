@@ -186,10 +186,10 @@ impl CommandSender {
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => Refusal::new(
                     RefusalKind::Unavailable,
-                    "the dashboard has too many commands waiting; try again in a moment",
+                    "the host has too many commands waiting; try again in a moment",
                 ),
                 mpsc::TrySendError::Disconnected(_) => {
-                    Refusal::new(RefusalKind::Unavailable, "the dashboard is not running")
+                    Refusal::new(RefusalKind::Unavailable, "the host is not running")
                 }
             })?;
         Ok(outcome)
@@ -198,6 +198,18 @@ impl CommandSender {
 
 pub(in crate::commands::ctx) struct CommandReceiver(mpsc::Receiver<Envelope>);
 
+impl CommandReceiver {
+    /// The next queued command, the remote peer's pid (`None` for this process's own page) and
+    /// where its outcome goes, so it may be answered later.
+    pub(in crate::commands::ctx) fn take_next(
+        &self,
+    ) -> Option<(WebCommand, Option<u32>, mpsc::Sender<Outcome>)> {
+        let envelope = self.0.try_recv().ok()?;
+        Some((envelope.command, envelope.remote, envelope.reply))
+    }
+}
+
+#[cfg(test)]
 impl CommandReceiver {
     /// Answers the next queued command with what `answer` makes of it and the remote peer's pid;
     /// false when none waits.
@@ -212,18 +224,6 @@ impl CommandReceiver {
         true
     }
 
-    /// The next queued command, the remote peer's pid (`None` for this process's own page) and
-    /// where its outcome goes, so it may be answered later.
-    pub(in crate::commands::ctx) fn take_next(
-        &self,
-    ) -> Option<(WebCommand, Option<u32>, mpsc::Sender<Outcome>)> {
-        let envelope = self.0.try_recv().ok()?;
-        Some((envelope.command, envelope.remote, envelope.reply))
-    }
-}
-
-#[cfg(test)]
-impl CommandReceiver {
     /// The next queued command, taken off the queue without running it.
     pub(super) fn pending(&self) -> Option<WebCommand> {
         self.0.try_recv().ok().map(|envelope| envelope.command)
@@ -438,7 +438,7 @@ fn read_only(record: &sessions::Record, action: &str) -> Refusal {
 fn not_found(short: &str) -> Refusal {
     Refusal::new(
         RefusalKind::NotFound,
-        format!("no live session {short} is known to this dashboard"),
+        format!("no live session {short} is known here"),
     )
 }
 
@@ -643,7 +643,7 @@ pub(in crate::commands::ctx) fn stop_foreign(
     if record.pid == std::process::id() {
         return refuse(Refusal::new(
             RefusalKind::Conflict,
-            "that is this dashboard itself; quit it from its own terminal",
+            "that is the process serving this page; quit it from its own terminal",
         ));
     }
     // The registry is a file anyone may write: only signal a pid that is zirv itself, or one that

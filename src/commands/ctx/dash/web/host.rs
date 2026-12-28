@@ -205,7 +205,7 @@ impl WebHost {
             }
             (HostKind::Dashboard, false) => format!("web UI: {url} (^A U shows the key)"),
             (HostKind::Wrap { .. }, took_over) => format!(
-                "web UI: this session {} {url}/; its key is in the status bar for {} s",
+                "web UI: this session {} {url}/; its key shows in the status bar for {} s when the session is idle",
                 if took_over {
                     "took over hosting"
                 } else {
@@ -391,7 +391,7 @@ impl WebHost {
                     "another dashboard holds the port"
                 };
                 let place = if wrap.is_some() {
-                    "status bar, when it starts hosting"
+                    "status bar, when it starts hosting and is idle"
                 } else {
                     "own dashboard"
                 };
