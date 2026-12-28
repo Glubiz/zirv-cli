@@ -668,6 +668,18 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_exactly_the_cap_is_sent_even_fully_escaped() {
+        let rig = rig(4_100_036, Relay::new("204 No Content"), checks(true));
+        own(&rig, "abcd1234");
+        let (mut c, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), accepted());
+        wait_watched(&rig);
+        let worst = "\"".repeat(wire::MAX_SCREEN_FRAME);
+        rig.board.publish_screen("abcd1234", worst.clone());
+        assert_eq!(after_pings(&mut c), screen(&worst));
+    }
+
+    #[test]
     fn a_watcher_that_stops_reading_is_cut_off_and_frees_its_slot() {
         let rig = rig(4_100_035, Relay::new("204 No Content"), checks(true));
         own(&rig, "abcd1234");

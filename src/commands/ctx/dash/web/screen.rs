@@ -205,6 +205,91 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_frame_at_the_size_cap_is_accepted_and_one_byte_over_is_not() {
+        let base = one_run("", Value::Null, 0).len();
+        let at = one_run(&"a".repeat(MAX_SCREEN_FRAME - base), Value::Null, 0);
+        assert_eq!(at.len(), MAX_SCREEN_FRAME);
+        assert!(clean_foreign(&at).is_some());
+        let over = one_run(&"a".repeat(MAX_SCREEN_FRAME - base + 1), Value::Null, 0);
+        assert!(clean_foreign(&over).is_none());
+    }
+
+    /// Asserts that the host would accept what an owner serialises for this program output.
+    fn assert_survives_the_re_clean(output: &[u8]) {
+        let mut parser = vt100::Parser::new(4, 10, 0);
+        parser.process(output);
+        let local = frame(parser.screen());
+        let cleaned =
+            clean_foreign(&local).unwrap_or_else(|| panic!("refused for {output:?}: {local:?}"));
+        let value = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+        assert_eq!(value(&cleaned), value(&local), "{output:?}");
+    }
+
+    #[test]
+    fn unicode_bidi_and_edge_cursor_frames_survive_the_re_clean() {
+        for output in [
+            "\u{202e}abc\u{202c} \u{2067}x\u{2069} e\u{301} \u{200b} \u{1f469}\u{200d}\u{1f4bb}",
+            "0123456789",
+            "012345678\u{6f22}",
+            "\x1b[99;99Hz",
+            "\x1b[2;3r\x1b[?6h\x1b[99;99H\n\n",
+            "\x1b[?25l\x1b[4;10Hab",
+        ] {
+            assert_survives_the_re_clean(output.as_bytes());
+        }
+    }
+
+    #[test]
+    fn every_single_byte_of_program_output_survives_the_re_clean() {
+        for byte in 0..=u8::MAX {
+            assert_survives_the_re_clean(&[b'a', byte, b'b']);
+        }
+    }
+
+    #[test]
+    fn mixed_output_and_resizes_never_make_a_frame_the_host_refuses() {
+        const PIECES: [&str; 18] = [
+            "a",
+            " ",
+            "\u{6f22}",
+            "e\u{301}",
+            "\u{200b}",
+            "\r",
+            "\n",
+            "\t",
+            "\x08",
+            "\x7f",
+            "\x1b[1;31;48;5;200m",
+            "\x1b[0m",
+            "\x1b[99;99H",
+            "\x1b[2;3r",
+            "\x1b[?6h",
+            "\x1b[?1049h",
+            "\x1b[K",
+            "\x1b[3@",
+        ];
+        let mut seed = 0x2545_f491_u64;
+        let mut roll = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for _ in 0..200 {
+            let mut parser = vt100::Parser::new(4, 10, 0);
+            for _ in 0..60 {
+                if roll(20) == 0 {
+                    let (rows, cols) = (2 + roll(4) as u16, 2 + roll(10) as u16);
+                    parser.screen_mut().set_size(rows, cols);
+                }
+                parser.process(PIECES[roll(PIECES.len())].as_bytes());
+                let local = frame(parser.screen());
+                assert!(clean_foreign(&local).is_some(), "{local:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_foreign_frame_cannot_inject_an_sse_event() {
         let good = one_run("ok", Value::Null, 0);
         assert!(clean_foreign(&format!("{good}\n\nevent: stopped\ndata: {{}}")).is_none());

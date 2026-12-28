@@ -805,6 +805,63 @@ mod tests {
         drop(held);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifth_foreign_screen_is_a_503_and_the_owner_is_not_asked() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browsers: Vec<_> = (0..MAX_FOREIGN_SCREENS)
+            .map(|_| browser_screen(fx.port, &format!("?k={KEY}")))
+            .collect();
+        wait_until("four watches", || {
+            fx.shared.links.watches.load(Ordering::SeqCst) == MAX_FOREIGN_SCREENS
+        });
+        let mut announced = 0;
+        wait_until("four announcements", || {
+            announced += owner.board.take_opened().len();
+            announced == MAX_FOREIGN_SCREENS
+        });
+        let fifth = browser_screen(fx.port, &format!("?k={KEY}"))
+            .join()
+            .expect("browser");
+        assert_eq!(status(&fifth), 503, "{fifth}");
+        assert!(fifth.contains("too many live screens"), "{fifth}");
+        assert!(owner.board.take_opened().is_empty(), "never asked");
+        owner.board.set_own(HashSet::new());
+        for browser in browsers {
+            let body = browser.join().expect("browser");
+            assert!(body.contains("event: ended\n"), "{body}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_screen_ends_when_the_host_no_longer_lists_the_session() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        fx.shared
+            .bridge
+            .set_overview(r#"{"seats":[],"foreign":[]}"#.to_string());
+        let started = Instant::now();
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: ended\n"), "{body}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopping_host_ends_a_foreign_screen_with_stopped() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        fx.shared.bridge.stop();
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: stopped\n"), "{body}");
+    }
+
     #[test]
     fn foreign_screens_are_capped_on_the_host() {
         let (links, _dir) = links_for_test();
