@@ -318,7 +318,8 @@ mod tests {
     use std::time::Instant;
 
     use super::super::super::super::api::transport;
-    use super::super::super::commands::{self, CommandReceiver, Outcome, Reply, WebCommand};
+    use super::super::super::commands::{self, CommandReceiver, Reply, WebCommand};
+    use super::super::checks;
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -395,14 +396,6 @@ mod tests {
         board: Arc<Bridge>,
         relay: Relay,
         _dir: tempfile::TempDir,
-    }
-
-    fn checks(ancestry: bool) -> Checks {
-        Checks {
-            ancestry: Arc::new(move |_, _| ancestry),
-            is_zirv: Arc::new(|_| Some(true)),
-            start: Arc::new(|_| Some(1)),
-        }
     }
 
     fn rig(pid: u32, relay: Relay, checks: Checks) -> Rig {
@@ -595,7 +588,6 @@ mod tests {
             Some(OwnerMsg::Reply { ref status, .. }) if status == "refused"
         ));
         assert_eq!(rig.rx.pending(), None);
-        let _: Option<Outcome> = None;
     }
 
     #[test]

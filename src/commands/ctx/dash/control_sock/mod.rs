@@ -62,3 +62,13 @@ impl Checks {
         }
     }
 }
+
+/// Injected checks that always agree: `ancestry` as given, a zirv exe and a stable start stamp.
+#[cfg(test)]
+pub(super) fn checks(ancestry: bool) -> Checks {
+    Checks {
+        ancestry: Arc::new(move |_, _| ancestry),
+        is_zirv: Arc::new(|_| Some(true)),
+        start: Arc::new(|_| Some(1)),
+    }
+}

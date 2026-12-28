@@ -79,13 +79,7 @@ const FEED_DEADLINE: Duration = Duration::from_secs(6);
 #[cfg(test)]
 const FEED_DEADLINE: Duration = Duration::from_secs(1);
 /// After an owner refused us, or after its socket failed.
-#[cfg(not(test))]
 const REFUSED_BACKOFF: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const REFUSED_BACKOFF: Duration = Duration::from_secs(30);
-#[cfg(not(test))]
-const FAILED_BACKOFF: Duration = Duration::from_secs(5);
-#[cfg(test)]
 const FAILED_BACKOFF: Duration = Duration::from_secs(5);
 /// Held approvals taken from one owner (the hub's own cap is 32).
 const MAX_ITEMS: usize = 32;
@@ -418,17 +412,10 @@ pub(super) fn challenge(stream: &mut TcpStream, shared: &Shared, request: &Reque
 #[cfg(test)]
 mod tests {
     use super::super::super::commands::{self, CommandReceiver, Reply, WebCommand};
+    use super::super::super::control_sock::checks;
     use super::super::super::control_sock::serve::ControlServer;
     use super::super::server::tests::{Fixture, KEY, exchange, fixture, fixture_with};
     use super::*;
-
-    fn checks(ancestry: bool) -> Checks {
-        Checks {
-            ancestry: Arc::new(move |_, _| ancestry),
-            is_zirv: Arc::new(|_| Some(true)),
-            start: Arc::new(|_| Some(1)),
-        }
-    }
 
     /// This process stands in for the owner dashboard (the in-process socket reports its pid).
     struct Owner {
