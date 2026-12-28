@@ -6,6 +6,8 @@ use super::*;
 pub enum PumpEvent {
     Output(usize),
     Input(usize),
+    /// The operator's input ended by submitting a line.
+    Submitted,
     PtyClosed,
 }
 
@@ -19,6 +21,10 @@ pub struct InjectionState {
     pub verdict: Verdict,
     pub score: u32,
     pub user_typed_since_turn: bool,
+    /// Operator input since their last submitted line. Turn boundaries leave it: a draft typed
+    /// during a turn is still in the input box afterwards. Only web typing reads it.
+    pub unsent_input: bool,
+    pub last_submit: Option<Instant>,
     pub last_output: Instant,
     /// Last operator input, folded with last output for signal-less idleness.
     pub last_input: Instant,
@@ -43,6 +49,8 @@ impl InjectionState {
             verdict: Verdict::Healthy,
             score: 0,
             user_typed_since_turn: false,
+            unsent_input: false,
+            last_submit: None,
             last_output: now,
             last_input: now,
             cooldown_at_signal: None,
@@ -56,6 +64,11 @@ impl InjectionState {
             PumpEvent::Input(_) => {
                 self.user_typed_since_turn = true;
                 self.last_input = now;
+                self.unsent_input = true;
+            }
+            PumpEvent::Submitted => {
+                self.unsent_input = false;
+                self.last_submit = Some(now);
             }
             PumpEvent::PtyClosed => {}
         }
@@ -68,6 +81,22 @@ impl InjectionState {
         self.score = signal.score;
         self.user_typed_since_turn = false;
     }
+}
+
+/// What a forwarded read means for supervision; `previous` is the byte forwarded before it. A lone
+/// focus report is not typing. Enter after `\` or Esc only adds a line to the input box.
+pub(super) fn input_events(bytes: &[u8], previous: Option<u8>) -> [Option<PumpEvent>; 2] {
+    if bytes == b"\x1b[I" || bytes == b"\x1b[O" {
+        return [None, None];
+    }
+    let submitted = bytes == b"\x1b[13u"
+        || bytes.strip_suffix(b"\r").is_some_and(|before| {
+            !matches!(before.last().copied().or(previous), Some(b'\\' | 0x1b))
+        });
+    [
+        Some(PumpEvent::Input(bytes.len())),
+        submitted.then_some(PumpEvent::Submitted),
+    ]
 }
 
 /// Cooldown uses received-signal count, not transcript turn number, because
@@ -262,6 +291,28 @@ mod tests {
         state.on_turn(&turn_signal(3, Verdict::Compact));
         state.last_output = now - Duration::from_secs(10);
         state
+    }
+
+    #[test]
+    fn a_lone_focus_report_is_not_typing_and_enter_is_a_submit() {
+        for report in [&b"\x1b[I"[..], b"\x1b[O"] {
+            assert_eq!(input_events(report, None), [None, None]);
+        }
+        let typed = |bytes: &[u8], previous| input_events(bytes, previous)[1].is_some();
+        for submit in [&b"\r"[..], b"go\r", b"\x1b[13u"] {
+            assert!(typed(submit, None), "{submit:?}");
+        }
+        for other in [
+            &b"go"[..],
+            b"\x1b\r",
+            b"a\\\r",
+            b"\x1b[200~a\r\x1b[201~",
+            b"\n",
+        ] {
+            assert!(!typed(other, None), "{other:?}");
+        }
+        assert!(!typed(b"\r", Some(b'\\')), "a backslash read earlier");
+        assert_eq!(input_events(b"\x1b[Ix", None)[0], Some(PumpEvent::Input(4)));
     }
 
     #[test]

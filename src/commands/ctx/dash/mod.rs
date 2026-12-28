@@ -54,6 +54,7 @@ pub(in crate::commands::ctx) mod owner_api {
     pub(in crate::commands::ctx) use super::control_sock::serve::{
         ControlServer, supervised_child_pids,
     };
+    pub(in crate::commands::ctx) use super::delivery::mail_blocked;
     pub(in crate::commands::ctx) use super::web::bridge::Bridge;
     #[cfg(test)]
     pub(in crate::commands::ctx) use super::web::bridge::Pumped;

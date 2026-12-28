@@ -99,7 +99,10 @@ pub(super) fn mail_injection_label(
 
 /// Block typing while hook-driven attention holds a prompt, even if the turn signal reports idle; use the shared
 /// predicate (#468, #479). An open permission prompt blocks before its dialog is confirmed too: keys could answer it (#864).
-pub(super) fn mail_blocked(state: &StateDir, short: &str) -> Option<super::attention::Attention> {
+pub(in crate::commands::ctx) fn mail_blocked(
+    state: &StateDir,
+    short: &str,
+) -> Option<super::attention::Attention> {
     super::attention::blocking(&super::attention::load(state, short)).or_else(|| {
         super::attention::prompt_open(state, short).then_some(super::attention::Attention::Approval)
     })

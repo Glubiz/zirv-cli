@@ -504,6 +504,8 @@ pub(super) fn pump(
             }
             action => action,
         };
+        // Zirv typed into the child in this tick, so the web waits before typing.
+        let mut zirv_typed = false;
         match action {
             Action::None => {}
             Action::Advise => {
@@ -514,6 +516,7 @@ pub(super) fn pump(
                 supervision.cooldown_at_signal = Some(supervision.signals_seen);
             }
             Action::Compact => {
+                zirv_typed = true;
                 inject_gate.injected(
                     super::inject_gate::InjectKind::Compact,
                     supervision.signals_seen,
@@ -618,7 +621,6 @@ pub(super) fn pump(
         // typed into a child just given compact or restart. Mail failures
         // remain advisory and never degrade the session.
         let now = Instant::now();
-        let mut mail_typed = false;
         if mail_polling_enabled(bar.mail_enabled, &bar.session_short, supervision.degraded)
             && mail_watch.due(now)
         {
@@ -711,7 +713,7 @@ pub(super) fn pump(
                             is_parent,
                         );
                         if wrote {
-                            mail_typed = true;
+                            zirv_typed = true;
                             mail_watch.commit_injected(&ids);
                             inject_gate.injected(
                                 super::inject_gate::InjectKind::MailPty,
@@ -737,7 +739,9 @@ pub(super) fn pump(
             mail_watch.clear_pending_submit();
         }
 
-        super::remote::retire_if_degraded(remote, supervision);
+        if let Some(detail) = super::remote::retire_if_degraded(remote, supervision) {
+            super::remote::notify(&bar.stdout_lock, &detail);
+        }
         if let Some(remote) = remote.as_mut() {
             let tick = super::remote::Tick {
                 writer,
@@ -746,11 +750,16 @@ pub(super) fn pump(
                 debounce,
                 idle_quiet: Duration::from_millis(cfg.dash.idle_quiet_ms),
                 other_pending: mail_watch.has_pending_submit(),
-                other_typed: mail_typed,
+                other_typed: zirv_typed,
                 now: Instant::now(),
             };
             for detail in remote.tick(tick) {
-                super::remote::notify(&detail);
+                super::remote::notify(&bar.stdout_lock, &detail);
+            }
+            // A web submit starts a turn exactly as the operator's Enter does. (#281)
+            if remote.take_submitted() {
+                let verb = session_guard.record().verb.as_str();
+                session_guard.stamp_in_flight(verb, supervision.last_turn + 1);
             }
         }
 

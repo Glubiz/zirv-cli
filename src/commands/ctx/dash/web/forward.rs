@@ -769,12 +769,24 @@ mod tests {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
         let owner = granted_wrap(&fx);
         owner.tap().feed(b"hello");
-        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
-        std::thread::sleep(Duration::from_millis(1500));
-        drop(owner);
-        let body = browser.join().expect("browser");
-        assert!(body.contains("event: screen\n"), "{body}");
-        assert!(body.contains("hello"), "{body}");
+        let mut stream = TcpStream::connect(("127.0.0.1", fx.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("timeout");
+        let request = format!(
+            "GET /api/session/abcd1234/screen?k={KEY} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            fx.port
+        );
+        std::io::Write::write_all(&mut stream, request.as_bytes()).expect("write");
+        let mut body = Vec::new();
+        let mut buf = [0u8; 4096];
+        wait_until("the screen on the page", || {
+            if let Ok(n) = std::io::Read::read(&mut stream, &mut buf) {
+                body.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&body);
+            text.contains("event: screen\n") && text.contains("hello")
+        });
     }
 
     #[cfg(unix)]

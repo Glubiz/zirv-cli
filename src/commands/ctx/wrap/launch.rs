@@ -1,5 +1,6 @@
 //! launch support for the interactive supervisor.
 
+use super::supervision::input_events;
 use super::*;
 
 #[derive(Debug, clap::Args)]
@@ -538,6 +539,7 @@ pub fn run_with(
         let mut stdin = std::io::stdin();
         // Keep paste state across pty replacement so a pending paste stays whole. (#206)
         let mut paste = PasteGuard::default();
+        let mut previous = None;
         loop {
             if input_stop_for_thread.load(std::sync::atomic::Ordering::Acquire) {
                 return;
@@ -575,8 +577,12 @@ pub fn run_with(
                         return;
                     }
                     drop(sink);
-                    if input_tx.send(PumpEvent::Input(bytes.len())).is_err() {
-                        return;
+                    let events = input_events(&bytes, previous);
+                    previous = bytes.last().copied();
+                    for event in events.into_iter().flatten() {
+                        if input_tx.send(event).is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -669,13 +675,14 @@ pub fn run_with(
     // Release the child job explicitly after exit; panic = "abort" means
     // Drop cannot be relied on for cleanup.
     child_guard.release();
+    // Before the final capture (nothing ticks the pump while it waits), the registry release and a
+    // successor dashboard binding this pid's socket.
+    if let Some(detail) = super::remote::stop_before_successor(&mut remote) {
+        super::remote::notify(&stdout_lock, &detail);
+    }
     // Final capture; waits at most `capture_timeout_secs` and never fails the exit.
     drop(checkpointer);
     drop(pr_watch);
-    // Before the registry record goes and before a successor dashboard binds this pid's socket.
-    if let Some(detail) = super::remote::stop_before_successor(&mut remote) {
-        super::remote::notify(&detail);
-    }
     if native_successor.is_some() {
         session_guard.disown();
     } else {

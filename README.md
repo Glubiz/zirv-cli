@@ -808,11 +808,19 @@ Other dashboards below); it never grants more than the keyboard does.
   on mail and stop, and a failure to serve never affects the terminal session. The page
   gets a live screen, typed send and interrupt. A typed message (at most 8 wait) lands
   only at verified idle, as a visible `[zirv ▸ message from operator (web)]` line whose
-  Enter follows separately and is withheld if you typed in between (the line then stays in
-  the input box). "Verified idle" is the rule the mail advisory uses: for an agent with
-  no turn signal (Codex) it is quiet output and input, so a half-typed line left that
-  long can be submitted together with the message. Interrupt sends Esc, which also
-  answers a Claude permission dialog with deny. Over a Codex approval dialog nothing is
+  Enter follows separately. "Verified idle" is the rule the mail advisory uses (for an agent
+  with no turn signal, such as Codex, quiet output and input; a printed rot advisory does not
+  delay it), and the message is also held:
+  - while Claude shows, or may be showing, a permission or question dialog, so Enter cannot
+    answer it;
+  - while you have typed something and not submitted it with Enter, including a draft typed
+    during a turn;
+  - after a web interrupt, until you submit a line in that terminal: the agent can put the
+    interrupted prompt back in the input box, and no turn-end signal follows an interrupt.
+  If something changes between the typed line and its Enter (you type, a dialog opens), Enter
+  is withheld, the line stays in the input box, the rest of the queue is dropped with a
+  notice, and the next web message waits until you submit a line. Interrupt sends Esc, which
+  also answers a Claude permission dialog with deny. Over a Codex approval dialog nothing is
   typed or interrupted; after the screen had to drop output, a Codex wrap refuses both
   until its terminal is resized. A queued message is dropped, with a notice, on a
   handover. Approvals in a `wrap` are answered in its terminal. Every remote send,

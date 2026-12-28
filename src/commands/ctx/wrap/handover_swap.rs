@@ -320,7 +320,7 @@ pub(super) fn perform_handover_swap(
     let tap = remote.map(|remote| {
         let (tap, notice) = remote.handover(relaunch_size(bar, last_size), new_adapter.name());
         if let Some(detail) = notice {
-            super::remote::notify(&detail);
+            super::remote::notify(&bar.stdout_lock, &detail);
         }
         tap
     });

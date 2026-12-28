@@ -453,33 +453,33 @@ mod tests {
 
     pub(super) const DEBOUNCE: Duration = Duration::from_secs(3);
 
+    /// Web off serves nothing. Web on is the positive control: the same launch either binds its
+    /// socket or, under an agent (where the suite often runs), says why not.
     #[cfg(unix)]
     #[test]
     fn a_wrap_with_web_off_never_creates_a_control_socket() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state = tmp.path().join("state");
-        let script = fixture("stub-tui.sh").display().to_string();
-        let mut h = spawn_wrap(
-            &[
-                ("ZIRV_CTX_DASH_WEB", "false".to_string()),
-                ("ZIRV_CTX_STATE_DIR", state.display().to_string()),
-            ],
-            &["sh", &script],
-        );
-        let seen = read_until(&mut h.reader, "stub-tui ready", Duration::from_secs(10));
-        assert!(seen.contains("stub-tui ready"), "got {seen:?}");
-        let control_sockets = std::fs::read_dir(state.join("s"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .filter(|name| name.starts_with('c') && name.ends_with(".sock"))
-                    .count()
-            })
-            .unwrap_or(0);
-        assert_eq!(control_sockets, 0);
-        h.writer.write_all(b"/exit\r").expect("write");
-        let _ = h.child.wait();
+        for web in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let state = StateDir::from_root(tmp.path().join("state"));
+            let script = fixture("stub-tui.sh").display().to_string();
+            let mut h = spawn_wrap(
+                &[
+                    ("ZIRV_CTX_DASH_WEB", web.to_string()),
+                    ("ZIRV_CTX_STATE_DIR", state.root().display().to_string()),
+                ],
+                &["sh", &script],
+            );
+            let seen = read_until(&mut h.reader, "stub-tui ready", Duration::from_secs(10));
+            assert!(seen.contains("stub-tui ready"), "got {seen:?}");
+            let pid = h.child.process_id().expect("pid");
+            let served = crate::commands::ctx::api::transport::Endpoint::for_control(&state, pid)
+                .path()
+                .exists();
+            let refused = seen.contains("web control unavailable");
+            assert_eq!(served || refused, web, "web={web}: {seen:?}");
+            h.writer.write_all(b"/exit\r").expect("write");
+            let _ = h.child.wait();
+        }
     }
 
     #[cfg(unix)]

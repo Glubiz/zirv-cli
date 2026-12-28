@@ -29,7 +29,7 @@ use super::super::announce::{Announcer, Event};
 use super::super::config::CtxConfig;
 use super::super::dash::owner_api::{
     Bridge, Checks, CommandReceiver, ControlServer, DEFAULT_PORT, Outcome, Refusal, RefusalKind,
-    Reply, WebCommand, channel, frame, sanitise_message, supervised_child_pids,
+    Reply, WebCommand, channel, frame, mail_blocked, sanitise_message, supervised_child_pids,
 };
 use super::super::dash::pane::{
     codex_approval_dialog_shown, submit_is_due, write_injection_phase1, write_submit_cr,
@@ -242,7 +242,7 @@ pub(in crate::commands::ctx) struct Tick<'a> {
 
 /// A typed message that still owes its carriage return.
 struct Submit {
-    due: Instant,
+    typed: Instant,
     /// The operator's last input when the line was typed.
     input: Instant,
 }
@@ -257,6 +257,14 @@ pub(in crate::commands::ctx) struct RemoteOwner {
     queue: VecDeque<String>,
     submit: Option<Submit>,
     other_typed_at: Option<Instant>,
+    /// The turn count when the web last typed or the child was replaced: one line per turn. This is
+    /// the web's own cooldown, so a printed advisory or a finished compaction does not hold it.
+    held_at_signal: Option<u64>,
+    handed_over: bool,
+    /// Set by a web interrupt (the agent may put the prompt back in the input box) or a withheld
+    /// submit: the box may hold text until the operator submits a line after this.
+    held_since: Option<Instant>,
+    submitted: bool,
     agents_at: Instant,
     stop: Arc<AtomicBool>,
     screen: Option<JoinHandle<()>>,
@@ -319,6 +327,10 @@ impl RemoteOwner {
             queue: VecDeque::new(),
             submit: None,
             other_typed_at: None,
+            held_at_signal: None,
+            handed_over: false,
+            held_since: None,
+            submitted: false,
             agents_at: Instant::now(),
             stop,
             screen: Some(screen),
@@ -360,14 +372,27 @@ impl RemoteOwner {
             .store(agent == "codex", Ordering::SeqCst);
         self.tap.shared.dialog.store(false, Ordering::SeqCst);
         self.tap.epoch = self.tap.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.handed_over = true;
         (self.tap(), notice)
     }
 
     pub(in crate::commands::ctx) fn drop_queued(&mut self, why: &str) -> Option<String> {
-        self.submit = None;
+        let unsubmitted = self.submit.take().is_some();
         let dropped = self.queue.len();
         self.queue.clear();
-        (dropped > 0).then(|| format!("web: {dropped} queued message(s) dropped, {why}; resend"))
+        let mut lost = Vec::new();
+        if unsubmitted {
+            lost.push("a typed message was not submitted".to_string());
+        }
+        if dropped > 0 {
+            lost.push(format!("{dropped} queued message(s) dropped"));
+        }
+        (!lost.is_empty()).then(|| format!("web: {}, {why}; resend", lost.join(" and ")))
+    }
+
+    /// Whether a web message was submitted since the last call.
+    pub(in crate::commands::ctx) fn take_submitted(&mut self) -> bool {
+        std::mem::take(&mut self.submitted)
     }
 
     pub(in crate::commands::ctx) fn has_pending_submit(&self) -> bool {
@@ -392,12 +417,30 @@ impl RemoteOwner {
         for (short, pid) in self.board.take_opened() {
             notices.push(format!("web: screen of {short} opened by pid {pid}"));
         }
+        if std::mem::take(&mut self.handed_over) {
+            // The successor has an empty input box and has not finished a turn.
+            self.held_at_signal = Some(cx.supervision.signals_seen);
+            self.held_since = None;
+            cx.supervision.unsent_input = false;
+        }
         for _ in 0..MAX_PER_TICK {
             let (short, queue, shared) = (&self.short, &mut self.queue, &self.tap.shared);
             let writer = cx.writer;
+            let (since, now, last_submit) =
+                (&mut self.held_since, cx.now, cx.supervision.last_submit);
             let ran = self.commands.answer_next_with(|command, peer| {
-                let outcome = apply(command, short, queue, shared, writer);
+                let outcome = apply(
+                    command,
+                    short,
+                    queue,
+                    shared,
+                    writer,
+                    held(*since, last_submit),
+                );
                 if outcome.is_ok() {
+                    if matches!(command, WebCommand::Interrupt { .. }) {
+                        *since = Some(now);
+                    }
                     let from = peer.unwrap_or_default();
                     notices.push(match command {
                         WebCommand::Send { .. } => {
@@ -420,16 +463,26 @@ impl RemoteOwner {
         notices
     }
 
+    /// Why a typed or queued line must not be submitted or typed right now.
+    fn blocked(&self, supervision: &InjectionState) -> bool {
+        held(self.held_since, supervision.last_submit)
+            || self.tap.shared.codex_blocked().is_some()
+            || mail_blocked(&self.state, &self.short).is_some()
+    }
+
     fn submit_due(&mut self, cx: &Tick<'_>, notices: &mut Vec<String>) {
         let Some(submit) = &self.submit else {
             return;
         };
-        if !submit_is_due(Some(submit.due), cx.now) {
+        if !submit_is_due(Some(submit.typed + INJECTION_SUBMIT_DELAY), cx.now) {
             return;
         }
-        if cx.supervision.last_input != submit.input || self.tap.shared.codex_blocked().is_some() {
-            notices.push("web: message typed but not submitted; check the input line".to_string());
+        if cx.supervision.last_input != submit.input || self.blocked(cx.supervision) {
+            // The line stays in the input box: nothing more is typed onto it.
+            self.held_since = self.held_since.max(Some(submit.typed));
             self.submit = None;
+            notices.push("web: message typed but not submitted; check the input line".to_string());
+            notices.extend(self.drop_queued("the input line is in use"));
             return;
         }
         // A failed write stays owed and is retried next tick.
@@ -437,6 +490,7 @@ impl RemoteOwner {
             && write_submit_cr(&mut *sink).is_ok()
         {
             self.submit = None;
+            self.submitted = true;
         }
     }
 
@@ -447,15 +501,15 @@ impl RemoteOwner {
             || self
                 .other_typed_at
                 .is_some_and(|at| cx.now.saturating_duration_since(at) < cx.debounce)
-            || self.tap.shared.codex_blocked().is_some()
-            || !mail_inject_ready(
-                cx.turn_signal,
-                cx.supervision,
-                cx.now,
-                cx.debounce,
-                cx.idle_quiet,
-            )
+            || cx.supervision.unsent_input
         {
+            return;
+        }
+        // The mail advisory's idle rule, with the web's own cooldown.
+        let mut gate = cx.supervision.clone();
+        gate.cooldown_at_signal = self.held_at_signal;
+        let ready = mail_inject_ready(cx.turn_signal, &gate, cx.now, cx.debounce, cx.idle_quiet);
+        if !ready || self.blocked(cx.supervision) {
             return;
         }
         let Some(text) = self.queue.pop_front() else {
@@ -469,12 +523,18 @@ impl RemoteOwner {
             return;
         }
         self.submit = Some(Submit {
-            due: cx.now + INJECTION_SUBMIT_DELAY,
+            typed: cx.now,
             input: cx.supervision.last_input,
         });
-        // Nothing else is typed before the next turn.
+        self.held_at_signal = Some(cx.supervision.signals_seen);
+        // Nothing else zirv types lands before the next turn either.
         cx.supervision.cooldown_at_signal = Some(cx.supervision.signals_seen);
     }
+}
+
+/// Whether a hold set at `since` still stands: no line was submitted after it.
+fn held(since: Option<Instant>, last_submit: Option<Instant>) -> bool {
+    since.is_some_and(|since| last_submit.is_none_or(|at| at <= since))
 }
 
 fn refused(kind: RefusalKind, message: &str) -> Outcome {
@@ -487,6 +547,7 @@ fn apply(
     queue: &mut VecDeque<String>,
     shared: &TapState,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    held: bool,
 ) -> Outcome {
     let not_found = || refused(RefusalKind::NotFound, "no such session on this owner");
     match command {
@@ -499,9 +560,12 @@ fn apply(
                 return refused(RefusalKind::Conflict, "too many messages are waiting");
             }
             queue.push_back(text);
-            Ok(Reply::Done(
-                "nudge queued -- delivers when idle".to_string(),
-            ))
+            let when = if held {
+                "delivers after a line is submitted in its terminal"
+            } else {
+                "delivers when idle"
+            };
+            Ok(Reply::Done(format!("nudge queued -- {when}")))
         }
         WebCommand::Interrupt { short } if short == own => {
             if let Some(reason) = shared.codex_blocked() {
@@ -513,7 +577,10 @@ fn apply(
             if !written {
                 return refused(RefusalKind::Conflict, "could not write to the session");
             }
-            Ok(Reply::Done("interrupted".to_string()))
+            Ok(Reply::Done(
+                "interrupted; web messages wait until a line is submitted in its terminal"
+                    .to_string(),
+            ))
         }
         WebCommand::Approve { short, .. } if short == own => {
             refused(RefusalKind::Conflict, "answer this one in its terminal")
@@ -548,7 +615,9 @@ pub(in crate::commands::ctx) fn live_gates(
 }
 
 /// A remote action is shown even under `--quiet`: the operator must know what was typed here.
-pub(in crate::commands::ctx) fn notify(detail: &str) {
+pub(in crate::commands::ctx) fn notify(stdout_lock: &Mutex<()>, detail: &str) {
+    // Between two output writes, never inside one.
+    let _guard = stdout_lock.lock().unwrap_or_else(|e| e.into_inner());
     Announcer::new(true, console::colors_enabled_stderr()).emit(&Event::RemoteControl {
         detail: detail.to_string(),
     });
@@ -563,14 +632,15 @@ pub(in crate::commands::ctx) fn stop_before_successor(
     owner.drop_queued("the session ended")
 }
 
-/// A degraded wrap is pure passthrough: it stops serving.
+/// A degraded wrap is pure passthrough: it stops serving. Returns the notice for messages lost.
 pub(in crate::commands::ctx) fn retire_if_degraded(
     owner: &mut Option<RemoteOwner>,
     supervision: &InjectionState,
-) {
-    if supervision.degraded {
-        *owner = None;
+) -> Option<String> {
+    if !supervision.degraded {
+        return None;
     }
+    owner.take()?.drop_queued("supervision degraded")
 }
 
 #[cfg(test)]
@@ -1051,7 +1121,10 @@ mod tests {
         rig.tick();
         assert_eq!(
             reply.recv().expect("reply"),
-            Ok(Reply::Done("interrupted".to_string()))
+            Ok(Reply::Done(
+                "interrupted; web messages wait until a line is submitted in its terminal"
+                    .to_string()
+            ))
         );
         assert_eq!(rig.written(), ["\u{1b}"]);
     }
@@ -1319,5 +1392,230 @@ mod tests {
             [format!("web: screen of {SHORT} opened by pid 77")]
         );
         assert!(rig.tick().is_empty());
+    }
+
+    #[cfg(unix)]
+    impl Rig {
+        /// The operator types, then maybe submits, as the input thread reports it.
+        fn operator(&mut self, bytes: &[u8]) {
+            for event in super::super::supervision::input_events(bytes, None)
+                .into_iter()
+                .flatten()
+            {
+                self.supervision.on_event(event, self.now);
+            }
+        }
+
+        fn open_dialog(&self) {
+            crate::commands::ctx::attention::open_prompt(
+                &self.owner.state,
+                SHORT,
+                crate::commands::ctx::attention::OpenPrompt {
+                    id: "toolu_1".to_string(),
+                    agent: String::new(),
+                    at: 1,
+                    confirmed: false,
+                    evidence: String::new(),
+                },
+            );
+        }
+
+        fn close_dialog(&self) {
+            crate::commands::ctx::attention::close_prompts(&self.owner.state, SHORT, |_| true);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_prompt_holds_the_web_message() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.open_dialog();
+        rig.send("hi");
+        rig.after(Duration::from_secs(60));
+        assert!(rig.written().is_empty(), "Enter would answer the dialog");
+        rig.close_dialog();
+        rig.tick();
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_that_opens_before_the_submit_withholds_the_cr() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.tick();
+        rig.open_dialog();
+        let notices = rig.after(INJECTION_SUBMIT_DELAY);
+        assert_eq!(rig.written(), [LINE]);
+        assert!(notices.iter().any(|n| n.contains("not submitted")));
+        assert!(!rig.owner.take_submitted());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_advisory_does_not_hold_the_web_message() {
+        use crate::commands::ctx::rot::Verdict;
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.supervision.verdict = Verdict::Advise;
+        assert_eq!(
+            super::super::action_for(&rig.supervision, rig.now, DEBOUNCE),
+            super::super::Action::Advise
+        );
+        // What the pump does after printing it.
+        rig.supervision.cooldown_at_signal = Some(rig.supervision.signals_seen);
+        rig.send("hi");
+        rig.tick();
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_web_message_is_typed_after_a_finished_compaction() {
+        let mut rig = Rig::new();
+        rig.turn();
+        // The compaction arms the shared cooldown; no turn signal follows it.
+        rig.supervision.cooldown_at_signal = Some(rig.supervision.signals_seen);
+        rig.owner.other_typed_at = Some(rig.now);
+        rig.send("hi");
+        rig.tick();
+        assert!(rig.written().is_empty());
+        rig.after(DEBOUNCE);
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_web_message_after_an_interrupt_waits_for_a_submitted_line() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.interrupt(SHORT);
+        rig.tick();
+        let reply = rig.send("hi");
+        rig.after(Duration::from_secs(60));
+        assert_eq!(
+            reply.recv().expect("reply"),
+            Ok(Reply::Done(
+                "nudge queued -- delivers after a line is submitted in its terminal".to_string()
+            ))
+        );
+        // A turn that ends on its own leaves the restored prompt in the box.
+        rig.turn();
+        rig.after(Duration::from_secs(60));
+        assert_eq!(rig.written(), ["\u{1b}"]);
+        rig.now += Duration::from_secs(1);
+        rig.operator(b"go on\r");
+        rig.turn();
+        rig.after(DEBOUNCE);
+        assert_eq!(rig.written(), ["\u{1b}", LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tick_that_interrupts_types_nothing() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.interrupt(SHORT);
+        rig.tick();
+        assert_eq!(rig.written(), ["\u{1b}"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_typed_during_a_turn_holds_the_web_message() {
+        let mut rig = Rig::new();
+        rig.operator(b"half a li");
+        rig.turn();
+        rig.send("hi");
+        rig.after(Duration::from_secs(60));
+        assert!(rig.written().is_empty(), "the draft would be submitted");
+        rig.operator(b"ne\r");
+        rig.turn();
+        rig.after(DEBOUNCE);
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_withheld_submit_drops_the_rest_of_the_queue() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.send("again");
+        rig.tick();
+        rig.now += Duration::from_millis(1);
+        rig.operator(b"x");
+        let notices = rig.after(INJECTION_SUBMIT_DELAY);
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("1 queued message(s) dropped")),
+            "{notices:?}"
+        );
+        rig.now += Duration::from_secs(1);
+        rig.operator(b"\r");
+        rig.turn();
+        rig.after(Duration::from_secs(60));
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_web_submit_is_reported_once() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.tick();
+        assert!(!rig.owner.take_submitted());
+        rig.after(INJECTION_SUBMIT_DELAY);
+        assert!(rig.owner.take_submitted());
+        assert!(!rig.owner.take_submitted());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_degraded_wrap_names_the_lost_messages() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.send("again");
+        rig.tick();
+        rig.supervision.degraded = true;
+        let mut held = Some(rig.owner);
+        let notice = retire_if_degraded(&mut held, &rig.supervision).expect("a notice");
+        assert!(held.is_none());
+        assert!(
+            notice.contains("a typed message was not submitted"),
+            "{notice}"
+        );
+        assert!(notice.contains("1 queued message(s) dropped"), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_typed_unsubmitted_message_is_named_at_a_handover() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.tick();
+        let (_tap, notice) = rig.owner.handover((60, 12), "claude");
+        assert!(notice.expect("a notice").contains("not submitted"));
+    }
+
+    #[test]
+    fn a_notice_waits_for_the_output_thread_to_finish_its_write() {
+        let lock = Arc::new(Mutex::new(()));
+        let writing = lock.lock().expect("lock");
+        let notice = {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || notify(&lock, "web: test"))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!notice.is_finished());
+        drop(writing);
+        notice.join().expect("notice");
     }
 }
