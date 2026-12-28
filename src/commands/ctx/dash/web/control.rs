@@ -250,7 +250,8 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
     // interrupts or answers it. A link that looked granted and fails is a 503, never mail.
     if let Some(owner) = row
         .as_ref()
-        .and_then(|row| class_a_owner(shared, row, &command))
+        .filter(|_| wire::op(&command).is_some())
+        .and_then(|row| class_a_owner(shared, row))
     {
         // The local path's own cleaning and cap, so an over-long message is its 400 here too.
         if let WebCommand::Send { text, .. } = &mut command {
@@ -286,15 +287,10 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
     finish(stream, answer);
 }
 
-/// The owner pid to forward `command` to: the row is another dashboard's session (not one of this
-/// host's own panes, not owned by this process) and that owner's feed is granted right now.
-fn class_a_owner(shared: &Shared, row: &Value, command: &WebCommand) -> Option<u32> {
-    let (WebCommand::Send { short, .. }
-    | WebCommand::Interrupt { short }
-    | WebCommand::Approve { short, .. }) = command
-    else {
-        return None;
-    };
+/// The owner pid of a class-A row: another dashboard's session (not one of this host's own
+/// panes, not owned by this process) whose owner's feed is granted right now.
+pub(super) fn class_a_owner(shared: &Shared, row: &Value) -> Option<u32> {
+    let short = row.get("short")?.as_str()?;
     let owner = u32::try_from(row.get("owner_pid")?.as_u64()?).ok()?;
     (!shared.bridge.is_own(short) && owner != shared.links.me() && shared.links.is_trusted(owner))
         .then_some(owner)

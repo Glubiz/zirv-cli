@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use super::super::commands::CommandSender;
 use super::super::control_sock::Checks;
 use super::auth::{Auth, Check};
-use super::bridge::{Bridge, Wait};
+use super::bridge::{Bridge, PumpEnd, Pumped, Wait};
+use super::forward::Next;
 use super::{StateDir, control, transcript};
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -26,6 +27,8 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const REQUEST_DEADLINE: Duration = Duration::from_secs(1);
 const PING_EVERY: Duration = Duration::from_secs(15);
+/// How often a foreign screen stream checks that the overview still lists its session.
+const RELIST_EVERY: Duration = Duration::from_secs(1);
 const ACCEPT_POLL: Duration = Duration::from_millis(25);
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -553,7 +556,7 @@ fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &s
                         Err((status, message)) => json_error(stream, status, message),
                     }
                 }
-                ["screen"] => stream_screen(stream, shared, short),
+                ["screen"] => stream_screen(stream, shared, short, &row),
                 _ => json_error(stream, 404, "not found"),
             }
         }
@@ -632,9 +635,12 @@ fn stream_overview(stream: &mut TcpStream, shared: &Arc<Shared>) {
     }
 }
 
-fn stream_screen(stream: &mut TcpStream, shared: &Arc<Shared>, short: &str) {
+fn stream_screen(stream: &mut TcpStream, shared: &Arc<Shared>, short: &str, row: &Value) {
     if !shared.bridge.is_own(short) {
-        return json_error(stream, 404, "this session has no live screen here");
+        return match control::class_a_owner(shared, row) {
+            Some(owner) => stream_foreign_screen(stream, shared, owner, short),
+            None => json_error(stream, 404, "this session has no live screen here"),
+        };
     }
     let Some(_slot) = Slot::take(&shared.streams, MAX_STREAMS) else {
         return json_error(stream, 503, "too many open streams");
@@ -642,37 +648,65 @@ fn stream_screen(stream: &mut TcpStream, shared: &Arc<Shared>, short: &str) {
     if start_stream(stream).is_err() {
         return;
     }
-    let mut seen = 0;
-    let mut last_sent = Instant::now();
-    loop {
-        shared.bridge.watch(short, Instant::now());
-        if !shared.bridge.is_own(short) {
-            let _ = event(stream, "ended", "{}");
-            return;
+    let end = shared
+        .bridge
+        .pump_screen(short, PING_EVERY, |pumped| match pumped {
+            Pumped::Frame(frame) => event(stream, "screen", frame).is_ok(),
+            Pumped::Ping => ping(stream).is_ok(),
+        });
+    let _ = match end {
+        PumpEnd::Ended => event(stream, "ended", "{}"),
+        PumpEnd::Stopped => event(stream, "stopped", "{}"),
+        PumpEnd::Closed => Ok(()),
+    };
+}
+
+/// Another dashboard's screen, proxied: one owner connection for this one browser stream, and
+/// the grant, the listing and the server itself are checked again after every owner message.
+fn stream_foreign_screen(stream: &mut TcpStream, shared: &Arc<Shared>, owner: u32, short: &str) {
+    let Some(_slot) = Slot::take(&shared.streams, MAX_STREAMS) else {
+        return json_error(stream, 503, "too many open streams");
+    };
+    let mut watching = match shared.links.watch(owner, short) {
+        Ok(watching) => watching,
+        Err(refusal) => {
+            return json_error(stream, control::status_for(refusal.kind), &refusal.message);
         }
-        let sent = match shared
-            .bridge
-            .wait_screen(short, seen, Duration::from_secs(1))
-        {
-            Wait::New(version, frame) => {
-                seen = version;
-                last_sent = Instant::now();
-                event(stream, "screen", &frame)
+    };
+    if start_stream(stream).is_err() {
+        return;
+    }
+    let still_listed = || {
+        find_session(shared, short)
+            .is_ok_and(|row| row.get("owner_pid").and_then(Value::as_u64) == Some(owner.into()))
+    };
+    let mut listed_at = Instant::now();
+    let (end, data) = loop {
+        let next = watching.next();
+        if shared.bridge.is_stopped() {
+            break ("stopped", "{}");
+        }
+        if !shared.links.is_trusted(owner) {
+            break ("unavailable", "{}");
+        }
+        if listed_at.elapsed() >= RELIST_EVERY {
+            if !still_listed() {
+                break ("ended", "{}");
             }
-            Wait::Timeout if last_sent.elapsed() >= PING_EVERY => {
-                last_sent = Instant::now();
-                ping(stream)
-            }
-            Wait::Timeout => Ok(()),
-            Wait::Stopped => {
-                let _ = event(stream, "stopped", "{}");
-                return;
-            }
+            listed_at = Instant::now();
+        }
+        let sent = match next {
+            Next::Frame(frame) => event(stream, "screen", &frame),
+            Next::Ping => ping(stream),
+            Next::Ended => break ("ended", "{}"),
+            Next::TooLarge => break ("unavailable", r#"{"reason":"too_large"}"#),
+            Next::Lost => break ("unavailable", "{}"),
         };
         if sent.is_err() {
             return;
         }
-    }
+    };
+    let _ = event(stream, end, data);
 }
 
 #[cfg(test)]
@@ -1016,6 +1050,60 @@ pub(super) mod tests {
             body.contains("event: stopped"),
             "the stream ends on stop: {body}"
         );
+    }
+
+    /// Reads an SSE stream into `seen` until it holds `needle` (or the peer closes).
+    fn read_until(stream: &mut TcpStream, seen: &mut String, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 4096];
+        while !seen.contains(needle) && Instant::now() < deadline {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+            }
+        }
+        assert!(seen.contains(needle), "no {needle:?} in: {seen}");
+    }
+
+    #[test]
+    fn the_local_screen_stream_sends_frames_and_ends_when_the_pane_leaves() {
+        let fx = fixture();
+        fx.shared
+            .bridge
+            .set_overview("{\"seats\":[{\"panes\":[{\"short\":\"aaaa1111\"}]}]}".to_string());
+        fx.shared
+            .bridge
+            .set_own(["aaaa1111".to_string()].into_iter().collect());
+        let mut stream = TcpStream::connect(("127.0.0.1", fx.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        stream
+            .write_all(
+                format!(
+                    "GET /api/session/aaaa1111/screen?k={KEY} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    fx.port
+                )
+                .as_bytes(),
+            )
+            .expect("write");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fx.shared.bridge.watched(Instant::now()).is_empty() {
+            assert!(Instant::now() < deadline, "never watched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fx.shared
+            .bridge
+            .publish_screen("aaaa1111", "{\"rows\":1}".to_string());
+        let mut seen = String::new();
+        read_until(
+            &mut stream,
+            &mut seen,
+            "event: screen\ndata: {\"rows\":1}\n\n",
+        );
+        assert!(seen.contains("text/event-stream"), "{seen}");
+        fx.shared.bridge.set_own(Default::default());
+        read_until(&mut stream, &mut seen, "event: ended\ndata: {}\n\n");
     }
 
     #[test]

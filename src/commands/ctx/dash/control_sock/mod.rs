@@ -6,9 +6,10 @@
 //! and a zirv executable. The dialler checks the OWNER the same way before it writes a byte, since
 //! the state dir is writable by agents and anything can squat a socket name.
 //!
-//! One op per connection after the handshake: `feed` (long-lived approvals), or one of `send`,
-//! `interrupt`, `approve`, answered by one reply. Stop is never forwarded, and there is no
-//! always-allow value on the wire. See `README.md` ("Web UI") for the trust boundaries.
+//! One op per connection after the handshake: `feed` (long-lived approvals), `watch` (one
+//! pane's live screen, read-only, long-lived), or one of `send`, `interrupt`, `approve`,
+//! answered by one reply. Stop is never forwarded, and there is no always-allow value on the
+//! wire. See `README.md` ("Web UI") for the trust boundaries.
 //!
 //! Release builds use `panic = "abort"`, so nothing in here may panic.
 #![cfg_attr(not(unix), allow(dead_code))]

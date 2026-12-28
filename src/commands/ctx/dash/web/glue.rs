@@ -144,17 +144,25 @@ pub(in crate::commands::ctx::dash) fn overview_input(
     }
 }
 
+/// The panes of seats with the web UI on: all another dashboard may see or act on.
+pub(in crate::commands::ctx::dash) fn web_on_shorts(
+    seats: &[DashSeat<'_>],
+) -> std::collections::HashSet<String> {
+    seats
+        .iter()
+        .filter(|seat| seat.cfg.dash.web)
+        .flat_map(|seat| seat.panes.iter().map(|p| p.short().to_string()))
+        .collect()
+}
+
 /// The held approvals of this dashboard's web-on panes as the JSON array the control socket feeds
 /// to the hosting dashboard.
 pub(in crate::commands::ctx::dash) fn approvals_json(
     seats: &[DashSeat<'_>],
     approvals: Option<&super::super::super::approvals::Hub>,
 ) -> String {
-    let visible: std::collections::HashSet<&str> = seats
-        .iter()
-        .filter(|seat| seat.cfg.dash.web)
-        .flat_map(|seat| seat.panes.iter().map(|p| p.short()))
-        .collect();
+    let on = web_on_shorts(seats);
+    let visible: std::collections::HashSet<&str> = on.iter().map(String::as_str).collect();
     let items = approvals
         .map(|hub| {
             visible_approvals(

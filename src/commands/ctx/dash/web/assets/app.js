@@ -666,16 +666,32 @@
     }
     function showScreen() {
       chatTab.setAttribute("aria-selected", "false"); screenTab.setAttribute("aria-selected", "true");
+      // Each open stream holds a slot here and on the owner until a later write fails, so keep this one.
+      if (screenSource && screenSource.short === short && screenSource.readyState !== EventSource.CLOSED) { return; }
+      if (screenSource) { screenSource.close(); screenSource = null; }
       if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
       var pre = h("pre", { class: "screen", "aria-label": "Live terminal screen", tabindex: "0" });
       body.textContent = "";
       body.appendChild(h("p", { class: "ro", text: "Live view only. Use the message box above, or type in the dashboard terminal." }));
       body.appendChild(pre);
       pre.textContent = "Waiting for output";
-      screenSource = new EventSource("/api/session/" + encodeURIComponent(short) + "/screen?k=" + encodeURIComponent(getKey()));
-      screenSource.addEventListener("screen", function (ev) { try { drawScreen(pre, JSON.parse(ev.data)); } catch (e) { /* a bad frame is skipped */ } });
-      screenSource.addEventListener("ended", function () { pre.textContent = "This pane ended."; screenSource.close(); });
-      screenSource.addEventListener("stopped", function () { pre.textContent = "The web server stopped."; screenSource.close(); });
+      var src = new EventSource("/api/session/" + encodeURIComponent(short) + "/screen?k=" + encodeURIComponent(getKey()));
+      src.short = short;
+      screenSource = src;
+      var unavailable = "The live screen is not available right now. Open this tab again to retry.";
+      // An event still queued from a replaced source must not touch this one.
+      screenSource.addEventListener("screen", function (ev) { if (src !== screenSource) { return; } try { drawScreen(pre, JSON.parse(ev.data)); } catch (e) { /* a bad frame is skipped */ } });
+      screenSource.addEventListener("ended", function () { if (src !== screenSource) { return; } pre.textContent = "This pane ended."; src.close(); });
+      screenSource.addEventListener("stopped", function () { if (src !== screenSource) { return; } pre.textContent = "The web server stopped."; src.close(); });
+      screenSource.addEventListener("unavailable", function (ev) {
+        if (src !== screenSource) { return; }
+        var text = unavailable;
+        try { if (JSON.parse(ev.data).reason === "too_large") { text = "This screen is too large to show remotely."; } } catch (e) { /* keep the general text */ }
+        pre.textContent = text;
+        src.close();
+      });
+      // A refused open (no retry) closes the source; a dropped connection reconnects by itself.
+      screenSource.onerror = function () { if (src !== screenSource) { return; } if (src.readyState === EventSource.CLOSED) { pre.textContent = unavailable; } };
     }
     chatTab.addEventListener("click", showChat);
     screenTab.addEventListener("click", showScreen);
@@ -691,7 +707,14 @@
     side.appendChild(dl);
 
     var controls = buildControls(row);
-    sessionUpdate = controls.update;
+    sessionUpdate = function () {
+      controls.update();
+      // Another dashboard's screen comes and goes with its grant, like its control.
+      if (screenTab.getAttribute("aria-selected") !== "true") {
+        var current = findSession(short);
+        screenTab.disabled = !(current && current.s.screen);
+      }
+    };
     show(h("a", { href: "#/", text: "\u2190 All sessions" }),
       h("div", {}, h("h1", { text: s.title || s.agent || s.short }), h("p", { class: "muted" }, h("span", { class: "pill " + st, text: pillText(st) }), " ", (s.activity || (s.attention && s.attention.reason) || ""))),
       h("div", { class: "layout" }, h("div", { class: "main-col" }, controls.el, tabs, body), side));

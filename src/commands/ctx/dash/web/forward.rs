@@ -11,11 +11,13 @@ use serde::Deserialize;
 
 use super::super::super::api::transport::{self, Connection, Endpoint, server_uid};
 use super::super::super::approvals;
+use super::super::commands::{Refusal, RefusalKind, Reply};
 use super::super::control_sock::Checks;
 use super::super::control_sock::wire::{self, Answer, ClientMsg, OwnerMsg};
 use super::StateDir;
 use super::bridge::Bridge;
 use super::control::is_json;
+use super::screen;
 use super::server::{Request, Shared, Slot, json_error, respond, valid_short};
 use super::view::ApprovalIn;
 
@@ -67,6 +69,8 @@ impl Challenges {
 
 /// Dials at once, so the owner's challenge POST always finds a free HTTP connection slot.
 const MAX_DIALS: usize = 4;
+/// Other dashboards' screens streamed at once, across all owners.
+const MAX_FOREIGN_SCREENS: usize = 4;
 /// Owners with a feed at once.
 const MAX_FEEDS: usize = 16;
 const STEP_WAIT: Duration = Duration::from_secs(2);
@@ -116,6 +120,44 @@ impl DialError {
     }
 }
 
+/// One open `watch` on an owner: its connection and the host's screen slot.
+pub(super) struct Watching<'a> {
+    connection: Connection,
+    _slot: Slot<'a>,
+}
+
+/// The owner's next message, as the host may use it.
+pub(super) enum Next {
+    /// Re-cleaned and re-serialised here.
+    Frame(String),
+    Ping,
+    Ended,
+    /// The owner's screen is over the size it may send.
+    TooLarge,
+    /// Closed, silent, unexpected or a frame that failed the re-clean.
+    Lost,
+}
+
+impl Watching<'_> {
+    pub(super) fn next(&mut self) -> Next {
+        self.connection.set_read_deadline(Some(FEED_DEADLINE));
+        let line = self.connection.read_line_max(wire::MAX_SCREEN_LINE);
+        let message = line
+            .ok()
+            .flatten()
+            .and_then(|line| serde_json::from_str::<OwnerMsg>(line.trim()).ok());
+        match message {
+            Some(OwnerMsg::Screen { frame }) => {
+                screen::clean_foreign(&frame).map_or(Next::Lost, Next::Frame)
+            }
+            Some(OwnerMsg::Ping) => Next::Ping,
+            Some(OwnerMsg::Ended) => Next::Ended,
+            Some(OwnerMsg::TooLarge) => Next::TooLarge,
+            _ => Next::Lost,
+        }
+    }
+}
+
 enum Link {
     /// A feed runs (generation `epoch`); `trusted` once the owner granted it.
     Live {
@@ -138,6 +180,7 @@ pub(super) struct Links {
     next_epoch: AtomicU64,
     dials: AtomicUsize,
     feeds: AtomicUsize,
+    watches: AtomicUsize,
 }
 
 impl Links {
@@ -158,6 +201,7 @@ impl Links {
             next_epoch: AtomicU64::new(1),
             dials: AtomicUsize::new(0),
             feeds: AtomicUsize::new(0),
+            watches: AtomicUsize::new(0),
         }
     }
 
@@ -376,6 +420,35 @@ impl Links {
             _ => Err("the owner did not answer".to_string()),
         }
     }
+
+    /// Asks `owner` for `short`'s live screen, over the same verified dial as everything else.
+    /// The dial slot is free again once this returns.
+    pub(super) fn watch(&self, owner: u32, short: &str) -> Result<Watching<'_>, Refusal> {
+        let unavailable = |message: String| Refusal {
+            kind: RefusalKind::Unavailable,
+            message,
+        };
+        let slot = Slot::take(&self.watches, MAX_FOREIGN_SCREENS)
+            .ok_or_else(|| unavailable("too many live screens".to_string()))?;
+        let op = ClientMsg::Watch {
+            short: short.to_string(),
+        };
+        let mut connection = self
+            .dial(owner, &op)
+            .map_err(|error| unavailable(error.reason))?;
+        connection.set_read_deadline(Some(STEP_WAIT));
+        let reply = connection.read_frame::<OwnerMsg>().ok().flatten();
+        match reply.and_then(wire::outcome) {
+            Some(Answer::Final(Ok(Reply::Accepted(_)))) => Ok(Watching {
+                connection,
+                _slot: slot,
+            }),
+            Some(Answer::Final(Err(refusal))) => Err(refusal),
+            _ => Err(unavailable(
+                "the owner did not start the screen".to_string(),
+            )),
+        }
+    }
 }
 
 /// An item a verified owner sent still has to look like one `approvals::clean` produced.
@@ -434,12 +507,16 @@ mod tests {
     #[cfg(unix)]
     use super::super::server::tests::{Fixture, KEY, fixture_with};
     use super::super::server::tests::{exchange, fixture};
+    #[cfg(unix)]
+    use super::screen;
     use super::*;
 
     #[cfg(unix)]
     /// This process stands in for the owner dashboard (the in-process socket reports its pid).
     struct Owner {
         rx: CommandReceiver,
+        /// What the owner's loop would fill: its panes and their frames.
+        board: Arc<Bridge>,
         _server: ControlServer,
     }
 
@@ -447,17 +524,19 @@ mod tests {
     /// Declared after the fixture in a test, so it drops first: its socket lives in the fixture's dir.
     fn owner(fx: &Fixture, checks: Checks) -> Owner {
         let (sender, rx) = commands::channel();
+        let board = Arc::new(Bridge::default());
         let server = ControlServer::start(
             &fx.shared.state,
             std::process::id(),
             fx.port,
             sender,
-            Arc::new(Bridge::default()),
+            Arc::clone(&board),
             checks,
         )
         .expect("owner starts");
         Owner {
             rx,
+            board,
             _server: server,
         }
     }
@@ -517,19 +596,327 @@ mod tests {
         let listener =
             transport::Listener::bind(&Endpoint::for_control(&fx.shared.state, squatted))
                 .expect("bind");
+        let watch = ClientMsg::Watch {
+            short: "abcd1234".to_string(),
+        };
         let reader = std::thread::spawn(move || {
-            let mut connection = listener.accept().expect("accept");
-            connection.set_read_deadline(Some(Duration::from_secs(3)));
-            (connection.read_line().ok().flatten(), listener)
+            let lines: Vec<Option<String>> = (0..2)
+                .map(|_| {
+                    let mut connection = listener.accept().expect("accept");
+                    connection.set_read_deadline(Some(Duration::from_secs(3)));
+                    connection.read_line().ok().flatten()
+                })
+                .collect();
+            (lines, listener)
         });
-        let error = fx
-            .shared
-            .links
-            .dial(squatted, &ClientMsg::Feed)
-            .expect_err("the dial is refused");
-        assert!(error.refused);
-        let (line, _listener) = reader.join().expect("reader");
-        assert_eq!(line, None, "not a byte was written to the squatter");
+        for op in [ClientMsg::Feed, watch] {
+            let error = fx
+                .shared
+                .links
+                .dial(squatted, &op)
+                .expect_err("the dial is refused");
+            assert!(error.refused, "{op:?}");
+        }
+        let (lines, _listener) = reader.join().expect("reader");
+        assert_eq!(
+            lines,
+            [None, None],
+            "not a byte was written to the squatter"
+        );
+    }
+
+    #[cfg(unix)]
+    /// A browser's `GET /api/session/abcd1234/screen`, on its own thread, read to the end.
+    fn browser_screen(port: u16, query: &str) -> std::thread::JoinHandle<String> {
+        let raw = format!(
+            "GET /api/session/abcd1234/screen{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        );
+        std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            std::io::Write::write_all(&mut stream, raw.as_bytes()).expect("write");
+            // Bounded overall: a stream that wrongly stays open keeps pinging and never ends.
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while Instant::now() < deadline {
+                match std::io::Read::read(&mut stream, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        })
+    }
+
+    #[cfg(unix)]
+    /// A granted owner with `abcd1234` web-on, listed on the host as its session.
+    fn granted_owner(fx: &Fixture) -> Owner {
+        let owner = owner(fx, checks(true));
+        owner
+            .board
+            .set_own(["abcd1234".to_string()].into_iter().collect());
+        let me = std::process::id();
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the owner's grant", || fx.shared.links.is_trusted(me));
+        list_foreign(fx);
+        owner
+    }
+
+    #[cfg(unix)]
+    fn wait_watched(owner: &Owner) {
+        wait_until("the owner's watch", || {
+            !owner.board.watched(Instant::now()).is_empty()
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_screen_is_never_served_below_class_a() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let refusing = owner(&fx, checks(false));
+        refusing
+            .board
+            .set_own(["abcd1234".to_string()].into_iter().collect());
+        let me = std::process::id();
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the feed to end", || {
+            fx.shared.links.feeds.load(Ordering::SeqCst) == 0
+        });
+        list_foreign(&fx);
+        for query in ["", "?k=WRONG"] {
+            let response = browser_screen(fx.port, query).join().expect("browser");
+            assert_eq!(status(&response), 401, "{query}: {response}");
+        }
+        let response = browser_screen(fx.port, &format!("?k={KEY}"))
+            .join()
+            .expect("browser");
+        assert_eq!(status(&response), 404, "{response}");
+        assert!(refusing.board.watched(Instant::now()).is_empty());
+        assert!(refusing.board.take_opened().is_empty(), "never asked");
+        drop(refusing);
+
+        // A granted owner serves only rows it owns: not an unknown pid's, nor this host's own.
+        let fx2 = fixture_with(checks(true), FOREIGN_HOST);
+        let granted = granted_owner(&fx2);
+        for owner_pid in [4_200_009, FOREIGN_HOST] {
+            fx2.shared.bridge.set_overview(format!(
+                r#"{{"seats":[],"foreign":[{{"short":"abcd1234","owner_pid":{owner_pid}}}]}}"#
+            ));
+            let response = browser_screen(fx2.port, &format!("?k={KEY}"))
+                .join()
+                .expect("browser");
+            assert_eq!(status(&response), 404, "{owner_pid}: {response}");
+        }
+        assert!(granted.board.take_opened().is_empty(), "never asked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_frame_ends_the_watch_as_unavailable() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        owner
+            .board
+            .publish_screen("abcd1234", "x".repeat(wire::MAX_SCREEN_FRAME + 1));
+        let body = browser.join().expect("browser");
+        assert!(
+            body.contains("event: unavailable\ndata: {\"reason\":\"too_large\"}\n\n"),
+            "{body}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_near_the_cap_reaches_the_page_though_its_line_is_far_longer() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        // Quotes: each is two bytes in the frame and four on the owner's line.
+        let quotes = "\\\"".repeat(wire::MAX_SCREEN_FRAME / 2 - 100);
+        let sent = format!(
+            r#"{{"rows":1,"cols":1,"cursor":{{"row":0,"col":0,"hidden":true}},"lines":[[["{quotes}",null,null,0]]]}}"#
+        );
+        assert!(sent.len() <= wire::MAX_SCREEN_FRAME);
+        owner.board.publish_screen("abcd1234", sent);
+        std::thread::sleep(Duration::from_millis(1500));
+        owner.board.set_own(HashSet::new());
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: screen\n"), "{:.400}", body);
+        assert!(body.contains("event: ended\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn end_to_end_a_trusted_host_streams_an_owner_pane_screen() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        let mut parser = vt100::Parser::new(2, 8, 0);
+        parser.process(b"\x1b[31mhi\x1b[0m");
+        let sent = screen::frame(parser.screen());
+        owner.board.publish_screen("abcd1234", sent.clone());
+        std::thread::sleep(Duration::from_millis(400));
+        owner.board.set_own(HashSet::new());
+        let body = browser.join().expect("browser");
+        let data = body
+            .split("event: screen\ndata: ")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap_or_else(|| panic!("no screen event: {body}"));
+        let value = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("json");
+        assert_eq!(value(data), value(&sent));
+        assert!(body.contains("event: ended\n"), "{body}");
+        assert_eq!(
+            fx.control_rx.pending(),
+            None,
+            "the host's own loop saw nothing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_link_ends_a_foreign_screen() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        fx.shared.links.sync(&HashSet::new());
+        let started = Instant::now();
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: unavailable\n"), "{body}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hostile_frame_from_a_verified_owner_never_reaches_the_page_raw() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let me = std::process::id();
+        let listener =
+            transport::Listener::bind(&Endpoint::for_control(&fx.shared.state, me)).expect("bind");
+        let port = fx.port;
+        // A scripted owner: a faithful handshake, first for the feed, then for the watch.
+        let owner = std::thread::spawn(move || {
+            let serve = |id: &str| {
+                let mut connection = listener.accept().expect("accept");
+                connection.set_read_deadline(Some(Duration::from_secs(5)));
+                let _ = connection.read_line();
+                connection
+                    .write_frame(&OwnerMsg::Challenge { id: id.to_string() })
+                    .expect("challenge");
+                let posted = post(port, JSON, &format!(r#"{{"id":"{id}","nonce":"{NONCE}"}}"#));
+                assert_eq!(status(&posted), 204);
+                let _ = connection.read_line();
+                connection.write_frame(&OwnerMsg::Granted).expect("granted");
+                let _ = connection.read_line();
+                connection
+            };
+            let mut feed = serve(ID);
+            feed.write_frame(&OwnerMsg::Approvals { items: Vec::new() })
+                .expect("feed");
+            let pinger = std::thread::spawn(move || {
+                while feed.write_frame(&OwnerMsg::Ping).is_ok() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let mut watch = serve(&ID.replace('0', "a"));
+            watch
+                .write_frame(&wire::reply(&Ok(Reply::Accepted("watching".to_string()))))
+                .expect("reply");
+            watch
+                .write_frame(&OwnerMsg::Screen {
+                    frame: "{\"rows\":0,\"cols\":0,\"cursor\":{\"row\":0,\"col\":0,\"hidden\":true},\"lines\":[]}\n\nevent: stopped\ndata: {}".to_string(),
+                })
+                .expect("frame");
+            (watch, pinger, listener)
+        });
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the owner's grant", || fx.shared.links.is_trusted(me));
+        list_foreign(&fx);
+        let body = browser_screen(fx.port, &format!("?k={KEY}"))
+            .join()
+            .expect("browser");
+        let held = owner.join().expect("owner");
+        assert!(body.contains("event: unavailable\n"), "{body}");
+        assert!(!body.contains("event: stopped"), "{body}");
+        assert!(!body.contains("event: screen"), "{body}");
+        fx.shared.bridge.stop();
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifth_foreign_screen_is_a_503_and_the_owner_is_not_asked() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browsers: Vec<_> = (0..MAX_FOREIGN_SCREENS)
+            .map(|_| browser_screen(fx.port, &format!("?k={KEY}")))
+            .collect();
+        wait_until("four watches", || {
+            fx.shared.links.watches.load(Ordering::SeqCst) == MAX_FOREIGN_SCREENS
+        });
+        let mut announced = 0;
+        wait_until("four announcements", || {
+            announced += owner.board.take_opened().len();
+            announced == MAX_FOREIGN_SCREENS
+        });
+        let fifth = browser_screen(fx.port, &format!("?k={KEY}"))
+            .join()
+            .expect("browser");
+        assert_eq!(status(&fifth), 503, "{fifth}");
+        assert!(fifth.contains("too many live screens"), "{fifth}");
+        assert!(owner.board.take_opened().is_empty(), "never asked");
+        owner.board.set_own(HashSet::new());
+        for browser in browsers {
+            let body = browser.join().expect("browser");
+            assert!(body.contains("event: ended\n"), "{body}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_screen_ends_when_the_host_no_longer_lists_the_session() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        fx.shared
+            .bridge
+            .set_overview(r#"{"seats":[],"foreign":[]}"#.to_string());
+        let started = Instant::now();
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: ended\n"), "{body}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopping_host_ends_a_foreign_screen_with_stopped() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        fx.shared.bridge.stop();
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: stopped\n"), "{body}");
+    }
+
+    #[test]
+    fn foreign_screens_are_capped_on_the_host() {
+        let (links, _dir) = links_for_test();
+        let held: Vec<_> = (0..MAX_FOREIGN_SCREENS)
+            .map(|_| Slot::take(&links.watches, MAX_FOREIGN_SCREENS).expect("slot"))
+            .collect();
+        let refusal = links.watch(5, "abcd1234").err().expect("refused");
+        assert_eq!(refusal.message, "too many live screens");
+        drop(held);
     }
 
     #[cfg(unix)]
