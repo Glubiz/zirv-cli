@@ -29,7 +29,7 @@ use super::super::announce::{Announcer, Event};
 use super::super::config::CtxConfig;
 use super::super::dash::owner_api::{
     Bridge, Checks, CommandReceiver, ControlServer, DEFAULT_PORT, Outcome, Refusal, RefusalKind,
-    Reply, WebCommand, channel, frame, sanitise_message,
+    Reply, WebCommand, channel, frame, sanitise_message, supervised_child_pids,
 };
 use super::super::dash::pane::{
     codex_approval_dialog_shown, submit_is_due, write_injection_phase1, write_submit_cr,
@@ -88,6 +88,25 @@ pub(in crate::commands::ctx) struct ScreenTap {
 }
 
 impl ScreenTap {
+    /// A first child's tap and the end that reads what it is fed.
+    pub(super) fn new(size: (u16, u16), codex: bool) -> (Self, mpsc::Receiver<Chunk>) {
+        let shared = Arc::new(TapState {
+            size: AtomicU32::new(pack(size)),
+            epoch: AtomicU32::new(0),
+            codex: AtomicBool::new(codex),
+            lost: AtomicBool::new(false),
+            blind: AtomicBool::new(false),
+            dialog: AtomicBool::new(false),
+        });
+        let (tx, rx) = mpsc::sync_channel(TAP_CAPACITY);
+        let tap = Self {
+            tx,
+            shared,
+            epoch: 0,
+        };
+        (tap, rx)
+    }
+
     pub(in crate::commands::ctx) fn feed(&self, bytes: &[u8]) {
         let chunk = Chunk {
             epoch: self.epoch,
@@ -99,32 +118,17 @@ impl ScreenTap {
     }
 }
 
-/// A tap with no screen thread behind it: what it is fed is what the receiver gets.
-#[cfg(test)]
-pub(super) fn tap_for_test() -> (ScreenTap, mpsc::Receiver<Chunk>) {
-    let shared = Arc::new(TapState {
-        size: AtomicU32::new(pack((60, 12))),
-        epoch: AtomicU32::new(0),
-        codex: AtomicBool::new(false),
-        lost: AtomicBool::new(false),
-        blind: AtomicBool::new(false),
-        dialog: AtomicBool::new(false),
-    });
-    let (tx, rx) = mpsc::sync_channel(TAP_CAPACITY);
-    let tap = ScreenTap {
-        tx,
-        shared,
-        epoch: 0,
-    };
-    (tap, rx)
-}
-
 fn pack((cols, rows): (u16, u16)) -> u32 {
     u32::from(cols.max(2)) << 16 | u32::from(rows.max(2))
 }
 
+fn rows_cols(size: u32) -> (u16, u16) {
+    (size as u16, (size >> 16) as u16)
+}
+
 fn parser_of(size: u32) -> vt100::Parser {
-    vt100::Parser::new(size as u16, (size >> 16) as u16, 0)
+    let (rows, cols) = rows_cols(size);
+    vt100::Parser::new(rows, cols, 0)
 }
 
 /// The screen thread's state; `step` is one turn of its loop.
@@ -168,9 +172,8 @@ impl ScreenView {
             self.shared.blind.store(false, Ordering::SeqCst);
         } else if size != self.size {
             self.size = size;
-            self.parser
-                .screen_mut()
-                .set_size(size as u16, (size >> 16) as u16);
+            let (rows, cols) = rows_cols(size);
+            self.parser.screen_mut().set_size(rows, cols);
             (self.dirty, self.unread) = (true, true);
             // A TUI redraws everything on a resize, so the screen is whole again.
             self.shared.blind.store(false, Ordering::SeqCst);
@@ -295,17 +298,9 @@ impl RemoteOwner {
         let board = Arc::new(Bridge::default());
         board.set_own(HashSet::from([short.to_string()]));
         board.set_overview("[]".to_string());
-        let shared = Arc::new(TapState {
-            size: AtomicU32::new(pack(size)),
-            epoch: AtomicU32::new(0),
-            codex: AtomicBool::new(agent == "codex"),
-            lost: AtomicBool::new(false),
-            blind: AtomicBool::new(false),
-            dialog: AtomicBool::new(false),
-        });
-        let (tx, rx) = mpsc::sync_channel(TAP_CAPACITY);
+        let (tap, rx) = ScreenTap::new(size, agent == "codex");
         let stop = Arc::new(AtomicBool::new(false));
-        let view = ScreenView::new(short, Arc::clone(&board), Arc::clone(&shared));
+        let view = ScreenView::new(short, Arc::clone(&board), Arc::clone(&tap.shared));
         let screen = {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
@@ -318,11 +313,7 @@ impl RemoteOwner {
             server: None,
             board: Arc::clone(&board),
             commands,
-            tap: ScreenTap {
-                tx,
-                shared,
-                epoch: 0,
-            },
+            tap,
             state: state.clone(),
             short: short.to_string(),
             queue: VecDeque::new(),
@@ -354,9 +345,10 @@ impl RemoteOwner {
         size: (u16, u16),
         agent: &str,
     ) -> (ScreenTap, Option<String>) {
-        let refusal = || refused(RefusalKind::Conflict, "a handover is in progress");
         for _ in 0..MAX_PER_TICK {
-            if !self.commands.answer_next_with(|_, _| refusal()) {
+            if !self.commands.answer_next_with(|_, _| {
+                refused(RefusalKind::Conflict, "a handover is in progress")
+            }) {
                 break;
             }
         }
@@ -387,16 +379,7 @@ impl RemoteOwner {
         let Some(server) = &self.server else {
             return;
         };
-        // Registry pids that are a supervised child may only make a peer's ancestry fail.
-        server.set_agent_pids(
-            sessions::list(&self.state)
-                .into_iter()
-                .filter(|(record, liveness)| {
-                    *liveness == sessions::Liveness::Live && record.owner_pid != Some(record.pid)
-                })
-                .map(|(record, _)| record.pid)
-                .collect(),
-        );
+        server.set_agent_pids(supervised_child_pids(&sessions::list(&self.state)));
     }
 
     /// Runs what the web queued, then types at most one step of a waiting message. Returns the
@@ -495,10 +478,7 @@ impl RemoteOwner {
 }
 
 fn refused(kind: RefusalKind, message: &str) -> Outcome {
-    Err(Refusal {
-        kind,
-        message: message.to_string(),
-    })
+    Err(Refusal::new(kind, message))
 }
 
 fn apply(
@@ -604,28 +584,11 @@ mod tests {
     const SHORT: &str = "abcd1234";
     const DIALOG: &[u8] = b"Would you like to run the following command?\r\n\r\n$ rm x\r\n\r\n> 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n";
 
-    fn state(agent: &str) -> Arc<TapState> {
-        Arc::new(TapState {
-            size: AtomicU32::new(pack((60, 12))),
-            epoch: AtomicU32::new(0),
-            codex: AtomicBool::new(agent == "codex"),
-            lost: AtomicBool::new(false),
-            blind: AtomicBool::new(false),
-            dialog: AtomicBool::new(false),
-        })
-    }
-
     fn view(agent: &str) -> (ScreenTap, mpsc::Receiver<Chunk>, ScreenView, Arc<Bridge>) {
-        let shared = state(agent);
+        let (tap, rx) = ScreenTap::new((60, 12), agent == "codex");
         let board = Arc::new(Bridge::default());
         board.set_own(HashSet::from([SHORT.to_string()]));
-        let (tx, rx) = mpsc::sync_channel(TAP_CAPACITY);
-        let view = ScreenView::new(SHORT, Arc::clone(&board), Arc::clone(&shared));
-        let tap = ScreenTap {
-            tx,
-            shared,
-            epoch: 0,
-        };
+        let view = ScreenView::new(SHORT, Arc::clone(&board), Arc::clone(&tap.shared));
         (tap, rx, view, board)
     }
 

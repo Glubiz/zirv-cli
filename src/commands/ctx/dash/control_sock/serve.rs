@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::super::super::api::transport::{Connection, Endpoint, Listener, server_uid};
+use super::super::super::sessions;
 use super::super::super::state::StateDir;
 use super::super::commands::{CommandSender, Refusal, RefusalKind, Reply};
 use super::super::web::auth::constant_time_eq;
@@ -69,6 +70,19 @@ impl Drop for Held {
     fn drop(&mut self) {
         self.0.connections.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Registry pids that are a supervised child may only make a peer's ancestry fail.
+pub(in crate::commands::ctx) fn supervised_child_pids(
+    registry: &[(sessions::Record, sessions::Liveness)],
+) -> HashSet<u32> {
+    registry
+        .iter()
+        .filter(|(record, liveness)| {
+            *liveness == sessions::Liveness::Live && record.owner_pid != Some(record.pid)
+        })
+        .map(|(record, _)| record.pid)
+        .collect()
 }
 
 pub(in crate::commands::ctx) struct ControlServer {

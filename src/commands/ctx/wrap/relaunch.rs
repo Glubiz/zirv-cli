@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_chunk_reaches_stdout_before_the_tap() {
-        let (tap, rx) = super::super::remote::tap_for_test();
+        let (tap, rx) = super::super::remote::ScreenTap::new((60, 12), false);
         forward_chunk(&mut Terminal(&rx, false), Some(&tap), b"hi").expect("write");
         assert_eq!(rx.try_recv().expect("fed").bytes, b"hi");
         forward_chunk(&mut Terminal(&rx, true), Some(&tap), b"no").expect_err("write");
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn a_stale_generation_feeds_nothing() {
         for (mine, fed) in [(1, true), (0, false)] {
-            let (tap, rx) = super::super::remote::tap_for_test();
+            let (tap, rx) = super::super::remote::ScreenTap::new((60, 12), false);
             let (tx, _events) = mpsc::channel();
             spawn_output_thread(
                 Box::new(std::io::Cursor::new(b"x".to_vec())),

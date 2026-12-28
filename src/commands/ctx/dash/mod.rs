@@ -48,9 +48,12 @@ pub(in crate::commands::ctx) mod owner_api {
         CommandReceiver, Outcome, Refusal, RefusalKind, Reply, WebCommand, channel,
         sanitise_message,
     };
+    pub(in crate::commands::ctx) use super::control_sock::Checks;
     #[cfg(all(test, unix))]
     pub(in crate::commands::ctx) use super::control_sock::checks;
-    pub(in crate::commands::ctx) use super::control_sock::{Checks, serve::ControlServer};
+    pub(in crate::commands::ctx) use super::control_sock::serve::{
+        ControlServer, supervised_child_pids,
+    };
     pub(in crate::commands::ctx) use super::web::bridge::Bridge;
     #[cfg(test)]
     pub(in crate::commands::ctx) use super::web::bridge::Pumped;
@@ -1099,18 +1102,9 @@ fn run_dashboard_inner(
         }
         if let Some(server) = &control_server {
             if facts_refreshed || control_started {
-                // Registry pids that are a supervised child may only make a peer's ancestry fail.
-                server.set_agent_pids(
-                    facts_cache
-                        .registry
-                        .iter()
-                        .filter(|(record, liveness)| {
-                            *liveness == sessions::Liveness::Live
-                                && record.owner_pid != Some(record.pid)
-                        })
-                        .map(|(record, _)| record.pid)
-                        .collect(),
-                );
+                server.set_agent_pids(control_sock::serve::supervised_child_pids(
+                    &facts_cache.registry,
+                ));
             }
             if due(last_control_publish, facts_now, WEB_PUBLISH_EVERY) {
                 last_control_publish = facts_now;
