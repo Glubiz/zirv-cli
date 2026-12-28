@@ -1,6 +1,7 @@
 //! Class-A control of a wrap session from the web UI: serves `c<wrap pid>.sock` with the
 //! dashboard's own control server, keeps a screen of the child's output, and types web messages
-//! only at verified idle. Every failure here leaves the terminal session as it was.
+//! only at verified idle. While no dashboard hosts the web UI, a session with a status bar hosts
+//! it itself. Every failure here leaves the terminal session as it was.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -19,17 +20,19 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::super::announce::{Announcer, Event};
-use super::super::config::CtxConfig;
+use super::super::config::{CtxConfig, EnvLookup};
 use super::super::dash::owner_api::{
-    Bridge, Checks, CommandReceiver, ControlServer, DEFAULT_PORT, Outcome, Refusal, RefusalKind,
-    Reply, WebCommand, channel, frame, mail_blocked, sanitise_message, supervised_child_pids,
+    Bridge, Checks, CommandReceiver, CommandSender, ControlServer, DEFAULT_PORT, Outcome, Refusal,
+    RefusalKind, Reply, WebCommand, WebHost, channel, frame, mail_blocked, refuse_foreign,
+    sanitise_message, send_foreign, stop_foreign, supervised_child_pids,
 };
 use super::super::dash::pane::{
     codex_approval_dialog_shown, submit_is_due, write_injection_phase1, write_submit_cr,
@@ -131,10 +134,14 @@ fn parser_of(size: u32) -> vt100::Parser {
     vt100::Parser::new(rows, cols, 0)
 }
 
+/// The bridge of the page this wrap serves, while it hosts.
+type PageSlot = Arc<Mutex<Option<Arc<Bridge>>>>;
+
 /// The screen thread's state; `step` is one turn of its loop.
 struct ScreenView {
     short: String,
     board: Arc<Bridge>,
+    page: PageSlot,
     shared: Arc<TapState>,
     parser: vt100::Parser,
     size: u32,
@@ -146,11 +153,12 @@ struct ScreenView {
 }
 
 impl ScreenView {
-    fn new(short: &str, board: Arc<Bridge>, shared: Arc<TapState>) -> Self {
+    fn new(short: &str, board: Arc<Bridge>, page: PageSlot, shared: Arc<TapState>) -> Self {
         let size = shared.size.load(Ordering::SeqCst);
         Self {
             short: short.to_string(),
             board,
+            page,
             epoch: shared.epoch.load(Ordering::SeqCst),
             shared,
             parser: parser_of(size),
@@ -196,12 +204,21 @@ impl ScreenView {
             self.shared.dialog.store(dialog, Ordering::SeqCst);
             (self.unread, self.read) = (false, Some(now));
         }
-        if !self.board.watched(now).contains(&self.short) {
-            return;
-        }
-        if !self.board.has_screen(&self.short) || (self.dirty && due(self.framed)) {
-            self.board
-                .publish_screen(&self.short, frame(self.parser.screen()));
+        let page = self.page.lock().ok().and_then(|page| page.clone());
+        let watched: Vec<&Arc<Bridge>> = [Some(&self.board), page.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|board| board.watched(now).contains(&self.short))
+            .collect();
+        let stale = self.dirty && due(self.framed);
+        if watched
+            .iter()
+            .any(|board| stale || !board.has_screen(&self.short))
+        {
+            let shown = frame(self.parser.screen());
+            for board in watched {
+                board.publish_screen(&self.short, shown.clone());
+            }
             (self.dirty, self.framed) = (false, Some(now));
         }
     }
@@ -237,6 +254,11 @@ pub(in crate::commands::ctx) struct Tick<'a> {
     pub other_pending: bool,
     /// Zirv typed another line in this tick.
     pub other_typed: bool,
+    /// The status bar can show a key right now.
+    pub bar_active: bool,
+    /// Where a message to a session whose repository is gone is sent from.
+    pub repo: &'a Path,
+    pub env: EnvLookup<'a>,
     pub now: Instant,
 }
 
@@ -248,9 +270,16 @@ struct Submit {
 }
 
 pub(in crate::commands::ctx) struct RemoteOwner {
+    /// Set once the status bar is up; the port is the lock between all hosts.
+    web: Option<WebHost>,
+    page: PageSlot,
     server: Option<ControlServer>,
     board: Arc<Bridge>,
+    /// The socket and the page this wrap serves share one queue.
+    sender: CommandSender,
     commands: CommandReceiver,
+    /// Page commands for other sessions that a handover held back; the next tick runs them.
+    deferred: Vec<(WebCommand, Sender<Outcome>)>,
     tap: ScreenTap,
     state: StateDir,
     short: String,
@@ -311,7 +340,13 @@ impl RemoteOwner {
         board.set_overview("[]".to_string());
         let (tap, rx) = ScreenTap::new(size, agent == "codex");
         let stop = Arc::new(AtomicBool::new(false));
-        let view = ScreenView::new(short, Arc::clone(&board), Arc::clone(&tap.shared));
+        let page = PageSlot::default();
+        let view = ScreenView::new(
+            short,
+            Arc::clone(&board),
+            Arc::clone(&page),
+            Arc::clone(&tap.shared),
+        );
         let screen = {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
@@ -321,9 +356,13 @@ impl RemoteOwner {
         };
         let (sender, commands) = channel();
         let mut owner = Self {
+            web: None,
+            page,
             server: None,
             board: Arc::clone(&board),
+            sender: sender.clone(),
             commands,
+            deferred: Vec::new(),
             tap,
             state: state.clone(),
             short: short.to_string(),
@@ -346,6 +385,47 @@ impl RemoteOwner {
         Ok(owner)
     }
 
+    /// Lets this session host the web UI while nothing else does. A session without a status bar
+    /// never hosts: nobody could read its key, and it would block every later host.
+    pub(in crate::commands::ctx) fn join_web(
+        &mut self,
+        port: u16,
+        bar_installed: bool,
+        self_check: fn() -> bool,
+    ) {
+        if !bar_installed {
+            return;
+        }
+        self.web = Some(WebHost::wrap(
+            port,
+            self.state.clone(),
+            self.sender.clone(),
+            self_check,
+            self.short.clone(),
+        ));
+    }
+
+    /// The port this session serves the web UI on, while it does.
+    pub(in crate::commands::ctx) fn hosting_port(&self) -> Option<u16> {
+        self.web.as_ref().and_then(WebHost::hosting_port)
+    }
+
+    /// For the status bar only.
+    pub(in crate::commands::ctx) fn display_key(&self) -> Option<String> {
+        self.web.as_ref().and_then(WebHost::display_key)
+    }
+
+    /// Keeps, takes over or follows the web port: one bind attempt a second while another holds it.
+    fn tick_web(&mut self, bar_active: bool, now: Instant) -> Option<String> {
+        let web = self.web.as_mut()?;
+        let wanted = bar_active || web.is_hosting();
+        let notice = web.tick(usize::from(wanted), now);
+        if let Ok(mut page) = self.page.lock() {
+            *page = web.page_board();
+        }
+        notice
+    }
+
     pub(in crate::commands::ctx) fn tap(&self) -> ScreenTap {
         self.tap.clone()
     }
@@ -354,21 +434,35 @@ impl RemoteOwner {
         self.tap.shared.size.store(pack(size), Ordering::SeqCst);
     }
 
-    /// The child is being replaced: nothing queued for the old one reaches the new one. Returns the
-    /// new child's tap and, when messages were lost, the notice saying so.
+    /// The child is being replaced: nothing queued for the old one reaches the new one, while what
+    /// the page asked of other sessions runs at the next tick. Returns the new child's tap and,
+    /// when messages were lost, the notice saying so.
     pub(in crate::commands::ctx) fn handover(
         &mut self,
         size: (u16, u16),
         agent: &str,
     ) -> (ScreenTap, Option<String>) {
+        let mut refused_send = false;
         for _ in 0..MAX_PER_TICK {
-            if !self.commands.answer_next_with(|_, _| {
-                refused(RefusalKind::Conflict, "a handover is in progress")
-            }) {
+            let Some((command, peer, reply)) = self.commands.take_next() else {
                 break;
+            };
+            let elsewhere = matches!(
+                &command,
+                WebCommand::Send { short, .. } | WebCommand::Stop { short } if *short != self.short
+            );
+            if peer.is_none() && elsewhere && self.deferred.len() < MAX_PER_TICK {
+                self.deferred.push((command, reply));
+                continue;
             }
+            refused_send |= peer.is_none() && matches!(command, WebCommand::Send { .. });
+            let _ = reply.send(refused(RefusalKind::Conflict, "a handover is in progress"));
         }
-        let notice = self.drop_queued("the session was handed over");
+        let mut notice = self.drop_queued("the session was handed over");
+        if refused_send {
+            let lost = "web: a message from the web page was refused during the handover; resend";
+            notice = Some(notice.map_or_else(|| lost.to_string(), |n| format!("{n}; {lost}")));
+        }
         self.resize(size);
         self.tap
             .shared
@@ -415,6 +509,7 @@ impl RemoteOwner {
     /// lines the operator must see.
     pub(in crate::commands::ctx) fn tick(&mut self, cx: Tick<'_>) -> Vec<String> {
         let mut notices = Vec::new();
+        notices.extend(self.tick_web(cx.bar_active, cx.now));
         if cx.now.saturating_duration_since(self.agents_at) >= AGENT_PIDS_EVERY {
             self.refresh_agent_pids();
         }
@@ -428,42 +523,14 @@ impl RemoteOwner {
             self.held_since = None;
             cx.supervision.unsent_input = false;
         }
+        for (command, reply) in std::mem::take(&mut self.deferred) {
+            self.run(command, None, reply, &cx, &mut notices);
+        }
         for _ in 0..MAX_PER_TICK {
-            let (short, queue, shared) = (&self.short, &mut self.queue, &self.tap.shared);
-            let writer = cx.writer;
-            let dialog_open = self.dialog_open;
-            let (since, now, last_submit, unsent) = (
-                &mut self.held_since,
-                cx.now,
-                cx.supervision.last_submit,
-                cx.supervision.unsent_input,
-            );
-            let ran = self.commands.answer_next_with(|command, peer| {
-                let delivers = if unsent || held(*since, last_submit) {
-                    "delivers after a line is submitted in its terminal"
-                } else if dialog_open {
-                    "delivers once the prompt in its terminal is answered"
-                } else {
-                    "delivers when idle"
-                };
-                let outcome = apply(command, short, queue, shared, writer, delivers);
-                if outcome.is_ok() {
-                    if matches!(command, WebCommand::Interrupt { .. }) {
-                        *since = Some(now);
-                    }
-                    let from = peer.unwrap_or_default();
-                    notices.push(match command {
-                        WebCommand::Send { .. } => {
-                            format!("web: message for {short} from pid {from}")
-                        }
-                        _ => format!("web: interrupted {short} from pid {from}"),
-                    });
-                }
-                outcome
-            });
-            if !ran {
+            let Some((command, peer, reply)) = self.commands.take_next() else {
                 break;
-            }
+            };
+            self.run(command, peer, reply, &cx, &mut notices);
         }
         if cx.other_typed {
             self.other_typed_at = Some(cx.now);
@@ -471,6 +538,102 @@ impl RemoteOwner {
         self.submit_due(&cx, &mut notices);
         self.type_next(cx, &mut notices);
         notices
+    }
+
+    /// One command: from another dashboard's socket (`peer`), which only ever reaches this
+    /// session, or from the page this wrap serves, which also reaches others as a dashboard does.
+    fn run(
+        &mut self,
+        command: WebCommand,
+        peer: Option<u32>,
+        reply: Sender<Outcome>,
+        cx: &Tick<'_>,
+        notices: &mut Vec<String>,
+    ) {
+        let from = peer.map_or_else(|| "the web page".to_string(), |pid| format!("pid {pid}"));
+        if peer.is_none() {
+            let other = |short: &String| *short != self.short;
+            let outcome = match &command {
+                WebCommand::Send { short, text } if other(short) => {
+                    let sent = sanitise_message(text).and_then(|text| {
+                        send_foreign(&self.state, short, text, Some(cx.repo), cx.env)
+                    });
+                    if sent.is_ok() {
+                        notices.push(format!("web: mail for {short} from {from}"));
+                    }
+                    sent
+                }
+                WebCommand::Stop { short } if other(short) => {
+                    notices.push(format!("web: stop of {short} asked from {from}"));
+                    stop_foreign(short, &self.state, cx.env, reply);
+                    return;
+                }
+                WebCommand::Stop { .. } => refused(
+                    RefusalKind::Conflict,
+                    "that is the session serving this page; quit it from its own terminal",
+                ),
+                WebCommand::Interrupt { short } if other(short) => {
+                    Err(refuse_foreign(&self.state, short, "an interrupt"))
+                }
+                WebCommand::Approve { short, .. } if other(short) => {
+                    Err(refuse_foreign(&self.state, short, "an approval"))
+                }
+                WebCommand::NewSeat { .. }
+                | WebCommand::NewWorker { .. }
+                | WebCommand::IntakeAnswer { .. } => refused(
+                    RefusalKind::Conflict,
+                    "this page is served by a single zirv session, which cannot open seats or \
+                     workers; start a dashboard for that",
+                ),
+                WebCommand::Send { .. }
+                | WebCommand::Interrupt { .. }
+                | WebCommand::Approve { .. } => {
+                    return self.run_own(command, from, reply, cx, notices);
+                }
+            };
+            let _ = reply.send(outcome);
+            return;
+        }
+        self.run_own(command, from, reply, cx, notices);
+    }
+
+    /// A command for this session; anything else is not found.
+    fn run_own(
+        &mut self,
+        command: WebCommand,
+        from: String,
+        reply: Sender<Outcome>,
+        cx: &Tick<'_>,
+        notices: &mut Vec<String>,
+    ) {
+        let supervision = &cx.supervision;
+        let delivers = if supervision.unsent_input || held(self.held_since, supervision.last_submit)
+        {
+            "delivers after a line is submitted in its terminal"
+        } else if self.dialog_open {
+            "delivers once the prompt in its terminal is answered"
+        } else {
+            "delivers when idle"
+        };
+        let short = &self.short;
+        let outcome = apply(
+            &command,
+            short,
+            &mut self.queue,
+            &self.tap.shared,
+            cx.writer,
+            delivers,
+        );
+        if outcome.is_ok() {
+            if matches!(command, WebCommand::Interrupt { .. }) {
+                self.held_since = Some(cx.now);
+            }
+            notices.push(match command {
+                WebCommand::Send { .. } => format!("web: message for {short} from {from}"),
+                _ => format!("web: interrupted {short} from {from}"),
+            });
+        }
+        let _ = reply.send(outcome);
     }
 
     /// Whether a permission or question dialog is open: a key typed now would answer it.
@@ -602,8 +765,13 @@ fn apply(
 }
 
 impl Drop for RemoteOwner {
-    /// Unlinks the socket before returning, so a successor under the same pid can bind it.
+    /// Frees the web port and unlinks the socket before returning, so a successor under the same
+    /// pid can bind both.
     fn drop(&mut self) {
+        self.web = None;
+        if let Ok(mut page) = self.page.lock() {
+            *page = None;
+        }
         self.board.stop();
         self.server = None;
         self.stop.store(true, Ordering::SeqCst);
@@ -652,11 +820,16 @@ pub(in crate::commands::ctx) fn on_event(
 }
 
 /// Stops serving before a native successor's dashboard binds the same pid's socket; dropping
-/// later would unlink the successor's. Returns the notice for messages lost with it.
+/// later would unlink the successor's. With a `successor`, the web port is left for it.
+/// Returns the notice for messages lost with it.
 pub(in crate::commands::ctx) fn stop_before_successor(
     owner: &mut Option<RemoteOwner>,
+    successor: bool,
 ) -> Option<String> {
     let mut owner = owner.take()?;
+    if successor && let Some(web) = &mut owner.web {
+        web.release_to_successor();
+    }
     owner.drop_queued("the session ended")
 }
 
@@ -686,7 +859,12 @@ mod tests {
         let (tap, rx) = ScreenTap::new((60, 12), agent == "codex");
         let board = Arc::new(Bridge::default());
         board.set_own(HashSet::from([SHORT.to_string()]));
-        let view = ScreenView::new(SHORT, Arc::clone(&board), Arc::clone(&tap.shared));
+        let view = ScreenView::new(
+            SHORT,
+            Arc::clone(&board),
+            PageSlot::default(),
+            Arc::clone(&tap.shared),
+        );
         (tap, rx, view, board)
     }
 
@@ -913,7 +1091,7 @@ mod tests {
         let (_dir, state) = sock_dir();
         let mut held = Some(owner(&state));
         // What the launch path does before it starts the dashboard in this same process.
-        stop_before_successor(&mut held);
+        stop_before_successor(&mut held, false);
         let (sender, _rx) = channel();
         let _successor = ControlServer::start(
             &state,
@@ -1014,6 +1192,9 @@ mod tests {
                 idle_quiet: Duration::from_secs(10),
                 other_pending: false,
                 other_typed: false,
+                bar_active: true,
+                repo: Path::new("."),
+                env: &|_| None,
                 now: self.now,
             })
         }
@@ -1347,6 +1528,9 @@ mod tests {
             idle_quiet: Duration::from_secs(10),
             other_pending: true,
             other_typed: false,
+            bar_active: true,
+            repo: std::path::Path::new("."),
+            env: &|_| None,
             now: rig.now,
         });
         assert!(rig.written().is_empty());
@@ -1702,5 +1886,520 @@ mod tests {
             reply(&mut rig),
             "nudge queued -- delivers after a line is submitted in its terminal"
         );
+    }
+
+    #[cfg(unix)]
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    #[cfg(unix)]
+    fn port_free(port: u16) -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    }
+
+    /// A rig whose owner hosts the web UI on the returned port.
+    #[cfg(unix)]
+    fn hosting() -> (Rig, u16) {
+        let mut rig = Rig::new();
+        let port = free_port();
+        // The host's page submits on the queue the rig drains.
+        let (sender, commands) = channel();
+        (rig.sender, rig.owner.sender, rig.owner.commands) = (sender.clone(), sender, commands);
+        rig.owner.join_web(port, true, || true);
+        rig.tick();
+        assert_eq!(rig.owner.hosting_port(), Some(port));
+        (rig, port)
+    }
+
+    #[cfg(unix)]
+    fn local(rig: &Rig, command: WebCommand) -> mpsc::Receiver<Outcome> {
+        rig.sender.submit(command).expect("queued")
+    }
+
+    /// A live session of another process, stopped with the returned child.
+    #[cfg(unix)]
+    fn other_session(
+        rig: &Rig,
+        script: &str,
+    ) -> (sessions::SessionGuard, std::process::Child, String) {
+        let child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .spawn()
+            .expect("spawn");
+        let repo = rig._dir.path().to_path_buf();
+        let mut record = sessions::Record::new(
+            "eeeeeeee-2222-4333-8444-555555555555",
+            "claude",
+            &repo,
+            sessions::Verb::Exec,
+        );
+        record.pid = child.id();
+        record.start_time = sessions::process_start_secs(child.id());
+        let short = record.short.clone();
+        let guard = sessions::SessionGuard::register(&rig.owner.state, record);
+        (guard, child, short)
+    }
+
+    #[cfg(unix)]
+    fn mail_of(rig: &Rig, slug: &str, short: &str) -> usize {
+        crate::commands::ctx::mail::list(&rig.owner.state, slug, None, Some(short))
+            .expect("list")
+            .len()
+    }
+
+    /// Ticks with an env that resolves this rig's state, as the pump's does.
+    #[cfg(unix)]
+    fn tick_env(rig: &mut Rig) -> Vec<String> {
+        let root = rig.owner.state.root().display().to_string();
+        let env =
+            move |key: &str| (key == crate::commands::ctx::state::STATE_ENV).then(|| root.clone());
+        rig.owner.tick(Tick {
+            writer: &rig.writer,
+            supervision: &mut rig.supervision,
+            turn_signal: true,
+            debounce: DEBOUNCE,
+            idle_quiet: Duration::from_secs(10),
+            other_pending: false,
+            other_typed: false,
+            bar_active: true,
+            repo: Path::new("."),
+            env: &env,
+            now: rig.now,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_command_for_a_foreign_short_never_mails_or_stops() {
+        let (mut rig, _port) = hosting();
+        let (guard, mut child, short) = other_session(&rig, "sleep 30");
+        let send = rig.submit(WebCommand::Send {
+            short: short.clone(),
+            text: "do it".to_string(),
+        });
+        let stop = rig.submit(WebCommand::Stop {
+            short: short.clone(),
+        });
+        let notices = tick_env(&mut rig);
+        for reply in [send, stop] {
+            let refusal = reply
+                .recv_timeout(Duration::from_secs(10))
+                .expect("answered")
+                .expect_err("refused");
+            assert_eq!(refusal.kind, RefusalKind::NotFound);
+        }
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(mail_of(&rig, &guard.record().repo_slug, &short), 0);
+        assert!(sessions::claim_nudge_marker(&rig.owner.state, &short).is_none());
+        assert!(child.try_wait().expect("wait").is_none(), "still running");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_message_to_a_foreign_session_from_a_wrap_host_is_mail() {
+        let (mut rig, _port) = hosting();
+        let (guard, mut child, short) = other_session(&rig, "sleep 30");
+        let reply = local(
+            &rig,
+            WebCommand::Send {
+                short: short.clone(),
+                text: "look at this".to_string(),
+            },
+        );
+        let notices = tick_env(&mut rig);
+        let outcome = reply.recv().expect("reply");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            notices,
+            [format!("web: mail for {short} from the web page")]
+        );
+        assert_eq!(mail_of(&rig, &guard.record().repo_slug, &short), 1);
+        assert!(rig.written().is_empty(), "never typed here");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_stop_of_a_foreign_session_runs_off_the_pump() {
+        let (mut rig, _port) = hosting();
+        // Ignoring TERM makes the stop wait out its grace period.
+        let (_guard, mut child, short) = other_session(&rig, "trap '' TERM; sleep 30");
+        std::thread::sleep(Duration::from_millis(200));
+        let reply = local(&rig, WebCommand::Stop { short });
+        tick_env(&mut rig);
+        assert!(reply.try_recv().is_err(), "the pump did not wait for it");
+        let reaper = std::thread::spawn(move || child.wait());
+        let outcome = reply.recv_timeout(Duration::from_secs(30)).expect("reply");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let _ = reaper.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_stop_of_the_hosting_session_is_refused() {
+        let (mut rig, _port) = hosting();
+        let reply = local(
+            &rig,
+            WebCommand::Stop {
+                short: SHORT.to_string(),
+            },
+        );
+        rig.tick();
+        let refusal = reply.recv().expect("reply").expect_err("refused");
+        assert_eq!(refusal.kind, RefusalKind::Conflict);
+        assert!(refusal.message.contains("its own terminal"), "{refusal:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_seat_worker_and_intake_are_refused_by_a_wrap_host() {
+        let (mut rig, _port) = hosting();
+        let replies = [
+            local(
+                &rig,
+                WebCommand::NewSeat {
+                    repo: ".".to_string(),
+                    agent: None,
+                    task: None,
+                },
+            ),
+            local(
+                &rig,
+                WebCommand::NewWorker {
+                    seat: SHORT.to_string(),
+                    agent: None,
+                    prompt: "x".to_string(),
+                },
+            ),
+            local(
+                &rig,
+                WebCommand::IntakeAnswer {
+                    id: 1,
+                    answer: crate::commands::ctx::dash::owner_api::WebAnswer::Skip,
+                },
+            ),
+        ];
+        rig.tick();
+        for reply in replies {
+            let refusal = reply.recv().expect("reply").expect_err("refused");
+            assert_eq!(refusal.kind, RefusalKind::Conflict);
+            assert!(refusal.message.contains("dashboard"), "{refusal:?}");
+        }
+    }
+
+    /// The page's own send goes to the local queue: nothing dials this process's socket.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_page_notice_names_the_page_not_pid_zero() {
+        let (mut rig, port) = hosting();
+        let key = rig.owner.display_key().expect("key");
+        let body = r#"{"text":"hi"}"#;
+        let request = format!(
+            "POST /api/session/{SHORT}/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // The overview is built on its own thread; wait until it lists the session.
+        let mut registry = sessions::Record::new(
+            "abcd1234-2222-4333-8444-555555555555",
+            "claude",
+            rig._dir.path(),
+            sessions::Verb::Wrap,
+        );
+        registry.owner_pid = Some(std::process::id());
+        let _guard = sessions::SessionGuard::register(&rig.owner.state, registry);
+        let mut notices = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let response = loop {
+            assert!(Instant::now() < deadline, "never listed");
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream.write_all(request.as_bytes()).expect("write");
+            let browser = std::thread::spawn(move || {
+                let mut out = String::new();
+                let _ = std::io::Read::read_to_string(&mut stream, &mut out);
+                out
+            });
+            while !browser.is_finished() {
+                notices.extend(rig.tick());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let response = browser.join().expect("browser");
+            if !response.starts_with("HTTP/1.1 404") {
+                break response;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("nudge queued"), "{response}");
+        assert_eq!(
+            notices,
+            [format!("web: message for {SHORT} from the web page")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_without_a_bar_never_binds_the_web_port() {
+        let mut rig = Rig::new();
+        let port = free_port();
+        rig.owner.join_web(port, false, || true);
+        rig.tick();
+        assert_eq!(rig.owner.hosting_port(), None);
+        assert!(port_free(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_follower_takes_over_after_the_host_drops() {
+        let (rig, port) = hosting();
+        let mut follower = Rig::new();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        assert_eq!(follower.owner.hosting_port(), None);
+        drop(rig);
+        follower.after(Duration::from_secs(2));
+        assert_eq!(follower.owner.hosting_port(), Some(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_own_screen_reaches_the_web_bridge_when_the_page_watches_it() {
+        let (rig, _port) = hosting();
+        let page = rig.owner.web.as_ref().and_then(WebHost::page_board);
+        let page = page.expect("page bridge");
+        rig.owner.tap().feed(b"hello page");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            watch(&page);
+            if let Some(frame) = published(&page)
+                && line0(&frame).starts_with("hello page")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no frame reached the page");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_owner_releases_the_port_and_the_socket() {
+        let (rig, port) = hosting();
+        let state = rig.owner.state.clone();
+        assert!(!port_free(port) && socket(&state));
+        let Rig { owner, _dir, .. } = rig;
+        drop(owner);
+        assert!(port_free(port) && !socket(&state));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_degraded_wrap_releases_the_web_port() {
+        let (rig, port) = hosting();
+        let Rig {
+            owner,
+            mut supervision,
+            _dir,
+            ..
+        } = rig;
+        supervision.degraded = true;
+        let mut held = Some(owner);
+        let _ = retire_if_degraded(&mut held, &supervision);
+        assert!(port_free(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrap_host_releases_before_the_native_successor_binds() {
+        for successor in [true, false] {
+            let (rig, port) = hosting();
+            let state = rig.owner.state.clone();
+            let Rig { owner, _dir, .. } = rig;
+            let mut held = Some(owner);
+            let _ = stop_before_successor(&mut held, successor);
+            assert!(port_free(port) && !socket(&state));
+            let record = std::fs::read_to_string(state.root().join("web/endpoint.json"));
+            assert_eq!(
+                record.is_ok_and(|text| text.contains("\"successor\":true")),
+                successor
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_never_reaches_the_child_pty_or_a_notice() {
+        let mut rig = Rig::new();
+        let port = free_port();
+        rig.owner.join_web(port, true, || true);
+        let mut notices = rig.tick();
+        let key = rig.owner.display_key().expect("key");
+        rig.turn();
+        notices.extend(rig.after(DEBOUNCE));
+        let everything = notices.join("\n") + &rig.written().join("");
+        assert!(
+            notices.iter().any(|n| n.contains("status bar")),
+            "{notices:?}"
+        );
+        assert!(!everything.contains(&key) && !everything.contains(&key.replace('-', "")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_shows_no_key_and_mints_its_own_when_it_takes_over() {
+        let (rig, port) = hosting();
+        let first = rig.owner.display_key().expect("key");
+        let mut follower = Rig::new();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        assert_eq!(follower.owner.display_key(), None);
+        drop(rig);
+        follower.after(Duration::from_secs(2));
+        let second = follower.owner.display_key().expect("key");
+        assert_ne!(first, second);
+    }
+
+    #[cfg(unix)]
+    fn tick_without_bar(rig: &mut Rig) {
+        rig.now += Duration::from_secs(2);
+        rig.owner.tick(Tick {
+            writer: &rig.writer,
+            supervision: &mut rig.supervision,
+            turn_signal: true,
+            debounce: DEBOUNCE,
+            idle_quiet: Duration::from_secs(10),
+            other_pending: false,
+            other_typed: false,
+            bar_active: false,
+            repo: Path::new("."),
+            env: &|_| None,
+            now: rig.now,
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_that_lost_its_bar_never_takes_over_but_a_host_keeps_serving() {
+        let (mut rig, port) = hosting();
+        let mut follower = Rig::new();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        tick_without_bar(&mut rig);
+        assert_eq!(rig.owner.hosting_port(), Some(port));
+        drop(rig);
+        tick_without_bar(&mut follower);
+        assert_eq!(follower.owner.hosting_port(), None);
+        assert!(port_free(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_leaving_for_a_successor_keeps_the_hosts_record() {
+        let (rig, port) = hosting();
+        let path = rig.owner.state.root().join("web/endpoint.json");
+        let before = std::fs::read_to_string(&path).expect("record");
+        let mut follower = Rig::new();
+        follower.owner.state = rig.owner.state.clone();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        assert_eq!(follower.owner.hosting_port(), None);
+        let mut held = Some(follower.owner);
+        let _ = stop_before_successor(&mut held, true);
+        assert_eq!(std::fs::read_to_string(&path).expect("record"), before);
+        assert_eq!(rig.owner.hosting_port(), Some(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_is_written_to_no_file_under_the_state_dir() {
+        fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("dir").flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => files(&entry.path(), found),
+                    Ok(kind) if kind.is_file() => found.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        let (mut rig, _port) = hosting();
+        let key = rig.owner.display_key().expect("key");
+        rig.turn();
+        rig.after(DEBOUNCE);
+        let mut found = Vec::new();
+        files(rig.owner.state.root(), &mut found);
+        assert!(found.iter().any(|path| path.ends_with("web/endpoint.json")));
+        for path in found {
+            let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read")).into_owned();
+            assert!(
+                !text.contains(&key) && !text.contains(&key.replace('-', "")),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_runs_the_pages_commands_for_other_sessions_at_the_next_tick() {
+        let (mut rig, _port) = hosting();
+        let (guard, mut child, short) = other_session(&rig, "sleep 30");
+        let send = local(
+            &rig,
+            WebCommand::Send {
+                short: short.clone(),
+                text: "look at this".to_string(),
+            },
+        );
+        let stop = local(
+            &rig,
+            WebCommand::Stop {
+                short: short.clone(),
+            },
+        );
+        let own = local(
+            &rig,
+            WebCommand::Send {
+                short: SHORT.to_string(),
+                text: "hi".to_string(),
+            },
+        );
+        let (_, notice) = rig.owner.handover((60, 12), "claude");
+        let refusal = own.recv().expect("reply").expect_err("the old child's");
+        assert_eq!(refusal.kind, RefusalKind::Conflict);
+        assert!(
+            notice.is_some_and(|n| n.contains("from the web page was refused")),
+            "a refused page send is shown"
+        );
+        assert!(
+            send.try_recv().is_err() && stop.try_recv().is_err(),
+            "held back"
+        );
+        tick_env(&mut rig);
+        let sent = send.recv().expect("reply");
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(mail_of(&rig, &guard.record().repo_slug, &short), 1);
+        let reaper = std::thread::spawn(move || child.wait());
+        let stopped = stop.recv_timeout(Duration::from_secs(30)).expect("reply");
+        assert!(stopped.is_ok(), "{stopped:?}");
+        let _ = reaper.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_hosts_refusals_do_not_speak_of_a_dashboard() {
+        let (mut rig, _port) = hosting();
+        let reply = local(
+            &rig,
+            WebCommand::Interrupt {
+                short: "gone0000".to_string(),
+            },
+        );
+        rig.tick();
+        let refusal = reply.recv().expect("reply").expect_err("unknown");
+        assert_eq!(refusal.kind, RefusalKind::NotFound);
+        assert!(!refusal.message.contains("dashboard"), "{refusal:?}");
     }
 }

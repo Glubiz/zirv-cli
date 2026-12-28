@@ -108,17 +108,7 @@ pub(in crate::commands::ctx::dash) fn overview_input(
         .filter(|(record, liveness)| {
             *liveness == Liveness::Live && !own.contains(record.short.as_str())
         })
-        .map(|(record, _)| ForeignIn {
-            short: record.short.clone(),
-            agent: record.agent.clone(),
-            repo: record.repo.display().to_string(),
-            verb: record.verb.as_str().to_string(),
-            role: record.role.clone(),
-            pid: record.pid,
-            owner_pid: record.owner_pid,
-            started_at: record.started_at,
-            control: false,
-        })
+        .map(|(record, _)| foreign_row(record))
         .collect();
     foreign.sort_by_key(|f| std::cmp::Reverse(f.started_at));
     foreign.truncate(MAX_FOREIGN);
@@ -141,6 +131,43 @@ pub(in crate::commands::ctx::dash) fn overview_input(
         foreign,
         approvals,
         intake: None,
+    }
+}
+
+/// A session some other process owns, as the overview lists it.
+fn foreign_row(record: &sessions::Record) -> ForeignIn {
+    ForeignIn {
+        short: record.short.clone(),
+        agent: record.agent.clone(),
+        repo: record.repo.display().to_string(),
+        verb: record.verb.as_str().to_string(),
+        role: record.role.clone(),
+        pid: record.pid,
+        owner_pid: record.owner_pid,
+        started_at: record.started_at,
+        control: false,
+    }
+}
+
+/// The inputs of a host with no seats: the live registry. `own` is the hosting wrap session,
+/// which this process controls itself; every other row has to be granted by its owner.
+fn registry_input(state: &StateDir, host_pid: u32, own: &str, now: u64) -> OverviewInput {
+    let mut foreign: Vec<ForeignIn> = sessions::list(state)
+        .iter()
+        .filter(|(_, liveness)| *liveness == Liveness::Live)
+        .map(|(record, _)| ForeignIn {
+            control: record.short == own,
+            ..foreign_row(record)
+        })
+        .collect();
+    // The own row first, so the cap never cuts it.
+    foreign.sort_by_key(|f| std::cmp::Reverse((f.control, f.started_at)));
+    foreign.truncate(MAX_FOREIGN);
+    OverviewInput {
+        host_pid,
+        now,
+        foreign,
+        ..OverviewInput::default()
     }
 }
 
@@ -349,10 +376,12 @@ impl Reader {
 
 /// Rebuilds the overview whenever the loop publishes new inputs, and every couple of seconds
 /// otherwise (ages and foreign sessions move on their own). Ends when the bridge stops.
+/// `own` is set by a wrap host: nothing publishes to it, so each turn reads the registry here.
 pub(super) fn spawn_builder(
     bridge: Arc<Bridge>,
     state: StateDir,
     links: Arc<super::forward::Links>,
+    own: Option<String>,
 ) {
     let _ = std::thread::Builder::new()
         .name("zirv-web-overview".to_string())
@@ -364,14 +393,29 @@ pub(super) fn spawn_builder(
             };
             let mut seen = 0;
             let mut latest: Option<Arc<OverviewInput>> = None;
+            // A wrap host has its first inputs at once.
+            let mut wait = if own.is_some() {
+                Duration::ZERO
+            } else {
+                REBUILD_EVERY
+            };
             loop {
-                match bridge.next_input(seen, REBUILD_EVERY) {
+                match bridge.next_input(seen, wait) {
                     Wait::Stopped => return,
                     Wait::New(version, input) => {
                         seen = version;
                         latest = input;
                     }
                     Wait::Timeout => {}
+                }
+                wait = REBUILD_EVERY;
+                if let Some(own) = &own {
+                    latest = Some(Arc::new(registry_input(
+                        &reader.state,
+                        links.me(),
+                        own,
+                        super::super::super::state::now_secs(),
+                    )));
                 }
                 let Some(input) = latest.as_ref() else {
                     continue;
@@ -542,5 +586,104 @@ mod tests {
         let listed = visible_approvals([(1, &on), (2, &off)].into_iter(), &visible);
         let shorts: Vec<&str> = listed.iter().map(|a| a.short.as_str()).collect();
         assert_eq!(shorts, vec!["aaaa1111"]);
+    }
+
+    fn register(
+        state: &StateDir,
+        session: &str,
+        pid: u32,
+        repo: &std::path::Path,
+    ) -> sessions::SessionGuard {
+        let mut record = sessions::Record::new(session, "claude", repo, sessions::Verb::Wrap);
+        record.pid = pid;
+        record.start_time = sessions::process_start_secs(pid);
+        sessions::SessionGuard::register(state, record)
+    }
+
+    #[test]
+    fn a_registry_overview_lists_live_sessions_and_marks_the_own_row_class_a() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(dir.path().join("state"));
+        let me = std::process::id();
+        let _own = register(
+            &state,
+            "aaaaaaaa-1111-4333-8444-555555555555",
+            me,
+            dir.path(),
+        );
+        let _other = register(
+            &state,
+            "bbbbbbbb-1111-4333-8444-555555555555",
+            me,
+            dir.path(),
+        );
+        let input = registry_input(&state, me, "aaaaaaaa", 9);
+        let rows: Vec<(&str, bool)> = input
+            .foreign
+            .iter()
+            .map(|f| (f.short.as_str(), f.control))
+            .collect();
+        assert_eq!(rows, [("aaaaaaaa", true), ("bbbbbbbb", false)]);
+        assert!(input.seats.is_empty() && input.approvals.is_empty() && input.intake.is_none());
+        assert_eq!((input.host_pid, input.now), (me, 9));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_registry_overview_drops_dead_and_web_off_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(dir.path().join("state"));
+        let off = dir.path().join("off");
+        std::fs::create_dir_all(off.join(".zirv")).expect("mkdir");
+        std::fs::write(off.join(".zirv/ctx.toml"), "[dash]\nweb = false\n").expect("write");
+        let me = std::process::id();
+        let mut gone = std::process::Command::new("true").spawn().expect("spawn");
+        let dead = gone.id();
+        gone.wait().expect("wait");
+        let _off = register(&state, "aaaaaaaa-1111-4333-8444-555555555555", me, &off);
+        let _dead = register(
+            &state,
+            "bbbbbbbb-1111-4333-8444-555555555555",
+            dead,
+            dir.path(),
+        );
+        let _on = register(
+            &state,
+            "cccccccc-1111-4333-8444-555555555555",
+            me,
+            dir.path(),
+        );
+        let input = registry_input(&state, me, "dddddddd", 0);
+        let shown = without_web_off_repos(&input, &mut repo_web_enabled);
+        let shorts: Vec<&str> = shown.foreign.iter().map(|f| f.short.as_str()).collect();
+        assert_eq!(shorts, ["cccccccc"]);
+    }
+
+    #[test]
+    fn the_dashboard_overview_input_is_unchanged_by_the_extraction() {
+        let repo = std::path::Path::new("/tmp/demo");
+        let record = sessions::Record::new(
+            "eeeeeeee-1111-4333-8444-555555555555",
+            "codex",
+            repo,
+            sessions::Verb::Exec,
+        );
+        let mut facts = FactsCache::new(Instant::now());
+        facts.registry = vec![(record.clone(), Liveness::Live)];
+        let input = overview_input(&[], 0, &facts, None, 9);
+        assert_eq!(
+            input.foreign,
+            [ForeignIn {
+                short: "eeeeeeee".to_string(),
+                agent: "codex".to_string(),
+                repo: "/tmp/demo".to_string(),
+                verb: "exec".to_string(),
+                role: None,
+                pid: record.pid,
+                owner_pid: record.owner_pid,
+                started_at: record.started_at,
+                control: false,
+            }]
+        );
     }
 }

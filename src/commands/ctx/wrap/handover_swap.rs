@@ -134,6 +134,8 @@ pub(super) fn perform_handover_swap(
     req: &super::handover::HandoverRequest,
     remote: Option<&mut super::remote::RemoteOwner>,
 ) -> CtxResult<HandoverOutcome> {
+    // The distill below blocks the pump well past the key's time on the row.
+    bar.withdraw_key();
     let from_agent = adapter.name().to_string();
     let from_model = turn_env
         .iter()
@@ -516,5 +518,95 @@ mod tests {
         );
         assert!(!launched.get(), "admission must refuse before launch");
         assert!(launcher.native.is_none());
+    }
+
+    /// The key leaves the row before the swap's blocking work, however the swap ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_takes_the_web_key_off_the_row_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("repo");
+        let state = super::super::state::StateDir::from_root(tmp.path().join("state"));
+        let session = super::super::event::SessionId::parse("11111111-2222-4333-8444-555555555555");
+        let mut pair = native_pty_system()
+            .openpty(PtySize::default())
+            .expect("pty");
+        let mut child = pair
+            .slave
+            .spawn_command(CommandBuilder::new("true"))
+            .expect("spawn");
+        let mut child_guard = super::super::supervise::ChildGuard::adopt(None);
+        let mut session_guard = super::super::sessions::SessionGuard::register(
+            &state,
+            super::super::sessions::Record::new(
+                session.as_str(),
+                "claude",
+                repo.path(),
+                super::super::sessions::Verb::Wrap,
+            ),
+        );
+        let mut bar = super::super::bar::tests::test_bar((80, 24));
+        let now = Instant::now();
+        bar.web_tick(
+            Some(7676),
+            || Some("ABCDE-FGHJK-MNPQR".to_string()),
+            now,
+            now,
+            Duration::ZERO,
+            now,
+        );
+        assert!(bar.showing_key());
+        let writer: std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(Vec::new())));
+        let (tx, _rx) = mpsc::channel();
+        let mut adapter: Box<dyn AgentAdapter> = Box::new(
+            super::super::adapters::claude::ClaudeAdapter::new(Some("/nonexistent-claude")),
+        );
+        let request = super::super::handover::HandoverRequest {
+            target_agent: "no-such-agent".to_string(),
+            target_model: None,
+            force: true,
+            requested_at: 0,
+            interactive: false,
+            automatic: false,
+            generation: None,
+            resume_session: None,
+            structural_only: true,
+            target_route: None,
+            target_runtime: None,
+        };
+        let outcome = perform_handover_swap(
+            &mut child,
+            &mut child_guard,
+            &mut session_guard,
+            &mut pair,
+            &writer,
+            &mut MailWatch::default(),
+            &Default::default(),
+            &tx,
+            &Default::default(),
+            &mut bar,
+            &mut adapter,
+            &mut String::new(),
+            &mut Vec::new(),
+            &mut TranscriptSource::new(None),
+            None,
+            &session,
+            repo.path(),
+            &CtxConfig::default(),
+            &state,
+            PromptRole::Orchestrator,
+            "slug",
+            Duration::ZERO,
+            0,
+            Duration::ZERO,
+            (80, 24),
+            &Announcer::new(false, false),
+            &request,
+            None,
+        );
+        assert!(outcome.is_err(), "an unknown target is refused");
+        assert!(!bar.showing_key(), "the key left the row");
+        let _ = child.wait();
     }
 }

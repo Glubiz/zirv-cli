@@ -43,10 +43,10 @@ mod tree_view;
 /// What a `zirv ctx wrap` needs to serve the same control socket a dashboard serves.
 pub(in crate::commands::ctx) mod owner_api {
     #[cfg(all(test, unix))]
-    pub(in crate::commands::ctx) use super::commands::CommandSender;
+    pub(in crate::commands::ctx) use super::commands::WebAnswer;
     pub(in crate::commands::ctx) use super::commands::{
-        CommandReceiver, Outcome, Refusal, RefusalKind, Reply, WebCommand, channel,
-        sanitise_message,
+        CommandReceiver, CommandSender, Outcome, Refusal, RefusalKind, Reply, WebCommand, channel,
+        refuse_foreign, sanitise_message, send_foreign, stop_foreign,
     };
     pub(in crate::commands::ctx) use super::control_sock::Checks;
     #[cfg(all(test, unix))]
@@ -58,7 +58,7 @@ pub(in crate::commands::ctx) mod owner_api {
     pub(in crate::commands::ctx) use super::web::bridge::Bridge;
     #[cfg(test)]
     pub(in crate::commands::ctx) use super::web::bridge::Pumped;
-    pub(in crate::commands::ctx) use super::web::host::DEFAULT_PORT;
+    pub(in crate::commands::ctx) use super::web::host::{DEFAULT_PORT, KEY_OVERLAY_TTL, WebHost};
     pub(in crate::commands::ctx) use super::web::screen::frame;
 }
 

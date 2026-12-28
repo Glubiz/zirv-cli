@@ -281,7 +281,7 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
         Err(RecvTimeoutError::Timeout) => Answer::Pending,
         Err(RecvTimeoutError::Disconnected) => Answer::Final(Err(Refusal {
             kind: RefusalKind::Unavailable,
-            message: "the dashboard stopped before answering".to_string(),
+            message: "the host stopped before answering".to_string(),
         })),
     };
     finish(stream, answer);

@@ -739,6 +739,9 @@ mod tests {
                 idle_quiet: Duration::from_secs(10),
                 other_pending: false,
                 other_typed: false,
+                bar_active: true,
+                repo: std::path::Path::new("."),
+                env: &|_| None,
                 now: Instant::now(),
             });
             browser.is_finished()

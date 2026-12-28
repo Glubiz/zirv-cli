@@ -89,6 +89,7 @@ pub(super) fn pump(
                 agent: adapter.name().to_string(),
                 code,
             });
+            bar.withdraw_key();
             harvest_at_clean_exit(
                 adapter.as_ref(),
                 transcript,
@@ -111,6 +112,7 @@ pub(super) fn pump(
                     agent: adapter.name().to_string(),
                     code,
                 });
+                bar.withdraw_key();
                 harvest_at_clean_exit(
                     adapter.as_ref(),
                     transcript,
@@ -522,6 +524,7 @@ pub(super) fn pump(
                     supervision.signals_seen,
                 );
                 let defer = adapter.capabilities().defer_injection_submit;
+                bar.withdraw_key();
                 // Gate and bound Jev selection before reading a transcript
                 // on the pty pump path. (#798)
                 let compact_focus = handoff::compaction_focus_for_transcript(
@@ -751,6 +754,9 @@ pub(super) fn pump(
                 idle_quiet: Duration::from_millis(cfg.dash.idle_quiet_ms),
                 other_pending: mail_watch.has_pending_submit(),
                 other_typed: zirv_typed,
+                bar_active: bar.active(),
+                repo,
+                env,
                 now: Instant::now(),
             };
             for detail in remote.tick(tick) {
@@ -763,10 +769,27 @@ pub(super) fn pump(
             }
         }
 
+        // Outside the block above: a retired owner takes its key off the row too.
+        bar.web_tick(
+            remote
+                .as_ref()
+                .and_then(super::remote::RemoteOwner::hosting_port),
+            || {
+                remote
+                    .as_ref()
+                    .and_then(super::remote::RemoteOwner::display_key)
+            },
+            supervision.last_input,
+            supervision.last_output,
+            debounce,
+            Instant::now(),
+        );
+
         if let Ok(size) = window_size(STDIN_FD)
             && size != last_size
         {
             last_size = size;
+            bar.erase_key_row();
             // One resize decision governs both bar and pty dimensions,
             // including recovery after degradation.
             let decision = super::chrome::resize_decision(bar.active(), size);

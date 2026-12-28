@@ -662,7 +662,8 @@ channel, never a seat.
 
 ##### Web UI
 
-While a dashboard has a live pane, it also serves a local web page on
+While a dashboard has a live pane, or while a `zirv` terminal session runs and no
+dashboard hosts, a local web page is served on
 `http://127.0.0.1:7676/` (`dash.web_port`): a view of **every session
 on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap`
 and headless sessions from the registry) with state, workflow progress, the
@@ -678,21 +679,49 @@ Other dashboards below); it never grants more than the keyboard does.
   second dashboard retries the bind about once a second, shows `hosted by another
   dashboard` and takes over when the host stops (the page then asks for the new key).
   A web failure is a dashboard notice, never a reason to stop the dashboard.
+- **Without a dashboard.** A `zirv`, `zirv chat` or `zirv ctx wrap` session joins the
+  same port lock (unix; `dash.web` on, supervised, passing the self-check, and only with
+  its status bar up). While it hosts, the page lists the registry: its own session with
+  screen, typed send and interrupt, every other session as a dashboard host would show
+  it. A message to a session that did not grant class A is mail, stop works as below,
+  stopping the hosting session is refused (quit it in its terminal), and opening seats
+  or workers is refused (start a dashboard). A dashboard started meanwhile only follows
+  and names the session; the port is never handed back, and the UI stops with the
+  session unless another follower takes over. When the session turns into a dashboard
+  in the same process, it leaves the port to that dashboard for up to 5 seconds.
+  Headless sessions (`exec`, `loop`) never host, and Windows terminal sessions do not
+  yet.
 - **Access key.** The hosting dashboard mints a typeable key in memory (15 symbols
   without 0/O/1/I/L, about 74 bits, shown as `ABCDE-FGHJK-MNPQR`) and shows it only on
   its own screen, and only in the overlay `^A U` opens: it closes on any key or by
   itself after about 10 seconds. The header shows the address, never the key, because a
   header repeats on every frame. A terminal multiplexer (tmux or screen `capture-pane`)
-  can still read the key while the overlay is open. `^A U` also copies the address. On a
+  can still read the key while the overlay is open, and a session recorder records it. `^A U` also copies the address. On a
   dashboard that does not host, the overlay names the hosting pid and shows no key. The page asks for it, keeps it in `sessionStorage` and sends it as
   `Authorization: Bearer`; the event streams, which cannot set a header, pass it as
   `?k=`. It is never put in a link, the clipboard (`^A U` copies the address only),
-  a cookie (no `Set-Cookie` is ever sent), a file, argv, a log or `zirv ctx status`. It exists only in the hosting dashboard's memory
+  a cookie (no `Set-Cookie` is ever sent), argv or `zirv ctx status`, and zirv itself writes
+  it to no log, file, agent PTY or socket. It exists only in the host's memory
   and is served only on loopback. Comparison is constant time; after ten failed keys
   in a minute further wrong keys answer 429, but the correct key is always accepted, so
   key spam from a local agent cannot lock you out. The throttle does not limit
   guessing (a local process can reconnect and keep trying); the 74-bit key is what
   prevents guessing.
+- **Key of a terminal session.** When a session starts hosting, its status bar (the
+  reserved bottom row) shows the key and address for 10 seconds, starting only once the
+  agent's output has been quiet for `wrap.debounce_ms`; if you typed nothing in those 10
+  seconds it shows them once more at your next keystroke. There is no hotkey and nothing
+  remote can make it appear. A bar under 49 columns shows the key with the port alone.
+  Afterwards the bar shows `web :7676`. The notice printed with it carries no key.
+  **Residuals.** zirv itself never writes the key to a log, a file, the agent's PTY or a
+  socket. But the row is part of your terminal's screen: terminal session recorders
+  (`script`, asciinema, `tmux pipe-pane`, iTerm session logging) record the key whenever
+  it is shown, and `tmux capture-pane`, including by the session's own agent, can read it
+  while it is on screen or in scrollback (an agent that resets the scroll region or clears
+  the screen, or a terminal that reflows on resize, can carry the line there). The flash
+  is not of your choosing: a process of yours that stops the current host can time it. A
+  leaked key stays valid for as long as that session hosts, and it grants the web UI's
+  full control, including approvals in class-A dashboard panes.
 - **Self-check.** A dashboard binds the port and shows a key only if none of its
   ancestors is an agent edge (a process that is not a zirv executable but whose
   parent is one: an agent, hook or MCP child of a supervisor). A dashboard started
@@ -6089,8 +6118,8 @@ keep only your own.
 | `ZIRV_CTX_OBFUSCATE_PROMPT` | operator environment | selects flag or block for typed prompts that hooks cannot rewrite |
 | `ZIRV_CTX_OBFUSCATE_EMAIL_DOMAIN` | operator environment | selects whether an email placeholder retains its domain; a repository may only narrow to `mask` |
 | `prompt.intake_discipline` | operator home or environment; repository may narrow | a repository may only turn the first-prompt discipline note off, never back on for an operator who disabled it |
-| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only, plus send, interrupt, allow once, deny and a read-only live screen (`watch`) when their dashboard grants class A (below) |
-| Dashboard and `wrap` control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once, deny and a read-only live screen for the owner's own web-on panes only (a `wrap` serves its one session, types only at verified idle, and answers approvals only in its terminal); never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
+| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the host (a dashboard, or a `wrap` session while no dashboard hosts) | the hosting dashboard's or `wrap` session's own sessions only (a `wrap` host: send and interrupt; no stop of itself, no seats or workers): send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only, plus send, interrupt, allow once, deny and a read-only live screen (`watch`) when their dashboard grants class A (below) |
+| Dashboard and `wrap` control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard or `wrap` session of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once, deny and a read-only live screen for the owner's own web-on panes only (a `wrap` serves its one session, types only at verified idle, and answers approvals only in its terminal); never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
 | Web UI challenge (`POST /api/control/challenge`) | any local process without an `Origin` header; no key | stores a one-shot 32-hex nonce for 5 s (at most 32); never echoes it; any `Origin` is a 403 |
 | Approvals inbox "always allow" (`^A Y`) | operator, by key on a request the dashboard drew in full | applies only a `permission_suggestions` entry Claude itself sent for that call (an allow-rule addition); a repository, a hook payload field, mail, the CLI and MCP have no way to choose or trigger it, and a request carrying no suggestion refuses it |
 | `[jev]` token-savings gates | operator home or environment only | off by default; each site also needs the named nonempty TypeSafe credential, or a live relay to the supervisor that holds it (scrubbed `exec` and dashboard Worker sessions; the relay forwards only the binary's own compiled questions), before reading cached advice or writing Jev records; repository/model-authored material may only remove optional context or prevent a permitted launch, never grant or waive a required check |
