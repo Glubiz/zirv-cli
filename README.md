@@ -787,7 +787,8 @@ Other dashboards below); it never grants more than the keyboard does.
   sessions on mail and stop (503 for a link that looked granted and failed, never a
   silent mail). Approvals from an owner are shown only for that owner's listed sessions
   and only if their text survives a re-clean unchanged. A watched screen is read-only:
-  the host never forwards the owner's bytes, it parses each frame (at most 256 KiB),
+  the host never forwards the owner's bytes, it parses each frame (at most 1 MiB; a
+  larger screen ends the view and the page says it is too large to show remotely),
   checks shape, colours, flags and that no control character is in the text, and writes
   it out again. An owner serves at most 4 watches, a host shows at most 4 screens of
   other dashboards, and a stream ends within a few seconds of a revoked link, the pane
@@ -796,7 +797,9 @@ Other dashboards below); it never grants more than the keyboard does.
   ancestry check; a forged `owner_pid` pointing at a reparented process running under
   zirv's executable path could receive typed text if it also wins the web port; and an agent can
   deny class A by forging a registry record but never gain class A over another
-  dashboard's real panes.
+  dashboard's real panes. The accepted residual of a reparented or double-forked agent that runs
+  under zirv's executable path and wins the web port now also lets it READ other
+  dashboards' panes' live screens, which are unredacted, unlike chat.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does

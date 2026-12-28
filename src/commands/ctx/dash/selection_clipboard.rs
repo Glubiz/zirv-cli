@@ -548,6 +548,11 @@ pub(super) fn copy_selection(text: String, result_tx: &mpsc::Sender<ClipboardOut
     }
 }
 
+/// Whether a notice with exactly this text has not expired yet.
+pub(super) fn has_live_notice(notices: &[Notice], now: Instant, text: &str) -> bool {
+    notices.iter().any(|n| n.expires_at > now && n.text == text)
+}
+
 /// Prefer a live transient notice over a sticky error, which reappears when the notice expires.
 pub(super) fn live_notice(notices: &[Notice], now: Instant) -> Option<&str> {
     notices

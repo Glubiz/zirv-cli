@@ -74,6 +74,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_live_screen_closes_the_old_source() {
+        let js = include_str!("assets/app.js");
+        let open = js
+            .split("function showScreen()")
+            .nth(1)
+            .and_then(|body| body.split("new EventSource(").next())
+            .unwrap_or_default();
+        assert!(open.contains("screenSource.close()"), "{open}");
+        let guards = js.matches("src !== screenSource").count();
+        assert_eq!(guards, 5, "every handler of an old source stays quiet");
+    }
+
+    #[test]
     fn assets_use_no_inner_html_or_inline_script() {
         let js = include_str!("assets/app.js");
         for banned in [

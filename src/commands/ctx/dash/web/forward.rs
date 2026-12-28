@@ -132,6 +132,8 @@ pub(super) enum Next {
     Frame(String),
     Ping,
     Ended,
+    /// The owner's screen is over the size it may send.
+    TooLarge,
     /// Closed, silent, unexpected or a frame that failed the re-clean.
     Lost,
 }
@@ -139,12 +141,18 @@ pub(super) enum Next {
 impl Watching<'_> {
     pub(super) fn next(&mut self) -> Next {
         self.connection.set_read_deadline(Some(FEED_DEADLINE));
-        match self.connection.read_frame::<OwnerMsg>() {
-            Ok(Some(OwnerMsg::Screen { frame })) => {
+        let line = self.connection.read_line_max(wire::MAX_SCREEN_LINE);
+        let message = line
+            .ok()
+            .flatten()
+            .and_then(|line| serde_json::from_str::<OwnerMsg>(line.trim()).ok());
+        match message {
+            Some(OwnerMsg::Screen { frame }) => {
                 screen::clean_foreign(&frame).map_or(Next::Lost, Next::Frame)
             }
-            Ok(Some(OwnerMsg::Ping)) => Next::Ping,
-            Ok(Some(OwnerMsg::Ended)) => Next::Ended,
+            Some(OwnerMsg::Ping) => Next::Ping,
+            Some(OwnerMsg::Ended) => Next::Ended,
+            Some(OwnerMsg::TooLarge) => Next::TooLarge,
             _ => Next::Lost,
         }
     }
@@ -703,6 +711,44 @@ mod tests {
             assert_eq!(status(&response), 404, "{owner_pid}: {response}");
         }
         assert!(granted.board.take_opened().is_empty(), "never asked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_frame_ends_the_watch_as_unavailable() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        owner
+            .board
+            .publish_screen("abcd1234", "x".repeat(wire::MAX_SCREEN_FRAME + 1));
+        let body = browser.join().expect("browser");
+        assert!(
+            body.contains("event: unavailable\ndata: {\"reason\":\"too_large\"}\n\n"),
+            "{body}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_near_the_cap_reaches_the_page_though_its_line_is_far_longer() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_owner(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        wait_watched(&owner);
+        // Quotes: each is two bytes in the frame and four on the owner's line.
+        let quotes = "\\\"".repeat(wire::MAX_SCREEN_FRAME / 2 - 100);
+        let sent = format!(
+            r#"{{"rows":1,"cols":1,"cursor":{{"row":0,"col":0,"hidden":true}},"lines":[[["{quotes}",null,null,0]]]}}"#
+        );
+        assert!(sent.len() <= wire::MAX_SCREEN_FRAME);
+        owner.board.publish_screen("abcd1234", sent);
+        std::thread::sleep(Duration::from_millis(1500));
+        owner.board.set_own(HashSet::new());
+        let body = browser.join().expect("browser");
+        assert!(body.contains("event: screen\n"), "{:.400}", body);
+        assert!(body.contains("event: ended\n"));
     }
 
     #[cfg(unix)]

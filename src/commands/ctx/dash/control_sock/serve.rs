@@ -324,11 +324,15 @@ fn watch(serve: &Serve, connection: &mut Connection, short: &str) {
     }
     let end = serve.board.pump_screen(short, PING_EVERY, |pumped| {
         let msg = match pumped {
-            Pumped::Frame(frame) if frame.len() <= wire::MAX_SCREEN_FRAME => OwnerMsg::Screen {
+            // Ending is honest: skipping would leave a stale screen that looks live.
+            Pumped::Frame(frame) if frame.len() > wire::MAX_SCREEN_FRAME => {
+                let _ = connection.write_frame(&OwnerMsg::TooLarge);
+                return false;
+            }
+            Pumped::Frame(frame) => OwnerMsg::Screen {
                 frame: frame.to_string(),
             },
-            // An oversized frame is skipped; the ping still tells the host we are here.
-            Pumped::Frame(_) | Pumped::Ping => OwnerMsg::Ping,
+            Pumped::Ping => OwnerMsg::Ping,
         };
         connection.write_frame(&msg).is_ok()
     });
@@ -654,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_frame_is_skipped_not_sent() {
+    fn an_oversized_frame_is_not_sent_and_ends_the_watch() {
         let rig = rig(4_100_034, Relay::new("204 No Content"), checks(true));
         own(&rig, "abcd1234");
         let (mut c, reply) = watching(&rig, "abcd1234");
@@ -662,9 +666,8 @@ mod tests {
         wait_watched(&rig);
         rig.board
             .publish_screen("abcd1234", "x".repeat(wire::MAX_SCREEN_FRAME + 1));
-        assert_eq!(frame(&mut c), Some(OwnerMsg::Ping), "a ping stands in");
-        rig.board.publish_screen("abcd1234", "small".to_string());
-        assert_eq!(after_pings(&mut c), screen("small"));
+        assert_eq!(after_pings(&mut c), Some(OwnerMsg::TooLarge));
+        assert_eq!(frame(&mut c), None, "then closed");
     }
 
     #[test]
@@ -676,7 +679,18 @@ mod tests {
         wait_watched(&rig);
         let worst = "\"".repeat(wire::MAX_SCREEN_FRAME);
         rig.board.publish_screen("abcd1234", worst.clone());
-        assert_eq!(after_pings(&mut c), screen(&worst));
+        // Read as a host does: the line is past the default cap.
+        let message = loop {
+            let line = c
+                .read_line_max(wire::MAX_SCREEN_LINE)
+                .expect("read")
+                .expect("a line");
+            match serde_json::from_str(line.trim()).expect("json") {
+                OwnerMsg::Ping => {}
+                other => break Some(other),
+            }
+        };
+        assert_eq!(message, screen(&worst));
     }
 
     #[test]

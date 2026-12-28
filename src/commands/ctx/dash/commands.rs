@@ -24,7 +24,7 @@ use super::pane::InterruptError;
 use super::pane_rollover::{ErrorLog, push_error};
 use super::reap::insert_fixup;
 use super::seats::{DashSeat, SeatOp};
-use super::selection_clipboard::{Notice, push_notice};
+use super::selection_clipboard::{Notice, has_live_notice, push_notice};
 use super::spawn_policy::{SpawnRefusal, fulfill_spawn_request};
 use super::web::bridge::Bridge;
 use super::web::view::IntakeIn;
@@ -285,7 +285,10 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
 pub(super) fn note_remote_screens(board: &Bridge, notices: &mut Vec<Notice>) {
     for (short, pid) in board.take_opened() {
         let note = format!("web: screen of {short} opened by dashboard pid {pid}");
-        push_notice(notices, Instant::now(), note);
+        // Reopening must not push the notices of remote sends and approvals off the short list.
+        if !has_live_notice(notices, Instant::now(), &note) {
+            push_notice(notices, Instant::now(), note);
+        }
     }
 }
 
@@ -1394,6 +1397,28 @@ mod tests {
         for seat in &mut seats {
             let _ = seat.panes[0].finish_shutdown();
         }
+    }
+
+    #[test]
+    fn a_repeated_watch_does_not_repeat_a_live_notice() {
+        let board = Bridge::default();
+        let mut notices = Vec::new();
+        for (short, pid) in [("abcd1234", 7), ("abcd1234", 7), ("abcd1234", 8)] {
+            board.announce_watch(short, pid);
+            note_remote_screens(&board, &mut notices);
+        }
+        board.announce_watch("ffff9999", 7);
+        board.announce_watch("ffff9999", 7);
+        note_remote_screens(&board, &mut notices);
+        let texts: Vec<&str> = notices.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "web: screen of abcd1234 opened by dashboard pid 7",
+                "web: screen of abcd1234 opened by dashboard pid 8",
+                "web: screen of ffff9999 opened by dashboard pid 7",
+            ]
+        );
     }
 
     #[test]

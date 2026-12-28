@@ -10,9 +10,12 @@ use super::super::web::view::ApprovalIn;
 /// Longest line the owner reads from a peer (parity with the web server's control body cap).
 pub(in crate::commands::ctx::dash) const MAX_CLIENT_LINE: u64 = 16 * 1024;
 
-/// Largest screen frame an owner sends and a host accepts; even escaped it stays well under
-/// the line cap of `read_frame`.
-pub(in crate::commands::ctx::dash) const MAX_SCREEN_FRAME: usize = 256 * 1024;
+/// Largest screen frame an owner sends and a host accepts.
+pub(in crate::commands::ctx::dash) const MAX_SCREEN_FRAME: usize = 1024 * 1024;
+
+/// Longest line a host reads on a watch: escaping a frame as a JSON string at most doubles it,
+/// which is past the default cap of `read_frame`.
+pub(in crate::commands::ctx::dash) const MAX_SCREEN_LINE: u64 = 2 * MAX_SCREEN_FRAME as u64 + 1024;
 
 /// Protocol version carried in `hello`.
 pub(in crate::commands::ctx::dash) const VERSION: u32 = 1;
@@ -74,6 +77,8 @@ pub(in crate::commands::ctx::dash) enum OwnerMsg {
     },
     /// The watched pane is no longer served.
     Ended,
+    /// The watched pane's screen is over [`MAX_SCREEN_FRAME`]; the watch ends.
+    TooLarge,
     Reply {
         /// `done`, `accepted`, `pending` or `refused`.
         status: String,
@@ -279,6 +284,7 @@ mod tests {
                 frame: "{\"rows\":0}".to_string(),
             },
             OwnerMsg::Ended,
+            OwnerMsg::TooLarge,
         ] {
             let text = serde_json::to_string(&msg).expect("json");
             assert_eq!(serde_json::from_str::<OwnerMsg>(&text).expect("parse"), msg);

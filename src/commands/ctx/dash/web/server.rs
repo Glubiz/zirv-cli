@@ -681,31 +681,32 @@ fn stream_foreign_screen(stream: &mut TcpStream, shared: &Arc<Shared>, owner: u3
             .is_ok_and(|row| row.get("owner_pid").and_then(Value::as_u64) == Some(owner.into()))
     };
     let mut listed_at = Instant::now();
-    let end = loop {
+    let (end, data) = loop {
         let next = watching.next();
         if shared.bridge.is_stopped() {
-            break "stopped";
+            break ("stopped", "{}");
         }
         if !shared.links.is_trusted(owner) {
-            break "unavailable";
+            break ("unavailable", "{}");
         }
         if listed_at.elapsed() >= RELIST_EVERY {
             if !still_listed() {
-                break "ended";
+                break ("ended", "{}");
             }
             listed_at = Instant::now();
         }
         let sent = match next {
             Next::Frame(frame) => event(stream, "screen", &frame),
             Next::Ping => ping(stream),
-            Next::Ended => break "ended",
-            Next::Lost => break "unavailable",
+            Next::Ended => break ("ended", "{}"),
+            Next::TooLarge => break ("unavailable", r#"{"reason":"too_large"}"#),
+            Next::Lost => break ("unavailable", "{}"),
         };
         if sent.is_err() {
             return;
         }
     };
-    let _ = event(stream, end, "{}");
+    let _ = event(stream, end, data);
 }
 
 #[cfg(test)]
