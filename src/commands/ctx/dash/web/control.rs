@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::super::commands::{Refusal, RefusalKind, Reply, WebAnswer, WebCommand};
+use super::super::control_sock::wire::{self, Answer};
 use super::server::{Request, Shared, authorised, find_session, json_error, respond, valid_short};
 
 /// A control body is a few short fields; anything larger is refused before it is parsed.
@@ -32,7 +33,7 @@ pub(super) fn status_for(kind: RefusalKind) -> u16 {
     }
 }
 
-fn kind_name(kind: RefusalKind) -> &'static str {
+pub(in crate::commands::ctx::dash) fn kind_name(kind: RefusalKind) -> &'static str {
     match kind {
         RefusalKind::NotFound => "not_found",
         RefusalKind::ReadOnly => "read_only",
@@ -191,7 +192,7 @@ fn command(route: Route, body: &Value) -> Result<WebCommand, Refusal> {
     }
 }
 
-fn is_json(request: &Request) -> bool {
+pub(super) fn is_json(request: &Request) -> bool {
     request.header("content-type").is_some_and(|value| {
         value
             .split(';')
@@ -217,11 +218,13 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
     }
     // Like every per-session read: only a session the overview lists can be controlled, so a
     // seat or repo with the web UI off is a 404 here too.
-    if let Route::Session(short, _) = &route
-        && let Err((status, message)) = find_session(shared, short)
-    {
-        return json_error(stream, status, message);
-    }
+    let row = match &route {
+        Route::Session(short, _) => match find_session(shared, short) {
+            Ok(row) => Some(row),
+            Err((status, message)) => return json_error(stream, status, message),
+        },
+        _ => None,
+    };
     if !is_json(request) {
         return json_error(stream, 415, "send application/json");
     }
@@ -241,35 +244,65 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
         Ok(command) => command,
         Err(refusal) => return refuse(stream, &refusal),
     };
+    // A session another dashboard owns, whose owner granted this host class A: the owner types,
+    // interrupts or answers it. A link that looked granted and fails is a 503, never mail.
+    if let Some(owner) = row
+        .as_ref()
+        .and_then(|row| class_a_owner(shared, row, &command))
+        && let Some(op) = wire::op(&command)
+    {
+        let answer = shared.links.forward(owner, &op).unwrap_or_else(|message| {
+            Answer::Final(Err(Refusal {
+                kind: RefusalKind::Unavailable,
+                message,
+            }))
+        });
+        return finish(stream, answer);
+    }
     let outcome = match shared.control.submit(command) {
         Ok(outcome) => outcome,
         Err(refusal) => return refuse(stream, &refusal),
     };
-    match outcome.recv_timeout(REPLY_WAIT) {
-        Ok(Ok(Reply::Done(message))) => {
-            answer(
-                stream,
-                200,
-                &json!({ "status": "done", "message": message }),
-            );
-        }
-        Ok(Ok(Reply::Accepted(message))) => {
-            answer(
-                stream,
-                202,
-                &json!({ "status": "accepted", "message": message }),
-            );
-        }
-        Ok(Err(refusal)) => refuse(stream, &refusal),
+    let answer = match outcome.recv_timeout(REPLY_WAIT) {
+        Ok(outcome) => Answer::Final(outcome),
         // The command stays queued: it may still run, so the page must look again, not retry.
-        Err(RecvTimeoutError::Timeout) => answer(stream, 202, &json!({ "status": "pending" })),
-        Err(RecvTimeoutError::Disconnected) => refuse(
+        Err(RecvTimeoutError::Timeout) => Answer::Pending,
+        Err(RecvTimeoutError::Disconnected) => Answer::Final(Err(Refusal {
+            kind: RefusalKind::Unavailable,
+            message: "the dashboard stopped before answering".to_string(),
+        })),
+    };
+    finish(stream, answer);
+}
+
+/// The owner pid to forward `command` to: the row is another dashboard's session (not one of this
+/// host's own panes, not owned by this process) and that owner's feed is granted right now.
+fn class_a_owner(shared: &Shared, row: &Value, command: &WebCommand) -> Option<u32> {
+    let (WebCommand::Send { short, .. }
+    | WebCommand::Interrupt { short }
+    | WebCommand::Approve { short, .. }) = command
+    else {
+        return None;
+    };
+    let owner = u32::try_from(row.get("owner_pid")?.as_u64()?).ok()?;
+    (!shared.bridge.is_own(short) && owner != shared.links.me() && shared.links.is_trusted(owner))
+        .then_some(owner)
+}
+
+fn finish(stream: &mut TcpStream, result: Answer) {
+    match result {
+        Answer::Final(Ok(Reply::Done(message))) => answer(
             stream,
-            &Refusal {
-                kind: RefusalKind::Unavailable,
-                message: "the dashboard stopped before answering".to_string(),
-            },
+            200,
+            &json!({ "status": "done", "message": message }),
         ),
+        Answer::Final(Ok(Reply::Accepted(message))) => answer(
+            stream,
+            202,
+            &json!({ "status": "accepted", "message": message }),
+        ),
+        Answer::Final(Err(refusal)) => refuse(stream, &refusal),
+        Answer::Pending => answer(stream, 202, &json!({ "status": "pending" })),
     }
 }
 

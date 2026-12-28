@@ -1,0 +1,781 @@
+//! The hosting dashboard's side of class-A control of other dashboards' panes: the challenge store
+//! its keyless endpoint fills, and (below) the dialler that verifies an owner and forwards to it.
+//! See `control_sock` for the protocol and `README.md` ("Web UI") for the trust boundaries.
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use super::super::super::api::transport::{self, Connection, Endpoint, server_uid};
+use super::super::super::approvals;
+use super::super::control_sock::Checks;
+use super::super::control_sock::wire::{self, Answer, ClientMsg, OwnerMsg};
+use super::StateDir;
+use super::bridge::Bridge;
+use super::control::is_json;
+use super::server::{Request, Shared, Slot, json_error, respond, valid_short};
+use super::view::ApprovalIn;
+
+/// How long a stored challenge can still be taken.
+#[cfg(not(test))]
+const CHALLENGE_TTL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CHALLENGE_TTL: Duration = Duration::from_millis(300);
+
+/// Challenges held at once; the oldest is evicted past it.
+const MAX_CHALLENGES: usize = 32;
+
+/// The challenge body is two 32-character hex strings in a small object.
+const MAX_CHALLENGE_BODY: usize = 256;
+
+/// Nonces owners posted to this server, keyed by challenge id. Write-only from the network: the
+/// only reader is the dialling thread that holds the id, and nothing ever echoes a nonce.
+#[derive(Default)]
+pub(super) struct Challenges {
+    entries: Mutex<VecDeque<(String, String, Instant)>>,
+}
+
+impl Challenges {
+    pub(super) fn insert(&self, id: String, nonce: String) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        entries.retain(|(_, _, at)| now.duration_since(*at) < CHALLENGE_TTL);
+        while entries.len() >= MAX_CHALLENGES {
+            entries.pop_front();
+        }
+        entries.push_back((id, nonce, now));
+    }
+
+    /// The nonce stored for `id`, once: it is gone after this, and after the TTL.
+    pub(super) fn take(&self, id: &str) -> Option<String> {
+        let mut entries = self.entries.lock().ok()?;
+        let index = entries.iter().position(|(stored, _, _)| stored == id)?;
+        let (_, nonce, at) = entries.remove(index)?;
+        (at.elapsed() < CHALLENGE_TTL).then_some(nonce)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.lock().map_or(0, |entries| entries.len())
+    }
+}
+
+/// Dials at once, so the owner's challenge POST always finds a free HTTP connection slot.
+const MAX_DIALS: usize = 4;
+/// Owners with a feed at once.
+const MAX_FEEDS: usize = 16;
+const STEP_WAIT: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(20);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A forwarded command may wait for the owner's loop (3 s) before it answers `pending`.
+const REPLY_WAIT: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const FEED_DEADLINE: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const FEED_DEADLINE: Duration = Duration::from_secs(1);
+/// After an owner refused us, or after its socket failed.
+#[cfg(not(test))]
+const REFUSED_BACKOFF: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REFUSED_BACKOFF: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
+const FAILED_BACKOFF: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const FAILED_BACKOFF: Duration = Duration::from_secs(5);
+/// Held approvals taken from one owner (the hub's own cap is 32).
+const MAX_ITEMS: usize = 32;
+/// A held request's text is already capped to a few hundred columns; far past that is not ours.
+const MAX_ITEM_BYTES: usize = 8 * 1024;
+
+pub(super) struct DialError {
+    reason: String,
+    /// The owner (or its check) said no, as opposed to the socket failing.
+    refused: bool,
+}
+
+impl DialError {
+    fn refused(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            refused: true,
+        }
+    }
+
+    fn failed(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            refused: false,
+        }
+    }
+}
+
+enum Link {
+    /// A feed runs (generation `epoch`); `trusted` once the owner granted it.
+    Live {
+        epoch: u64,
+        trusted: bool,
+        approvals: Vec<ApprovalIn>,
+    },
+    Backoff(Instant),
+}
+
+/// The other dashboards this host dials: one approvals feed per owner pid.
+pub(super) struct Links {
+    state: StateDir,
+    challenges: Arc<Challenges>,
+    bridge: Arc<Bridge>,
+    checks: Checks,
+    /// This dashboard's own pid: never dialled, whatever the registry says.
+    me: u32,
+    links: Mutex<HashMap<u32, Link>>,
+    next_epoch: AtomicU64,
+    dials: AtomicUsize,
+    feeds: AtomicUsize,
+}
+
+impl Links {
+    pub(super) fn new(
+        state: StateDir,
+        challenges: Arc<Challenges>,
+        bridge: Arc<Bridge>,
+        checks: Checks,
+        me: u32,
+    ) -> Self {
+        Self {
+            state,
+            challenges,
+            bridge,
+            checks,
+            me,
+            links: Mutex::new(HashMap::new()),
+            next_epoch: AtomicU64::new(1),
+            dials: AtomicUsize::new(0),
+            feeds: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn me(&self) -> u32 {
+        self.me
+    }
+
+    /// Whether `owner`'s feed is granted right now.
+    pub(super) fn is_trusted(&self, owner: u32) -> bool {
+        self.links
+            .lock()
+            .is_ok_and(|links| matches!(links.get(&owner), Some(Link::Live { trusted: true, .. })))
+    }
+
+    /// Keeps a feed for each of `owners` (the owners of the sessions the page shows) and drops
+    /// the rest. A feed starts only for a pid other than this host's with a control socket file,
+    /// and not while a backoff is running. Never blocks: dialling happens on its own thread.
+    pub(super) fn sync(self: &Arc<Self>, owners: &HashSet<u32>) {
+        if !cfg!(unix) || self.bridge.is_stopped() {
+            return;
+        }
+        let Ok(mut links) = self.links.lock() else {
+            return;
+        };
+        links.retain(|owner, _| owners.contains(owner));
+        for &owner in owners {
+            let free = match links.get(&owner) {
+                None => true,
+                Some(Link::Backoff(until)) => Instant::now() >= *until,
+                Some(Link::Live { .. }) => false,
+            };
+            if !free || owner == self.me || owner == 0 || links.len() >= MAX_FEEDS {
+                continue;
+            }
+            if !Endpoint::for_control(&self.state, owner).path().exists() {
+                continue;
+            }
+            let epoch = self.next_epoch.fetch_add(1, Ordering::SeqCst);
+            links.insert(
+                owner,
+                Link::Live {
+                    epoch,
+                    trusted: false,
+                    approvals: Vec::new(),
+                },
+            );
+            self.feeds.fetch_add(1, Ordering::SeqCst);
+            let this = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("zirv-web-feed".to_string())
+                .spawn(move || {
+                    this.feed(owner, epoch);
+                    this.feeds.fetch_sub(1, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                self.feeds.fetch_sub(1, Ordering::SeqCst);
+                links.remove(&owner);
+            }
+        }
+    }
+
+    /// Runs `change` on the entry of this feed generation; false when the entry is gone or
+    /// belongs to a newer feed, which ends the thread.
+    fn update(&self, owner: u32, epoch: u64, change: impl FnOnce(&mut Link)) -> bool {
+        let Ok(mut links) = self.links.lock() else {
+            return false;
+        };
+        match links.get_mut(&owner) {
+            Some(link) if matches!(&*link, Link::Live { epoch: g, .. } if *g == epoch) => {
+                change(link);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn feed(&self, owner: u32, epoch: u64) {
+        let backoff = match self.dial(owner, &ClientMsg::Feed) {
+            Err(error) if error.refused => REFUSED_BACKOFF,
+            Err(_) => FAILED_BACKOFF,
+            Ok(mut connection) => {
+                let granted = self.update(owner, epoch, |link| {
+                    if let Link::Live { trusted, .. } = link {
+                        *trusted = true;
+                    }
+                });
+                self.bridge.poke();
+                if granted {
+                    self.read_feed(&mut connection, owner, epoch);
+                }
+                FAILED_BACKOFF
+            }
+        };
+        self.update(owner, epoch, |link| {
+            *link = Link::Backoff(Instant::now() + backoff)
+        });
+        self.bridge.poke();
+    }
+
+    fn read_feed(&self, connection: &mut Connection, owner: u32, epoch: u64) {
+        while !self.bridge.is_stopped() {
+            connection.set_read_deadline(Some(FEED_DEADLINE));
+            let alive = match connection.read_frame::<OwnerMsg>() {
+                Ok(Some(OwnerMsg::Approvals { items })) => {
+                    let kept = self.update(owner, epoch, |link| {
+                        if let Link::Live { approvals, .. } = link {
+                            *approvals = items;
+                        }
+                    });
+                    self.bridge.poke();
+                    kept
+                }
+                Ok(Some(OwnerMsg::Ping)) => self.update(owner, epoch, |_| {}),
+                _ => false,
+            };
+            if !alive {
+                return;
+            }
+        }
+    }
+
+    /// `owner`'s held approvals that are safe to show for `shorts`, the sessions the overview
+    /// lists for that owner. An item for any other session, or one whose text a re-clean would
+    /// change (control or invisible characters), is dropped: the owner is verified, not obeyed.
+    pub(super) fn approvals_for(&self, owner: u32, shorts: &HashSet<&str>) -> Vec<ApprovalIn> {
+        let Ok(links) = self.links.lock() else {
+            return Vec::new();
+        };
+        let Some(Link::Live {
+            trusted: true,
+            approvals,
+            ..
+        }) = links.get(&owner)
+        else {
+            return Vec::new();
+        };
+        approvals
+            .iter()
+            .filter(|item| shorts.contains(item.short.as_str()) && item_is_clean(item))
+            .take(MAX_ITEMS)
+            .cloned()
+            .collect()
+    }
+
+    /// Connects to `owner`'s control socket, verifies the OWNER before writing a byte (the state
+    /// dir is writable by agents, so anything can squat the name), completes the challenge and
+    /// sends `op`. `Ok` is a granted connection with `op` written.
+    pub(super) fn dial(&self, owner: u32, op: &ClientMsg) -> Result<Connection, DialError> {
+        if !cfg!(unix) {
+            return Err(DialError::failed("not available on this platform"));
+        }
+        let _slot = Slot::take(&self.dials, MAX_DIALS).ok_or_else(|| DialError::failed("busy"))?;
+        let mut connection = transport::connect(&Endpoint::for_control(&self.state, owner))
+            .map_err(DialError::failed)?;
+        let peer = connection.peer();
+        if peer.pid != Some(owner) || peer.uid.is_none() || peer.uid != server_uid() {
+            return Err(DialError::refused("the socket is not served by its owner"));
+        }
+        if (self.checks.is_zirv)(owner) != Some(true) {
+            return Err(DialError::refused("the owner is not zirv"));
+        }
+        if !(self.checks.ancestry)(owner, &HashSet::new()) {
+            return Err(DialError::refused("the owner runs under an agent"));
+        }
+        let start0 = (self.checks.start)(owner)
+            .ok_or_else(|| DialError::refused("the owner process is unreadable"))?;
+        connection.set_write_timeout(Some(WRITE_TIMEOUT));
+        let io = DialError::failed;
+        connection.set_read_deadline(Some(STEP_WAIT));
+        connection
+            .write_frame(&ClientMsg::Hello { v: wire::VERSION })
+            .map_err(io)?;
+        let Some(OwnerMsg::Challenge { id }) = connection.read_frame().map_err(io)? else {
+            return Err(DialError::refused("no challenge"));
+        };
+        let deadline = Instant::now() + STEP_WAIT;
+        let nonce = loop {
+            if let Some(nonce) = self.challenges.take(&id) {
+                break nonce;
+            }
+            if Instant::now() >= deadline {
+                return Err(DialError::failed("the challenge never arrived"));
+            }
+            std::thread::sleep(POLL);
+        };
+        connection
+            .write_frame(&ClientMsg::Echo { nonce })
+            .map_err(io)?;
+        connection.set_read_deadline(Some(STEP_WAIT));
+        match connection.read_frame().map_err(io)? {
+            Some(OwnerMsg::Granted) => {}
+            Some(OwnerMsg::Refused { reason }) => return Err(DialError::refused(&reason)),
+            _ => return Err(DialError::refused("no grant")),
+        }
+        if (self.checks.start)(owner) != Some(start0) {
+            return Err(DialError::refused("the owner process changed"));
+        }
+        connection.write_frame(op).map_err(io)?;
+        Ok(connection)
+    }
+
+    /// One send, interrupt or approve to `owner`'s dashboard and its one reply. `Err` is why the
+    /// owner could not be reached (never a silent fall back to mail).
+    pub(super) fn forward(&self, owner: u32, op: &ClientMsg) -> Result<Answer, String> {
+        let mut connection = self.dial(owner, op).map_err(|error| error.reason)?;
+        connection.set_read_deadline(Some(REPLY_WAIT));
+        match connection.read_frame::<OwnerMsg>() {
+            Ok(Some(reply)) => wire::outcome(reply).ok_or_else(|| "unexpected reply".to_string()),
+            _ => Err("the owner did not answer".to_string()),
+        }
+    }
+}
+
+/// An item a verified owner sent still has to look like one `approvals::clean` produced.
+fn item_is_clean(item: &ApprovalIn) -> bool {
+    let tidy =
+        |text: &str| text.len() <= MAX_ITEM_BYTES && approvals::clean(text, usize::MAX) == text;
+    valid_short(&item.short)
+        && item.digest.len() <= 64
+        && item.digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && tidy(&item.tool)
+        && tidy(&item.preview)
+        && tidy(&item.command)
+        && item.cwd.as_deref().is_none_or(tidy)
+        && item.reason.as_deref().is_none_or(tidy)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChallengeBody {
+    id: String,
+    nonce: String,
+}
+
+fn is_token(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `POST /api/control/challenge`: an owner dashboard proves it can reach this server's port by
+/// leaving a nonce here. No key, so it must be unreachable from a browser: any `Origin` header
+/// (which every browser-made POST carries) is refused. Never answers with the nonce.
+pub(super) fn challenge(stream: &mut TcpStream, shared: &Shared, request: &Request) {
+    if request.header("origin").is_some() {
+        return json_error(stream, 403, "not for browsers");
+    }
+    if !is_json(request) {
+        return json_error(stream, 415, "send application/json");
+    }
+    let parsed = (request.body.len() <= MAX_CHALLENGE_BODY)
+        .then(|| serde_json::from_slice::<ChallengeBody>(&request.body).ok())
+        .flatten()
+        .filter(|body| is_token(&body.id) && is_token(&body.nonce));
+    let Some(body) = parsed else {
+        return json_error(stream, 400, "expected {id, nonce}");
+    };
+    shared.challenges.insert(body.id, body.nonce);
+    let _ = respond(stream, 204, "application/json", b"", &[]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::commands::{self, CommandReceiver, Reply, WebCommand};
+    use super::super::super::control_sock::serve::ControlServer;
+    use super::super::server::tests::{Fixture, KEY, exchange, fixture, fixture_with};
+    use super::*;
+
+    fn checks(ancestry: bool) -> Checks {
+        Checks {
+            ancestry: Arc::new(move |_, _| ancestry),
+            is_zirv: Arc::new(|_| Some(true)),
+            start: Arc::new(|_| Some(1)),
+        }
+    }
+
+    /// This process stands in for the owner dashboard (the in-process socket reports its pid).
+    struct Owner {
+        rx: CommandReceiver,
+        _server: ControlServer,
+    }
+
+    /// Declared after the fixture in a test, so it drops first: its socket lives in the fixture's dir.
+    fn owner(fx: &Fixture, checks: Checks) -> Owner {
+        let (sender, rx) = commands::channel();
+        let server = ControlServer::start(
+            &fx.shared.state,
+            std::process::id(),
+            fx.port,
+            sender,
+            Arc::new(Bridge::default()),
+            checks,
+        )
+        .expect("owner starts");
+        Owner {
+            rx,
+            _server: server,
+        }
+    }
+
+    const FOREIGN_HOST: u32 = 4_200_000;
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn list_foreign(fx: &Fixture) {
+        fx.shared.bridge.set_overview(format!(
+            r#"{{"seats":[],"foreign":[{{"short":"abcd1234","owner_pid":{}}}]}}"#,
+            std::process::id()
+        ));
+    }
+
+    /// A browser's `POST /api/session/abcd1234/send`, on its own thread.
+    fn browser_send(port: u16) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let body = r#"{"text":"hi"}"#;
+            exchange(
+                port,
+                format!(
+                    "POST /api/session/abcd1234/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {KEY}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+        })
+    }
+
+    fn answer_one(rx: &CommandReceiver) -> Option<WebCommand> {
+        let mut seen = None;
+        wait_until("a queued command", || {
+            rx.answer_next(|command| {
+                seen = Some(command.clone());
+                Ok(Reply::Done("done".to_string()))
+            })
+        });
+        seen
+    }
+
+    #[test]
+    fn the_host_refuses_an_owner_socket_served_by_another_pid() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let squatted = 4_200_001;
+        let listener =
+            transport::Listener::bind(&Endpoint::for_control(&fx.shared.state, squatted))
+                .expect("bind");
+        let reader = std::thread::spawn(move || {
+            let mut connection = listener.accept().expect("accept");
+            connection.set_read_deadline(Some(Duration::from_secs(3)));
+            (connection.read_line().ok().flatten(), listener)
+        });
+        let error = fx
+            .shared
+            .links
+            .dial(squatted, &ClientMsg::Feed)
+            .expect_err("the dial is refused");
+        assert!(error.refused);
+        let (line, _listener) = reader.join().expect("reader");
+        assert_eq!(line, None, "not a byte was written to the squatter");
+    }
+
+    #[test]
+    fn end_to_end_a_trusted_host_types_into_an_owner_pane() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = owner(&fx, checks(true));
+        let me = std::process::id();
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the owner's grant", || fx.shared.links.is_trusted(me));
+        list_foreign(&fx);
+        let browser = browser_send(fx.port);
+        let seen = answer_one(&owner.rx);
+        assert_eq!(
+            seen,
+            Some(WebCommand::Send {
+                short: "abcd1234".to_string(),
+                text: "hi".to_string()
+            })
+        );
+        let response = browser.join().expect("browser");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            fx.control_rx.pending(),
+            None,
+            "the host's own loop saw nothing"
+        );
+    }
+
+    #[test]
+    fn a_message_from_a_non_a_peer_is_mail_not_typed_host_half() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        // The owner refuses this host (its ancestry check fails), so the link backs off.
+        let owner = owner(&fx, checks(false));
+        let me = std::process::id();
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the feed to end", || {
+            fx.shared.links.feeds.load(Ordering::SeqCst) == 0
+        });
+        assert!(!fx.shared.links.is_trusted(me));
+        list_foreign(&fx);
+        let browser = browser_send(fx.port);
+        // PR3's path: the host's own loop gets it (it mails a foreign session), nothing is dialled.
+        let seen = answer_one(&fx.control_rx);
+        assert!(matches!(seen, Some(WebCommand::Send { .. })));
+        assert!(browser.join().expect("browser").starts_with("HTTP/1.1 200"));
+        assert_eq!(owner.rx.pending(), None, "the owner was not typed into");
+    }
+
+    fn item(short: &str, command: &str) -> ApprovalIn {
+        ApprovalIn {
+            conn: 1,
+            short: short.to_string(),
+            tool: "Bash".to_string(),
+            preview: "ls".to_string(),
+            released: false,
+            command: command.to_string(),
+            cwd: None,
+            reason: None,
+            outside_sandbox: false,
+            digest: "abc123".to_string(),
+            complete: true,
+        }
+    }
+
+    fn links_for_test() -> (Links, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let links = Links::new(
+            StateDir::from_root(dir.path().to_path_buf()),
+            Arc::new(Challenges::default()),
+            Arc::new(Bridge::default()),
+            checks(true),
+            FOREIGN_HOST,
+        );
+        (links, dir)
+    }
+
+    #[test]
+    fn foreign_approvals_are_listed_only_for_that_owners_sessions_and_only_when_clean() {
+        let (links, _dir) = links_for_test();
+        let held = vec![
+            item("abcd1234", "ls"),
+            item("zzzz9999", "ls"),
+            item("abcd1234", "ls\u{1b}[31m"),
+            item("abcd1234", "ls\u{202e}"),
+            item("abcd1234", "two\nlines"),
+        ];
+        let put = |trusted| {
+            links.links.lock().expect("lock").insert(
+                7,
+                Link::Live {
+                    epoch: 1,
+                    trusted,
+                    approvals: held.clone(),
+                },
+            );
+        };
+        let listed: HashSet<&str> = ["abcd1234"].into_iter().collect();
+        put(true);
+        assert_eq!(
+            links.approvals_for(7, &listed),
+            vec![item("abcd1234", "ls")]
+        );
+        assert!(
+            links.approvals_for(8, &listed).is_empty(),
+            "another owner's"
+        );
+        put(false);
+        assert!(links.approvals_for(7, &listed).is_empty(), "not granted");
+    }
+
+    #[test]
+    fn feeds_stop_with_the_host_and_back_off_after_a_refusal() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let refusing = owner(&fx, checks(false));
+        let me = std::process::id();
+        let owners: HashSet<u32> = [me].into_iter().collect();
+        fx.shared.links.sync(&owners);
+        wait_until("the refused feed to end", || {
+            fx.shared.links.feeds.load(Ordering::SeqCst) == 0
+        });
+        fx.shared.links.sync(&owners);
+        assert_eq!(
+            fx.shared.links.feeds.load(Ordering::SeqCst),
+            0,
+            "no redial during the backoff"
+        );
+        assert!(!fx.shared.links.is_trusted(me));
+        drop(refusing);
+
+        // A granted feed ends when the host stops.
+        let fx2 = fixture_with(checks(true), FOREIGN_HOST);
+        let _granting = owner(&fx2, checks(true));
+        fx2.shared.links.sync(&owners);
+        wait_until("the grant", || fx2.shared.links.is_trusted(me));
+        fx2.shared.bridge.stop();
+        wait_until("the feed to stop", || {
+            fx2.shared.links.feeds.load(Ordering::SeqCst) == 0
+        });
+    }
+
+    #[test]
+    fn dials_are_capped_so_challenges_always_find_a_connection_slot() {
+        let (links, _dir) = links_for_test();
+        let held: Vec<_> = (0..MAX_DIALS)
+            .map(|_| Slot::take(&links.dials, MAX_DIALS).expect("slot"))
+            .collect();
+        let error = links
+            .dial(5, &ClientMsg::Feed)
+            .expect_err("a fifth dial is refused");
+        assert_eq!(error.reason, "busy");
+        drop(held);
+    }
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const NONCE: &str = "fedcba9876543210fedcba9876543210";
+
+    fn post(port: u16, headers: &str, body: &str) -> String {
+        exchange(
+            port,
+            format!(
+                "POST /api/control/challenge HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+    }
+
+    fn status(response: &str) -> u16 {
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn body() -> String {
+        format!(r#"{{"id":"{ID}","nonce":"{NONCE}"}}"#)
+    }
+
+    const JSON: &str = "Content-Type: application/json\r\n";
+
+    #[test]
+    fn the_challenge_endpoint_takes_no_key_but_refuses_any_origin() {
+        let fx = fixture();
+        let port = fx.port;
+        for origin in [
+            format!("Origin: http://127.0.0.1:{port}\r\n"),
+            "Origin: null\r\n".to_string(),
+            "Origin: https://evil.example\r\n".to_string(),
+            "Origin: \r\n".to_string(),
+        ] {
+            let response = post(port, &format!("{origin}{JSON}"), &body());
+            assert_eq!(status(&response), 403, "{origin:?}");
+        }
+        assert_eq!(fx.shared.challenges.len(), 0, "nothing was stored");
+        // No key and no Origin: stored.
+        assert_eq!(status(&post(port, JSON, &body())), 204);
+        assert_eq!(fx.shared.challenges.len(), 1);
+        // Wrong type, wrong shape, too big, wrong Host.
+        assert_eq!(status(&post(port, "", &body())), 415);
+        for bad in [
+            "{}".to_string(),
+            r#"{"id":"x","nonce":"y"}"#.to_string(),
+            format!(r#"{{"id":"{ID}","nonce":"{NONCE}","extra":1}}"#),
+            format!(r#"{{"id":"{}","nonce":"{NONCE}"}}"#, ID.to_uppercase()),
+            format!(r#"{{"id":"{ID}","nonce":"{NONCE}"}}{}"#, " ".repeat(300)),
+        ] {
+            assert_eq!(status(&post(port, JSON, &bad)), 400, "{bad:.60}");
+        }
+        let wrong_host = exchange(
+            port,
+            format!(
+                "POST /api/control/challenge HTTP/1.1\r\nHost: evil.example\r\n{JSON}Content-Length: {}\r\n\r\n{}",
+                body().len(),
+                body()
+            )
+            .as_bytes(),
+        );
+        assert_eq!(status(&wrong_host), 403);
+        // Every other POST still needs our Origin.
+        let other = exchange(
+            port,
+            format!(
+                "POST /api/session/abcd1234/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{JSON}Content-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(status(&other), 403);
+    }
+
+    #[test]
+    fn a_challenge_is_stored_once_expires_and_is_never_echoed() {
+        let fx = fixture();
+        let response = post(fx.port, JSON, &body());
+        assert_eq!(status(&response), 204);
+        assert!(
+            !response.contains(NONCE),
+            "the nonce is never echoed: {response}"
+        );
+        assert!(response.ends_with("\r\n\r\n"), "an empty body");
+        assert_eq!(fx.shared.challenges.take(ID).as_deref(), Some(NONCE));
+        assert_eq!(fx.shared.challenges.take(ID), None, "taken once");
+        post(fx.port, JSON, &body());
+        std::thread::sleep(CHALLENGE_TTL + Duration::from_millis(100));
+        assert_eq!(fx.shared.challenges.take(ID), None, "expired");
+    }
+
+    #[test]
+    fn the_challenge_store_is_bounded() {
+        let store = Challenges::default();
+        for n in 0..(MAX_CHALLENGES + 10) {
+            store.insert(format!("{n:032x}"), NONCE.to_string());
+        }
+        assert_eq!(store.len(), MAX_CHALLENGES);
+        assert_eq!(store.take(&format!("{:032x}", 0)), None, "the oldest went");
+        assert!(
+            store
+                .take(&format!("{:032x}", MAX_CHALLENGES + 9))
+                .is_some()
+        );
+    }
+}

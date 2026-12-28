@@ -668,8 +668,9 @@ on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap
 and headless sessions from the registry) with state, workflow progress, the
 current activity, the owner and the chat transcript (Claude and Codex, redacted,
 tool calls summarised). Panes of the hosting dashboard also get a live screen;
-foreign sessions never do. The page can also **control** the hosting dashboard's
-own sessions (see Control below); it never grants more than the keyboard does.
+foreign sessions never do (yet). The page can also **control** the hosting dashboard's
+own sessions, and another dashboard's once that dashboard grants it (see Control and
+Other dashboards below); it never grants more than the keyboard does.
 
 - **Lifecycle.** The server starts with the first live pane and stops, releasing
   the port, with the last (or when the dashboard exits). The port is the lock: a
@@ -742,12 +743,39 @@ own sessions (see Control below); it never grants more than the keyboard does.
   for the dashboard (more is a 503) and none is held while no seat is open. Sessions
   outside the hosting dashboard get mail (sent from the repo directory in the target's
   registry record when it exists, else the active seat's) and stop only; interrupt and
-  approve are refused as read-only. A foreign stop runs off the dashboard loop (it can
+  approve are refused as read-only, unless that session's own dashboard granted this
+  host class A (next bullet). A foreign stop runs off the dashboard loop (it can
   wait seconds for the process to die, so the page may see 202 first) and only signals a
   pid that is a zirv process or whose start time matches the record, else 409 "not a
   zirv session"; that check is a stale or recycled-pid guard, not authentication (an agent
   can forge a record carrying a real start time): the key and the operator's click remain
   the boundary.
+- **Other dashboards (class A).** Each dashboard with `dash.web` on (unix, passing its own
+  self-check) serves `<state>/s/c<pid>.sock` (0600, in the 0700 state dir) and grants the
+  hosting dashboard typed send, interrupt, allow once and deny for its own web-on panes,
+  and shows its held approvals in the page. Stop and mail are unchanged and never go over
+  this socket. The owner grants only if all of these hold: the peer has the same uid; the
+  peer serves THIS dashboard's web port (the owner POSTs a random nonce to its own
+  configured port, literal `127.0.0.1`, no `Origin`, to the keyless
+  `POST /api/control/challenge`, which answers 204, never echoes, and refuses any request
+  carrying an `Origin` so no page can reach it; the peer must echo the nonce within 2
+  s); the peer's process ancestry has no agent edge and no pid the registry lists as a
+  supervised child (a registry record can only refuse here, never grant); the peer is a
+  zirv executable (by name); and its pid and start stamp are the same before and after.
+  The host verifies the OWNER the same way before it writes a byte (the socket's peer pid
+  is the registry's `owner_pid`, a zirv executable, clean ancestry), because agents can
+  write the state dir and squat a socket name. A command from another dashboard is
+  confined to this dashboard's own web-on panes: a foreign short or a `web = false` seat
+  is a 404 and never reaches mail or stop. One op per connection (`send`, `interrupt`,
+  `approve` with `allow_once` or `deny` and the digest; `feed` is the long-lived approvals
+  stream), lines capped at 16 KiB, at most 16 connections and 4 handshakes at a time; the
+  host dials at most 4 at once. An owner that refuses or cannot be reached leaves its
+  sessions on mail and stop (503 for a link that looked granted and failed, never a
+  silent mail). Approvals from an owner are shown only for that owner's listed sessions
+  and only if their text survives a re-clean unchanged. Windows has no control socket
+  yet: mail and stop only. Residuals: a double-forked or reparented agent passes the
+  ancestry check, the exe check is by name, and an agent can deny class A by forging a
+  registry record but never gain it.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does
@@ -6007,7 +6035,9 @@ keep only your own.
 | `ZIRV_CTX_OBFUSCATE_PROMPT` | operator environment | selects flag or block for typed prompts that hooks cannot rewrite |
 | `ZIRV_CTX_OBFUSCATE_EMAIL_DOMAIN` | operator environment | selects whether an email placeholder retains its domain; a repository may only narrow to `mask` |
 | `prompt.intake_discipline` | operator home or environment; repository may narrow | a repository may only turn the first-prompt discipline note off, never back on for an operator who disabled it |
-| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only |
+| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only, plus send, interrupt, allow once and deny when their dashboard grants class A (below) |
+| Dashboard control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once and deny for the owner's own web-on panes only; never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
+| Web UI challenge (`POST /api/control/challenge`) | any local process without an `Origin` header; no key | stores a one-shot 32-hex nonce for 5 s (at most 32); never echoes it; any `Origin` is a 403 |
 | Approvals inbox "always allow" (`^A Y`) | operator, by key on a request the dashboard drew in full | applies only a `permission_suggestions` entry Claude itself sent for that call (an allow-rule addition); a repository, a hook payload field, mail, the CLI and MCP have no way to choose or trigger it, and a request carrying no suggestion refuses it |
 | `[jev]` token-savings gates | operator home or environment only | off by default; each site also needs the named nonempty TypeSafe credential, or a live relay to the supervisor that holds it (scrubbed `exec` and dashboard Worker sessions; the relay forwards only the binary's own compiled questions), before reading cached advice or writing Jev records; repository/model-authored material may only remove optional context or prevent a permitted launch, never grant or waive a required check |
 | Native `/settings` writes | operator, by keyboard in the pane | the same validation and atomic write as `zirv ctx config`; session scope is an in-memory, journaled override of live-reload keys only and never touches a file; project scope refuses every `REPO_FORBIDDEN` key and any value that would not narrow before writing, credential-like keys are never rendered, journaled or accepted |

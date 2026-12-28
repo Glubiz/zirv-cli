@@ -15,7 +15,7 @@ use super::view::OverviewInput;
 use super::{StateDir, endpoint_path};
 
 /// The port a configured `0` falls back to: a random port could never be found by a browser.
-pub(super) const DEFAULT_PORT: u16 = 7676;
+pub(in crate::commands::ctx::dash) const DEFAULT_PORT: u16 = 7676;
 /// How long the `^A U` key overlay stays open without a key press.
 pub(in crate::commands::ctx::dash) const KEY_OVERLAY_TTL: Duration = Duration::from_secs(10);
 
@@ -185,7 +185,11 @@ impl WebHost {
         ));
         let server = Server::start(listeners, Arc::clone(&shared))
             .map_err(|e| format!("cannot start the server: {e}"))?;
-        super::glue::spawn_builder(Arc::clone(&shared.bridge), self.state.clone());
+        super::glue::spawn_builder(
+            Arc::clone(&shared.bridge),
+            self.state.clone(),
+            Arc::clone(&shared.links),
+        );
         self.write_endpoint();
         self.mode = Mode::Hosting { server, shared };
         Ok(())

@@ -24,6 +24,7 @@ pub(crate) mod web;
 
 mod approvals_view;
 mod commands;
+mod control_sock;
 mod delivery;
 mod facts_cache;
 mod input;
@@ -344,6 +345,35 @@ fn run_dashboard_inner(
     };
     let mut facts_cache = FactsCache::new(Instant::now());
     // The local web UI: hosted while a pane lives, dropped (port released) with the dashboard.
+    // This dashboard's own control socket (class A for the hosting dashboard), with its own board
+    // for the approvals feed. Never served by a tainted dashboard, and never fatal.
+    let control_board = Arc::new(web::bridge::Bridge::default());
+    let control_server =
+        if launch_cfg.dash.web && cfg!(unix) && super::proc_tree::passes_self_check() {
+            let port = match launch_cfg.dash.web_port {
+                0 => web::host::DEFAULT_PORT,
+                port => port,
+            };
+            match control_sock::serve::ControlServer::start(
+                state,
+                std::process::id(),
+                port,
+                control_tx.clone(),
+                Arc::clone(&control_board),
+                control_sock::Checks::live(),
+            ) {
+                Ok(server) => Some(server),
+                Err(e) => {
+                    push_error(&mut errors, format!("control socket: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let mut last_control_publish = Instant::now()
+        .checked_sub(WEB_PUBLISH_EVERY)
+        .unwrap_or_else(Instant::now);
     let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone(), control_tx);
     let mut last_web_publish = Instant::now()
         .checked_sub(WEB_PUBLISH_EVERY)
@@ -1025,6 +1055,27 @@ fn run_dashboard_inner(
                 .flat_map(|seat| seat.panes.iter().filter_map(Pane::work_group_id))
                 .collect();
             facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
+        }
+        if let Some(server) = &control_server {
+            if facts_refreshed {
+                // Registry pids that are a supervised child may only make a peer's ancestry fail.
+                server.set_agent_pids(
+                    facts_cache
+                        .registry
+                        .iter()
+                        .filter(|(record, liveness)| {
+                            *liveness == sessions::Liveness::Live
+                                && record.owner_pid != Some(record.pid)
+                        })
+                        .map(|(record, _)| record.pid)
+                        .collect(),
+                );
+            }
+            if due(last_control_publish, facts_now, WEB_PUBLISH_EVERY) {
+                last_control_publish = facts_now;
+                control_board
+                    .set_overview(web::glue::approvals_json(&seats, approvals_hub.as_ref()));
+            }
         }
         if web.is_hosting() && due(last_web_publish, facts_now, WEB_PUBLISH_EVERY) {
             last_web_publish = facts_now;

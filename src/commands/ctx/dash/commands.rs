@@ -143,6 +143,9 @@ pub(super) type Outcome = Result<Reply, Refusal>;
 pub(super) struct Envelope {
     command: WebCommand,
     reply: mpsc::Sender<Outcome>,
+    /// Came over the control socket from another dashboard: confined to this dashboard's own
+    /// web-on panes (see `drain`).
+    remote: bool,
 }
 
 /// The web server's end: cheap to clone, one per connection if it likes.
@@ -152,9 +155,29 @@ pub(super) struct CommandSender(mpsc::SyncSender<Envelope>);
 impl CommandSender {
     /// Queue a command; the receiver yields its outcome once the dashboard has run it.
     pub(super) fn submit(&self, command: WebCommand) -> Result<mpsc::Receiver<Outcome>, Refusal> {
+        self.enqueue(command, false)
+    }
+
+    /// [`Self::submit`] for a command from another dashboard's control socket.
+    pub(super) fn submit_remote(
+        &self,
+        command: WebCommand,
+    ) -> Result<mpsc::Receiver<Outcome>, Refusal> {
+        self.enqueue(command, true)
+    }
+
+    fn enqueue(
+        &self,
+        command: WebCommand,
+        remote: bool,
+    ) -> Result<mpsc::Receiver<Outcome>, Refusal> {
         let (reply, outcome) = mpsc::channel();
         self.0
-            .try_send(Envelope { command, reply })
+            .try_send(Envelope {
+                command,
+                reply,
+                remote,
+            })
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => Refusal::new(
                     RefusalKind::Unavailable,
@@ -216,9 +239,21 @@ pub(super) struct Control<'c, 'a> {
 /// Run what the browser queued since the last tick, answering each command on its reply channel.
 pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
     for _ in 0..MAX_PER_TICK {
-        let Ok(Envelope { command, reply }) = rx.0.try_recv() else {
+        let Ok(Envelope {
+            command,
+            reply,
+            remote,
+        }) = rx.0.try_recv()
+        else {
             return;
         };
+        if remote && !remote_may_touch(&command, cx) {
+            let _ = reply.send(Err(Refusal::new(
+                RefusalKind::NotFound,
+                "no such session on this dashboard",
+            )));
+            continue;
+        }
         // A foreign stop can wait seconds for the process to die: it runs off the loop thread
         // and answers on its own; every other command is quick and runs here.
         if let WebCommand::Stop { short } = &command
@@ -232,6 +267,21 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
     }
 }
 
+/// Whether a command from another dashboard may run here: only typing, interrupting or answering
+/// for a pane this dashboard hosts in a seat with the web UI on. Anything else (a foreign short,
+/// a web-off seat, any other command) is refused before it can reach the mail or kill paths.
+fn remote_may_touch(command: &WebCommand, cx: &Control<'_, '_>) -> bool {
+    let (WebCommand::Send { short, .. }
+    | WebCommand::Interrupt { short }
+    | WebCommand::Approve { short, .. }) = command
+    else {
+        return false;
+    };
+    own_seat(cx.seats, short)
+        .and_then(|index| cx.seats.get(index))
+        .is_some_and(|seat| seat.cfg.dash.web)
+}
+
 /// The drain while no seat is open (the last one ended and another is still opening): there is
 /// nothing to act on, so every command is answered at once instead of queueing to run late.
 /// Only the answer to the open intake question still works: both overlay and browser show it.
@@ -242,7 +292,7 @@ pub(super) fn drain_without_seats(
     overlay: &mut ui::Overlay,
 ) {
     for _ in 0..MAX_PER_TICK {
-        let Ok(Envelope { command, reply }) = rx.0.try_recv() else {
+        let Ok(Envelope { command, reply, .. }) = rx.0.try_recv() else {
             return;
         };
         let outcome = match command {
@@ -945,12 +995,22 @@ mod tests {
         repo: &Path,
         cfg: &CtxConfig,
     ) -> DashSeat<'a> {
+        open_seat_as(state, env, repo, cfg, SEAT)
+    }
+
+    fn open_seat_as<'a>(
+        state: &StateDir,
+        env: EnvLookup<'a>,
+        repo: &Path,
+        cfg: &CtxConfig,
+        session_id: &str,
+    ) -> DashSeat<'a> {
         let first = PaneSpec {
             agent_name: "test-agent".to_string(),
             argv: long_lived_argv(),
             role: prompt::PromptRole::Orchestrator,
             verb: sessions::Verb::Dash,
-            session_id: SEAT.to_string(),
+            session_id: session_id.to_string(),
             title: "orch".to_string(),
         };
         DashSeat::open(
@@ -1065,9 +1125,26 @@ mod tests {
         pending: &mut Option<SeatOp>,
         intake: &mut IntakeRig,
     ) -> mpsc::Receiver<Outcome> {
+        start_as(false, command, rig, seats, pending, intake)
+    }
+
+    /// `start_with`, as a command that came over the control socket when `remote`.
+    fn start_as(
+        remote: bool,
+        command: WebCommand,
+        rig: &Rig,
+        seats: &mut [DashSeat<'_>],
+        pending: &mut Option<SeatOp>,
+        intake: &mut IntakeRig,
+    ) -> mpsc::Receiver<Outcome> {
         let env = |k: &str| rig.env.get(k).cloned();
         let (tx, rx) = channel();
-        let outcome = tx.submit(command).expect("queue");
+        let outcome = if remote {
+            tx.submit_remote(command)
+        } else {
+            tx.submit(command)
+        }
+        .expect("queue");
         let mut errors = ErrorLog::default();
         let mut notices = Vec::new();
         let mut cx = Control {
@@ -1214,6 +1291,71 @@ mod tests {
         assert!(seats[0].nudge_queues.iter().all(|q| q.is_empty()));
         assert!(!capture.exists());
         let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn a_remote_command_reaches_only_own_web_on_panes() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut off = CtxConfig::default();
+        off.dash.web = false;
+        let mut seats = vec![
+            open_seat(&rig.state, &env, &rig.repo, &CtxConfig::default()),
+            open_seat_as(
+                &rig.state,
+                &env,
+                &rig.repo,
+                &off,
+                "ffffffff-2222-4333-8444-555555555555",
+            ),
+        ];
+        let on_short = seats[0].panes[0].short().to_string();
+        let off_short = seats[1].panes[0].short().to_string();
+        let (guard, foreign) = foreign_session(&rig, std::process::id());
+        let mut pending = None;
+        let mut remote = |command: WebCommand, seats: &mut [DashSeat<'_>]| {
+            start_as(
+                true,
+                command,
+                &rig,
+                seats,
+                &mut pending,
+                &mut IntakeRig::none(),
+            )
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("answered")
+        };
+        let send = |short: &str| WebCommand::Send {
+            short: short.to_string(),
+            text: "hello".to_string(),
+        };
+        // A foreign short never takes the mail path.
+        let refusal = remote(send(&foreign), &mut seats).expect_err("foreign");
+        assert_eq!(refusal.kind, RefusalKind::NotFound);
+        let slug = guard.record().repo_slug.clone();
+        let mail = crate::commands::ctx::mail::list(&rig.state, &slug, None, Some(&foreign))
+            .expect("list");
+        assert!(mail.is_empty(), "no mail was written");
+        assert!(sessions::claim_nudge_marker(&rig.state, &foreign).is_none());
+        // Nor does a pane of a seat with the web UI off.
+        let refusal = remote(send(&off_short), &mut seats).expect_err("web off");
+        assert_eq!(refusal.kind, RefusalKind::NotFound);
+        assert!(seats[1].nudge_queues.iter().all(|q| q.is_empty()));
+        // Interrupt and approve are confined the same way.
+        let refusal = remote(
+            WebCommand::Interrupt {
+                short: foreign.clone(),
+            },
+            &mut seats,
+        )
+        .expect_err("foreign interrupt");
+        assert_eq!(refusal.kind, RefusalKind::NotFound);
+        // An own pane in a web-on seat is typed into.
+        let done = remote(send(&on_short), &mut seats);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(seats[0].nudge_queues.iter().flatten().count(), 1);
+        let _ = seats[0].panes[0].finish_shutdown();
+        let _ = seats[1].panes[0].finish_shutdown();
     }
 
     #[test]

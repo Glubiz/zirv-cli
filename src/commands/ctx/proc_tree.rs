@@ -68,7 +68,22 @@ pub struct ProcRow {
 
 /// Whether `me` may host the web UI: no ancestor is an "agent edge" (a process that is not a zirv
 /// executable but whose parent is one: an agent, hook or MCP child of a supervisor).
+#[cfg(test)]
 pub fn passes_self_check_in(lookup: &dyn Fn(u32) -> Option<ProcRow>, me: u32) -> bool {
+    ancestry_clean_in(lookup, me, &|_| false)
+}
+
+/// [`passes_self_check_in`] for any pid, which additionally fails when `refused` holds for `me` or
+/// for any ancestor pid the walk reaches. `refused` is how a registry record may influence the
+/// answer: it can only refuse, never turn a tainted chain clean.
+pub fn ancestry_clean_in(
+    lookup: &dyn Fn(u32) -> Option<ProcRow>,
+    me: u32,
+    refused: &dyn Fn(u32) -> bool,
+) -> bool {
+    if refused(me) {
+        return false;
+    }
     // An unreadable self row cannot prove anything.
     let Some(mut child) = lookup(me) else {
         return false;
@@ -78,6 +93,9 @@ pub fn passes_self_check_in(lookup: &dyn Fn(u32) -> Option<ProcRow>, me: u32) ->
         let parent = child.ppid;
         if parent == 0 {
             return true;
+        }
+        if refused(parent) {
+            return false;
         }
         // An unreadable ancestor (another user's, or gone) ends the walk: a zirv parent is ours and readable.
         let Some(row) = lookup(parent) else {
@@ -124,9 +142,14 @@ fn name_of(path: &str) -> String {
 
 /// Whether this process may host the web UI, read from the live process table.
 pub fn passes_self_check() -> bool {
+    peer_ancestry_clean(std::process::id(), &|_| false)
+}
+
+/// [`ancestry_clean_in`] for `pid`, read from the live process table.
+pub fn peer_ancestry_clean(pid: u32, refused: &dyn Fn(u32) -> bool) -> bool {
     // This process's own image path, so a renamed or test binary still counts as zirv.
     let own = exe_path(std::process::id()).unwrap_or_default();
-    passes_self_check_in(
+    ancestry_clean_in(
         &|pid| {
             let info = read(pid)?;
             let is_zirv = exe_path(pid).is_some_and(|path| exe_is_zirv(&path, &own));
@@ -136,8 +159,14 @@ pub fn passes_self_check() -> bool {
                 is_zirv,
             })
         },
-        std::process::id(),
+        pid,
+        refused,
     )
+}
+
+/// The start stamp of a live process, to notice a pid recycled between two reads.
+pub fn proc_start(pid: u32) -> Option<u64> {
+    read(pid).map(|info| info.start)
 }
 
 #[cfg(target_os = "macos")]
@@ -312,6 +341,48 @@ mod tests {
             (30, 20, 30, true),
         ]);
         assert!(!passes(&direct, 30));
+    }
+
+    fn clean(table: &HashMap<u32, ProcRow>, pid: u32, refused: &[u32]) -> bool {
+        ancestry_clean_in(&|p| table.get(&p).copied(), pid, &|p| refused.contains(&p))
+    }
+
+    /// launchd -> shell -> zirv dashboard (30); and supervisor zirv (11) -> claude (21) -> zirv (31).
+    fn two_chains() -> HashMap<u32, ProcRow> {
+        rows(&[
+            (1, 0, 1, false),
+            (10, 1, 10, false),
+            (30, 10, 30, true),
+            (11, 1, 11, true),
+            (21, 11, 21, false),
+            (31, 21, 31, true),
+        ])
+    }
+
+    #[test]
+    fn an_agent_edge_in_the_ancestry_gets_no_a() {
+        let t = two_chains();
+        assert!(
+            clean(&t, 30, &[]),
+            "the same table without the edge is clean"
+        );
+        assert!(!clean(&t, 31, &[]), "the peer sits under claude");
+    }
+
+    #[test]
+    fn a_registry_entry_can_only_refuse() {
+        let t = two_chains();
+        // A refused pid on the chain (the peer itself, or an ancestor) answers false.
+        assert!(!clean(&t, 30, &[30]));
+        assert!(!clean(&t, 30, &[10]));
+        // Refused pids off the chain change nothing.
+        assert!(clean(&t, 30, &[31, 21, 99]));
+        // No refused set turns a tainted chain clean.
+        assert!(!clean(&t, 31, &[99]));
+        // An empty set is exactly the self check, on every fixture.
+        for me in [1, 10, 30, 11, 21, 31, 99] {
+            assert_eq!(clean(&t, me, &[]), passes(&t, me), "pid {me}");
+        }
     }
 
     #[test]

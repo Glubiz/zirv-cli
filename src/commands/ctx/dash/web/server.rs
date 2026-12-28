@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::super::commands::CommandSender;
+use super::super::control_sock::Checks;
 use super::auth::{Auth, Check};
 use super::bridge::{Bridge, Wait};
 use super::{StateDir, control, transcript};
@@ -45,6 +46,10 @@ pub(super) struct Shared {
     pub state: StateDir,
     /// Where browser commands go; the dashboard loop drains the other end each tick.
     pub control: CommandSender,
+    /// Nonces other dashboards left through `POST /api/control/challenge`.
+    pub challenges: Arc<super::forward::Challenges>,
+    /// The other dashboards this host dials for class-A control.
+    pub links: Arc<super::forward::Links>,
     connections: AtomicUsize,
     streams: AtomicUsize,
 }
@@ -57,12 +62,43 @@ impl Shared {
         state: StateDir,
         control: CommandSender,
     ) -> Self {
-        Self {
+        Self::with_checks(
             bridge,
             auth,
             port,
             state,
             control,
+            Checks::live(),
+            std::process::id(),
+        )
+    }
+
+    /// `new` with the process checks and this host's pid injected (a test never asserts a live
+    /// ancestry verdict).
+    pub(super) fn with_checks(
+        bridge: Arc<Bridge>,
+        auth: Auth,
+        port: u16,
+        state: StateDir,
+        control: CommandSender,
+        checks: Checks,
+        host_pid: u32,
+    ) -> Self {
+        let challenges = Arc::new(super::forward::Challenges::default());
+        Self {
+            links: Arc::new(super::forward::Links::new(
+                state.clone(),
+                Arc::clone(&challenges),
+                Arc::clone(&bridge),
+                checks,
+                host_pid,
+            )),
+            bridge,
+            auth,
+            port,
+            state,
+            control,
+            challenges,
             connections: AtomicUsize::new(0),
             streams: AtomicUsize::new(0),
         }
@@ -70,10 +106,13 @@ impl Shared {
 }
 
 /// Counts one use of a limited resource until dropped.
-struct Slot<'a>(&'a AtomicUsize);
+pub(in crate::commands::ctx::dash) struct Slot<'a>(&'a AtomicUsize);
 
 impl<'a> Slot<'a> {
-    fn take(counter: &'a AtomicUsize, max: usize) -> Option<Self> {
+    pub(in crate::commands::ctx::dash) fn take(
+        counter: &'a AtomicUsize,
+        max: usize,
+    ) -> Option<Self> {
         if counter.fetch_add(1, Ordering::SeqCst) >= max {
             counter.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -367,7 +406,7 @@ fn origin_is_ours(origin: Option<&str>, port: u16) -> bool {
 }
 
 /// A session short id: letters and digits only, so it can never name a path.
-pub(super) fn valid_short(short: &str) -> bool {
+pub(in crate::commands::ctx::dash) fn valid_short(short: &str) -> bool {
     !short.is_empty() && short.len() <= 32 && short.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -391,6 +430,12 @@ fn handle(stream: &mut TcpStream, shared: &Arc<Shared>) {
             b"{}",
             &[("Allow", "GET, HEAD")],
         );
+        return;
+    }
+    // Before the Origin check, because the owner dashboard posting here is not a browser and has
+    // none; `forward::challenge` refuses any request that does carry one.
+    if request.method == "POST" && request.path == "/api/control/challenge" {
+        super::forward::challenge(stream, shared, &request);
         return;
     }
     if request.method != "GET" && request.method != "HEAD" {
@@ -646,16 +691,26 @@ pub(super) mod tests {
     }
 
     pub(in crate::commands::ctx::dash::web) fn fixture() -> Fixture {
+        fixture_with(Checks::live(), std::process::id())
+    }
+
+    /// `fixture` with injected process checks and host pid.
+    pub(in crate::commands::ctx::dash::web) fn fixture_with(
+        checks: Checks,
+        host_pid: u32,
+    ) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let (control, control_rx) = crate::commands::ctx::dash::commands::channel();
-        let shared = Arc::new(Shared::new(
+        let shared = Arc::new(Shared::with_checks(
             Arc::new(Bridge::default()),
             Auth::for_test(KEY),
             port,
             StateDir::from_root(dir.path().to_path_buf()),
             control,
+            checks,
+            host_pid,
         ));
         let server = Server::start(vec![listener], Arc::clone(&shared)).expect("start");
         Fixture {

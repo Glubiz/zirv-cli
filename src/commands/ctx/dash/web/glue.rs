@@ -117,15 +117,20 @@ pub(in crate::commands::ctx::dash) fn overview_input(
             pid: record.pid,
             owner_pid: record.owner_pid,
             started_at: record.started_at,
+            control: false,
         })
         .collect();
     foreign.sort_by_key(|f| std::cmp::Reverse(f.started_at));
     foreign.truncate(MAX_FOREIGN);
+    let visible: std::collections::HashSet<&str> = seat_rows
+        .iter()
+        .flat_map(|seat| seat.panes.iter().map(|p| p.short.as_str()))
+        .collect();
     let approvals = approvals
         .map(|hub| {
             visible_approvals(
                 hub.items().iter().map(|item| (item.conn, &item.request)),
-                &seat_rows,
+                &visible,
             )
         })
         .unwrap_or_default();
@@ -139,15 +144,33 @@ pub(in crate::commands::ctx::dash) fn overview_input(
     }
 }
 
+/// The held approvals of this dashboard's web-on panes as the JSON array the control socket feeds
+/// to the hosting dashboard.
+pub(in crate::commands::ctx::dash) fn approvals_json(
+    seats: &[DashSeat<'_>],
+    approvals: Option<&super::super::super::approvals::Hub>,
+) -> String {
+    let visible: std::collections::HashSet<&str> = seats
+        .iter()
+        .filter(|seat| seat.cfg.dash.web)
+        .flat_map(|seat| seat.panes.iter().map(|p| p.short()))
+        .collect();
+    let items = approvals
+        .map(|hub| {
+            visible_approvals(
+                hub.items().iter().map(|item| (item.conn, &item.request)),
+                &visible,
+            )
+        })
+        .unwrap_or_default();
+    serde_json::to_string(&items).unwrap_or_default()
+}
+
 /// Held approvals, only for panes the overview shows: a seat with the web UI off lists none.
 fn visible_approvals<'a>(
     held: impl Iterator<Item = (u64, &'a super::super::super::approvals::Request)>,
-    seats: &[SeatIn],
+    visible: &std::collections::HashSet<&str>,
 ) -> Vec<ApprovalIn> {
-    let visible: std::collections::HashSet<&str> = seats
-        .iter()
-        .flat_map(|seat| seat.panes.iter().map(|p| p.short.as_str()))
-        .collect();
     held.filter(|(_, request)| visible.contains(request.short.as_str()))
         .map(|(conn, request)| ApprovalIn {
             conn,
@@ -246,6 +269,35 @@ fn without_web_off_repos(
     shown
 }
 
+/// Keeps a feed for every other dashboard that owns a shown session, marks the sessions of the
+/// ones that granted class A, and adds their held approvals (for their listed sessions only).
+fn add_remote_control(shown: &mut OverviewInput, links: &Arc<super::forward::Links>) {
+    let owners: std::collections::HashSet<u32> = shown
+        .foreign
+        .iter()
+        .filter_map(|session| session.owner_pid)
+        .filter(|owner| *owner != links.me())
+        .collect();
+    links.sync(&owners);
+    for &owner in &owners {
+        if !links.is_trusted(owner) {
+            continue;
+        }
+        let mut listed = std::collections::HashSet::new();
+        for session in shown
+            .foreign
+            .iter_mut()
+            .filter(|session| session.owner_pid == Some(owner))
+        {
+            session.control = true;
+            listed.insert(session.short.clone());
+        }
+        let listed: std::collections::HashSet<&str> = listed.iter().map(String::as_str).collect();
+        let items = links.approvals_for(owner, &listed);
+        shown.approvals.extend(items);
+    }
+}
+
 /// Foreign-session facts read from disk, cached briefly so a rebuild stays cheap.
 struct Reader {
     state: StateDir,
@@ -289,7 +341,11 @@ impl Reader {
 
 /// Rebuilds the overview whenever the loop publishes new inputs, and every couple of seconds
 /// otherwise (ages and foreign sessions move on their own). Ends when the bridge stops.
-pub(super) fn spawn_builder(bridge: Arc<Bridge>, state: StateDir) {
+pub(super) fn spawn_builder(
+    bridge: Arc<Bridge>,
+    state: StateDir,
+    links: Arc<super::forward::Links>,
+) {
     let _ = std::thread::Builder::new()
         .name("zirv-web-overview".to_string())
         .spawn(move || {
@@ -312,7 +368,8 @@ pub(super) fn spawn_builder(bridge: Arc<Bridge>, state: StateDir) {
                 let Some(input) = latest.as_ref() else {
                     continue;
                 };
-                let shown = without_web_off_repos(input, &mut |repo| reader.repo_web(repo));
+                let mut shown = without_web_off_repos(input, &mut |repo| reader.repo_web(repo));
+                add_remote_control(&mut shown, &links);
                 let mut budget = MAX_ACTIVITY_READS;
                 let json = build(&shown, &mut |short: &str| Enrichment {
                     attention: {
@@ -343,6 +400,7 @@ mod tests {
             pid: 1,
             owner_pid: None,
             started_at: 0,
+            control: false,
         }
     }
 
@@ -460,7 +518,7 @@ mod tests {
             rot: None,
         };
         // Only the web-on seat's pane is among the visible rows; the web-off seat's pane is not.
-        let seats = vec![SeatIn {
+        let seats = [SeatIn {
             key: "seat0001".to_string(),
             name: "on".to_string(),
             agent: "claude".to_string(),
@@ -469,7 +527,11 @@ mod tests {
         }];
         let on = Request::new("aaaa1111", "Bash", "ls", "ls", 1);
         let off = Request::new("bbbb2222", "Bash", "rm -rf /tmp/x", "rm -rf /tmp/x", 1);
-        let listed = visible_approvals([(1, &on), (2, &off)].into_iter(), &seats);
+        let visible = seats
+            .iter()
+            .flat_map(|seat| seat.panes.iter().map(|p| p.short.as_str()))
+            .collect();
+        let listed = visible_approvals([(1, &on), (2, &off)].into_iter(), &visible);
         let shorts: Vec<&str> = listed.iter().map(|a| a.short.as_str()).collect();
         assert_eq!(shorts, vec!["aaaa1111"]);
     }

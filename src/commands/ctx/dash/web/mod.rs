@@ -1,6 +1,7 @@
 //! The dashboard's local web UI: a loopback HTTP server hosted by the dashboard while it has a
-//! live pane, serving a read-only view of every session on the machine and live screens for this
-//! dashboard's own panes. See `README.md` ("Web UI") for the trust boundaries.
+//! live pane, serving a view of every session on the machine, live screens for this dashboard's
+//! own panes, and control of its own sessions (and of other dashboards' once they grant it, see
+//! `forward`). See `README.md` ("Web UI") for the trust boundaries.
 //!
 //! Release builds use `panic = "abort"`, so nothing in here may panic: no `unwrap`, `expect` or
 //! slice indexing outside tests.
@@ -23,6 +24,7 @@
 pub(super) mod auth;
 pub(super) mod bridge;
 pub(super) mod control;
+pub(super) mod forward;
 pub(super) mod glue;
 pub(super) mod host;
 pub(super) mod screen;

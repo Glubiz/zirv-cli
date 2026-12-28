@@ -67,9 +67,11 @@ pub(in crate::commands::ctx::dash) struct ForeignIn {
     pub pid: u32,
     pub owner_pid: Option<u32>,
     pub started_at: u64,
+    /// The owning dashboard granted this host class-A control (typed send, interrupt, approvals).
+    pub control: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::commands::ctx::dash) struct ApprovalIn {
     pub conn: u64,
     pub short: String,
@@ -126,8 +128,8 @@ fn attention_json(attention: &Option<AttentionIn>) -> Value {
     }
 }
 
-/// The overview document. Foreign rows carry `"control": false`: nothing in this version can act
-/// on a session, but the page needs the flag to say why a foreign row has no screen.
+/// The overview document. Foreign rows carry `"control"`: `"a"` when their owning dashboard
+/// granted class-A control, else `"rs"` (read-only, mail and stop).
 pub(super) fn build(input: &OverviewInput, enrich: &mut dyn FnMut(&str) -> Enrichment) -> String {
     let mut needs_you = Vec::new();
     let seats: Vec<Value> = input
@@ -204,6 +206,9 @@ pub(super) fn build(input: &OverviewInput, enrich: &mut dyn FnMut(&str) -> Enric
                 "started_at": session.started_at,
                 "attention": attention_json(&extra.attention),
                 "activity": extra.activity,
+                // `a`: this dashboard may type into, interrupt and answer for it; `rs`: read-only
+                // plus mail and stop.
+                "control": if session.control { "a" } else { "rs" },
                 "screen": false,
             })
         })
@@ -271,6 +276,35 @@ mod tests {
     }
 
     #[test]
+    fn overview_marks_a_trusted_owners_sessions_as_class_a() {
+        let mut input = OverviewInput {
+            host_pid: 75,
+            now: 1000,
+            seats: vec![],
+            foreign: vec![],
+            approvals: vec![],
+            intake: None,
+        };
+        for (short, control) in [("cccc3333", true), ("dddd4444", false)] {
+            input.foreign.push(ForeignIn {
+                short: short.to_string(),
+                agent: "codex".to_string(),
+                repo: "/work/other".to_string(),
+                verb: "wrap".to_string(),
+                role: None,
+                pid: 77,
+                owner_pid: Some(76),
+                started_at: 900,
+                control,
+            });
+        }
+        let doc: Value =
+            serde_json::from_str(&build(&input, &mut |_| Enrichment::default())).expect("json");
+        assert_eq!(doc["foreign"][0]["control"], "a");
+        assert_eq!(doc["foreign"][1]["control"], "rs");
+    }
+
+    #[test]
     fn overview_lists_seats_and_foreign_sessions_read_only() {
         let input = OverviewInput {
             host_pid: 42,
@@ -291,6 +325,7 @@ mod tests {
                 pid: 77,
                 owner_pid: Some(76),
                 started_at: 900,
+                control: false,
             }],
             approvals: vec![ApprovalIn {
                 conn: 3,

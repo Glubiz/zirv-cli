@@ -572,10 +572,12 @@ fn sweep_orphan_endpoints(state: &StateDir, found: &[(Record, Liveness)]) {
         if live.contains(short) {
             continue;
         }
-        // An approvals inbox socket is `a<pid>.sock`: its owner's liveness decides, because a
-        // sandboxed caller's denied connect would read as dead and delete a live inbox (#865).
+        // An approvals inbox socket is `a<pid>.sock` and a dashboard's control socket `c<pid>.sock`:
+        // the owner's liveness decides, because a sandboxed caller's denied connect would read as
+        // dead and delete a live one (#865).
         if short
             .strip_prefix('a')
+            .or_else(|| short.strip_prefix('c'))
             .and_then(|pid| pid.parse::<u32>().ok())
             .is_some_and(is_alive)
         {
@@ -2107,6 +2109,27 @@ mod tests {
         let _ = list(&state);
         assert!(alive.exists(), "a live owner's inbox socket must survive");
         assert!(!dead.exists(), "a dead owner's inbox socket must be swept");
+    }
+
+    /// A dashboard's control socket is `c<pid>.sock`: kept by its owner's liveness exactly like an
+    /// inbox socket, or a sandboxed status listing would delete a live dashboard's endpoint.
+    #[test]
+    fn a_live_dashboards_control_socket_survives_the_orphan_sweep() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_in(tmp.path());
+        super::super::state::create_private_dir_all(&state.sockets()).expect("sockets dir");
+        let alive = state
+            .sockets()
+            .join(format!("c{}.sock", std::process::id()));
+        let dead = state.sockets().join("c2000000000.sock");
+        std::fs::write(&alive, "").expect("alive endpoint");
+        std::fs::write(&dead, "").expect("dead endpoint");
+        let _ = list(&state);
+        assert!(alive.exists(), "a live owner's control socket must survive");
+        assert!(
+            !dead.exists(),
+            "a dead owner's control socket must be swept"
+        );
     }
 
     /// #681 review: a staged rollover socket is named `<short>.<nonce>`, not

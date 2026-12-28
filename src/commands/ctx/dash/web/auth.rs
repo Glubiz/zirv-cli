@@ -111,7 +111,7 @@ impl Auth {
 }
 
 /// Compares in time that depends only on the longer length, never on where the bytes differ.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(in crate::commands::ctx::dash) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);

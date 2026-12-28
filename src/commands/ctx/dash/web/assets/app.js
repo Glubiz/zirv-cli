@@ -557,7 +557,9 @@
   }
 
   function buildControls(row) {
-    var s = row.s, short = s.short, own = row.own;
+    // "own" here means this page may type into it: this dashboard's pane, or another dashboard's
+    // that granted this host class-A control (control === "a"); stop and mail work either way.
+    var s = row.s, short = s.short, own = row.own || s.control === "a";
     var base = "/api/session/" + encodeURIComponent(short);
     var wrap = h("section", { class: "controls", "aria-label": "Control this session" });
     var approvals = h("div", { class: "approvals" });
