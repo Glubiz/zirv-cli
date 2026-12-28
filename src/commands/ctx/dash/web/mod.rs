@@ -23,12 +23,12 @@
 )]
 
 pub(super) mod auth;
-pub(super) mod bridge;
+pub(in crate::commands::ctx) mod bridge;
 pub(super) mod control;
 pub(super) mod forward;
 pub(super) mod glue;
-pub(super) mod host;
-pub(super) mod screen;
+pub(in crate::commands::ctx) mod host;
+pub(in crate::commands::ctx) mod screen;
 pub(super) mod server;
 pub(super) mod transcript;
 pub(super) mod view;

@@ -112,6 +112,60 @@ fn find_cursor_position_report(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
     None
 }
 
+/// Whether a whole read is the terminal answering the agent's queries, not the operator typing.
+pub(super) fn only_terminal_replies(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let Some(length) = terminal_reply_length(bytes) else {
+            return false;
+        };
+        bytes = bytes.get(length..).unwrap_or_default();
+    }
+    true
+}
+
+/// The length of the complete reply `bytes` starts with: a cursor position, device attributes,
+/// kitty keyboard flags or mode report, a DCS string (XTVERSION) or an OSC colour.
+fn terminal_reply_length(bytes: &[u8]) -> Option<usize> {
+    match bytes {
+        [0x1b, b'[', b'?' | b'>', rest @ ..] => {
+            let end = rest
+                .iter()
+                .position(|byte| !matches!(byte, b'0'..=b'9' | b';' | b'$'))?;
+            matches!(rest.get(end), Some(b'c' | b'u' | b'y')).then_some(end + 4)
+        }
+        [0x1b, b'[', ..] => {
+            let report = find_cursor_position_report(bytes).filter(|range| range.start == 0)?;
+            // `ESC[1;2R` to `ESC[1;16R` is a modified F3: a key.
+            let modified_f3 = bytes
+                .get(..report.end)
+                .and_then(|report| report.strip_prefix(b"\x1b[1;"))
+                .and_then(|rest| std::str::from_utf8(rest.strip_suffix(b"R")?).ok())
+                .and_then(|column| column.parse::<u8>().ok())
+                .is_some_and(|column| (2..=16).contains(&column));
+            (!modified_f3).then_some(report.end)
+        }
+        [0x1b, b'P', ..] => {
+            let end = bytes.windows(2).position(|pair| pair == b"\x1b\\")?;
+            Some(end + 2)
+        }
+        [0x1b, b']', b'1', b'0'..=b'9', b';', ..] => {
+            let end = bytes
+                .iter()
+                .enumerate()
+                .skip(5)
+                .find(|&(_, &byte)| byte == 0x07 || byte == 0x1b)?;
+            match end {
+                (at, 0x07) => Some(at + 1),
+                (at, _) => (bytes.get(at + 1) == Some(&b'\\')).then_some(at + 2),
+            }
+        }
+        _ => None,
+    }
+}
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 

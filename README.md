@@ -668,8 +668,8 @@ on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap
 and headless sessions from the registry) with state, workflow progress, the
 current activity, the owner and the chat transcript (Claude and Codex, redacted,
 tool calls summarised). Panes of the hosting dashboard also get a live screen, and so
-do panes of another dashboard that granted class A (read-only, below); other
-sessions never do. The page can also **control** the hosting dashboard's
+do panes of another dashboard, and `wrap` terminals, that granted class A (read-only, below);
+other sessions never do. The page can also **control** the hosting dashboard's
 own sessions, and another dashboard's once that dashboard grants it (see Control and
 Other dashboards below); it never grants more than the keyboard does.
 
@@ -799,7 +799,37 @@ Other dashboards below); it never grants more than the keyboard does.
   deny class A by forging a registry record but never gain class A over another
   dashboard's real panes. The accepted residual of a reparented or double-forked agent that runs
   under zirv's executable path and wins the web port now also lets it READ other
-  dashboards' panes' live screens, which are unredacted, unlike chat.
+  dashboards' panes' live screens, which are unredacted, unlike chat, and READ and TYPE
+  into `wrap` terminals.
+- **`zirv ctx wrap` terminals (class A).** A `wrap` (also `zirv chat`'s small-terminal
+  fallback) with `dash.web` on serves the same `c<pid>.sock` with the same checks in both
+  directions, when its turn-signal socket is bound, supervision is on (not
+  `--no-supervise`, and not degraded) and it passes its own self-check; otherwise it stays
+  on mail and stop, and a failure to serve never affects the terminal session. The page
+  gets a live screen, typed send and interrupt. A typed message (at most 8 wait) lands
+  only at verified idle, as a visible `[zirv ▸ message from operator (web)]` line whose
+  Enter follows separately. "Verified idle" is the rule the mail advisory uses (for an agent
+  with no turn signal, such as Codex, quiet output and input; a printed rot advisory does not
+  delay it), and the message is also held:
+  - while Claude shows, or may be showing, a permission or question dialog, so Enter cannot
+    answer it;
+  - while you have typed something and not submitted it with Enter, including a draft typed
+    during a turn (an Enter that answers a dialog does not count; an Enter that only accepts
+    an `@file` or slash-command completion does, so the half-written line can then be
+    submitted with the web message);
+  - after a web interrupt, until you submit a line in that terminal: the agent can put the
+    interrupted prompt back in the input box, and no turn-end signal follows an interrupt.
+  If something changes between the typed line and its Enter (you type, a dialog opens), Enter
+  is withheld, the line stays in the input box, the rest of the queue is dropped with a
+  notice, and the next web message waits until you submit a line. Interrupt sends Esc, which
+  also answers a Claude permission dialog with deny. Over a Codex approval dialog nothing is
+  typed or interrupted; after the screen had to drop output, a Codex wrap refuses both
+  until its terminal is resized. A queued message is dropped, with a notice, on a
+  handover. Approvals in a `wrap` are answered in its terminal. Every remote send,
+  interrupt and screen watch prints a line in that terminal, even under `--quiet`.
+  A host connects to at most 16 owners; the rest stay on mail and stop. `exec` and
+  `loop` sessions have no terminal: mail steers them at their next boundary. Windows
+  is unchanged.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does
@@ -6060,7 +6090,7 @@ keep only your own.
 | `ZIRV_CTX_OBFUSCATE_EMAIL_DOMAIN` | operator environment | selects whether an email placeholder retains its domain; a repository may only narrow to `mask` |
 | `prompt.intake_discipline` | operator home or environment; repository may narrow | a repository may only turn the first-prompt discipline note off, never back on for an operator who disabled it |
 | Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only, plus send, interrupt, allow once, deny and a read-only live screen (`watch`) when their dashboard grants class A (below) |
-| Dashboard control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once, deny and a read-only live screen for the owner's own web-on panes only; never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
+| Dashboard and `wrap` control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once, deny and a read-only live screen for the owner's own web-on panes only (a `wrap` serves its one session, types only at verified idle, and answers approvals only in its terminal); never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
 | Web UI challenge (`POST /api/control/challenge`) | any local process without an `Origin` header; no key | stores a one-shot 32-hex nonce for 5 s (at most 32); never echoes it; any `Origin` is a 403 |
 | Approvals inbox "always allow" (`^A Y`) | operator, by key on a request the dashboard drew in full | applies only a `permission_suggestions` entry Claude itself sent for that call (an allow-rule addition); a repository, a hook payload field, mail, the CLI and MCP have no way to choose or trigger it, and a request carrying no suggestion refuses it |
 | `[jev]` token-savings gates | operator home or environment only | off by default; each site also needs the named nonempty TypeSafe credential, or a live relay to the supervisor that holds it (scrubbed `exec` and dashboard Worker sessions; the relay forwards only the binary's own compiled questions), before reading cached advice or writing Jev records; repository/model-authored material may only remove optional context or prevent a permitted launch, never grant or waive a required check |

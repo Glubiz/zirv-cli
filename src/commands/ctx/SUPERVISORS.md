@@ -10,8 +10,9 @@ gap this file exists to cover.
 - **Scope:** an attended session behind a real pty, bytes passed through
   byte for byte.
 - **Owns:** the pty lifecycle, injecting `/compact`/a restart or one
-  advisory mail line only at a verified-idle turn boundary, and degrading to
-  pure passthrough on any supervision failure.
+  advisory mail line only at a verified-idle turn boundary, serving the web
+  UI's class-A control socket (`wrap/remote.rs`), and degrading to pure
+  passthrough on any supervision failure.
 - **Does not own:** headless execution (`exec.rs`) or repeated-cycle looping
   (`run_loop.rs`); never runs without a real terminal attached.
 

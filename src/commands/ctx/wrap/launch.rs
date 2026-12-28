@@ -1,5 +1,6 @@
 //! launch support for the interactive supervisor.
 
+use super::supervision::input_events;
 use super::*;
 
 #[derive(Debug, clap::Args)]
@@ -479,6 +480,25 @@ pub fn run_with(
     // can mark the first turn in flight. (#281)
     session_guard.stamp_in_flight(verb.as_str(), 1);
 
+    // The web UI's control of this session. Any failure leaves the session as it was.
+    let mut remote = match super::remote::RemoteOwner::start_with(
+        &cfg,
+        &state_dir,
+        std::process::id(),
+        &session_short,
+        (pty_cols, pty_rows),
+        adapter.name(),
+        super::remote::live_gates(server.is_some(), args.no_supervise),
+    ) {
+        Ok(remote) => remote,
+        Err(reason) => {
+            announcer.emit(&Event::RemoteControl {
+                detail: format!("web control unavailable: {reason}"),
+            });
+            None
+        }
+    };
+
     let reader = pair.master.try_clone_reader()?;
     let (tx, rx) = mpsc::channel::<PumpEvent>();
     // Bumped on every restart so a stale reader thread from an abandoned pty
@@ -494,6 +514,7 @@ pub fn run_with(
         generation.clone(),
         0,
         stdout_lock.clone(),
+        remote.as_ref().map(super::remote::RemoteOwner::tap),
     );
 
     // Re-arm the console probe filter for every new pty.
@@ -518,6 +539,7 @@ pub fn run_with(
         let mut stdin = std::io::stdin();
         // Keep paste state across pty replacement so a pending paste stays whole. (#206)
         let mut paste = PasteGuard::default();
+        let mut previous = None;
         loop {
             if input_stop_for_thread.load(std::sync::atomic::Ordering::Acquire) {
                 return;
@@ -555,8 +577,15 @@ pub fn run_with(
                         return;
                     }
                     drop(sink);
-                    if input_tx.send(PumpEvent::Input(bytes.len())).is_err() {
-                        return;
+                    let events = input_events(&bytes, previous);
+                    // Terminal replies must not change what precedes the operator's Enter.
+                    if events[0].is_some() {
+                        previous = bytes.last().copied();
+                    }
+                    for event in events.into_iter().flatten() {
+                        if input_tx.send(event).is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -639,6 +668,7 @@ pub fn run_with(
         role,
         parent_short.as_deref(),
         &mut native_successor,
+        &mut remote,
     );
     input_stop.store(true, std::sync::atomic::Ordering::Release);
     #[cfg(unix)]
@@ -648,6 +678,11 @@ pub fn run_with(
     // Release the child job explicitly after exit; panic = "abort" means
     // Drop cannot be relied on for cleanup.
     child_guard.release();
+    // Before the final capture (nothing ticks the pump while it waits), the registry release and a
+    // successor dashboard binding this pid's socket.
+    if let Some(detail) = super::remote::stop_before_successor(&mut remote) {
+        super::remote::notify(&stdout_lock, &detail);
+    }
     // Final capture; waits at most `capture_timeout_secs` and never fails the exit.
     drop(checkpointer);
     drop(pr_watch);

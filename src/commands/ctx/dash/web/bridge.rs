@@ -14,14 +14,14 @@ const WATCH_TTL: Duration = Duration::from_secs(5);
 const MAX_OPENED: usize = 8;
 
 /// What [`Bridge::pump_screen`] hands its writer.
-pub(in crate::commands::ctx::dash) enum Pumped<'a> {
+pub(in crate::commands::ctx) enum Pumped<'a> {
     Frame(&'a str),
     Ping,
 }
 
 /// Why [`Bridge::pump_screen`] returned.
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::commands::ctx::dash) enum PumpEnd {
+pub(in crate::commands::ctx) enum PumpEnd {
     /// The pane left the own set.
     Ended,
     Stopped,
@@ -29,7 +29,7 @@ pub(in crate::commands::ctx::dash) enum PumpEnd {
     Closed,
 }
 
-pub(in crate::commands::ctx::dash) enum Wait<T> {
+pub(in crate::commands::ctx) enum Wait<T> {
     New(u64, T),
     Timeout,
     Stopped,
@@ -52,7 +52,7 @@ struct Inner {
 }
 
 #[derive(Default)]
-pub(in crate::commands::ctx::dash) struct Bridge {
+pub(in crate::commands::ctx) struct Bridge {
     inner: Mutex<Inner>,
     changed: Condvar,
 }
@@ -72,7 +72,7 @@ impl Bridge {
         }
     }
 
-    pub(in crate::commands::ctx::dash) fn stop(&self) {
+    pub(in crate::commands::ctx) fn stop(&self) {
         self.lock().stopped = true;
         self.changed.notify_all();
     }
@@ -120,7 +120,7 @@ impl Bridge {
         }
     }
 
-    pub(in crate::commands::ctx::dash) fn set_overview(&self, json: String) {
+    pub(in crate::commands::ctx) fn set_overview(&self, json: String) {
         let mut inner = self.lock();
         if inner.overview.as_deref() == Some(json.as_str()) {
             return;
@@ -131,13 +131,13 @@ impl Bridge {
         self.changed.notify_all();
     }
 
-    pub(in crate::commands::ctx::dash) fn overview(&self) -> Option<(u64, Arc<str>)> {
+    pub(in crate::commands::ctx) fn overview(&self) -> Option<(u64, Arc<str>)> {
         let inner = self.lock();
         Some((inner.overview_version, inner.overview.clone()?))
     }
 
     /// Blocks until the overview is newer than `seen`, the timeout passes or the server stops.
-    pub(in crate::commands::ctx::dash) fn wait_overview(
+    pub(in crate::commands::ctx) fn wait_overview(
         &self,
         seen: u64,
         timeout: Duration,
@@ -162,34 +162,34 @@ impl Bridge {
     }
 
     /// The own set of a bridge that has no overview inputs (the control socket's).
-    pub(in crate::commands::ctx::dash) fn set_own(&self, own: HashSet<String>) {
+    pub(in crate::commands::ctx) fn set_own(&self, own: HashSet<String>) {
         self.lock().own = own;
         self.changed.notify_all();
     }
 
     /// Records that the dashboard with `pid` started watching `short`.
-    pub(in crate::commands::ctx::dash) fn announce_watch(&self, short: &str, pid: u32) {
+    pub(in crate::commands::ctx) fn announce_watch(&self, short: &str, pid: u32) {
         let mut inner = self.lock();
         if inner.opened.len() < MAX_OPENED {
             inner.opened.push((short.to_string(), pid));
         }
     }
 
-    pub(in crate::commands::ctx::dash) fn take_opened(&self) -> Vec<(String, u32)> {
+    pub(in crate::commands::ctx) fn take_opened(&self) -> Vec<(String, u32)> {
         std::mem::take(&mut self.lock().opened)
     }
 
     /// Whether `short` is a pane of the hosting dashboard: only those have a live screen.
-    pub(in crate::commands::ctx::dash) fn is_own(&self, short: &str) -> bool {
+    pub(in crate::commands::ctx) fn is_own(&self, short: &str) -> bool {
         self.lock().own.contains(short)
     }
 
     /// A screen stream asks for `short`'s frames; the dashboard serialises only watched panes.
-    pub(super) fn watch(&self, short: &str, now: Instant) {
+    pub(in crate::commands::ctx) fn watch(&self, short: &str, now: Instant) {
         self.lock().watched.insert(short.to_string(), now);
     }
 
-    pub(in crate::commands::ctx::dash) fn watched(&self, now: Instant) -> Vec<String> {
+    pub(in crate::commands::ctx) fn watched(&self, now: Instant) -> Vec<String> {
         let mut inner = self.lock();
         inner
             .watched
@@ -202,11 +202,11 @@ impl Bridge {
         inner.watched.keys().cloned().collect()
     }
 
-    pub(in crate::commands::ctx::dash) fn has_screen(&self, short: &str) -> bool {
+    pub(in crate::commands::ctx) fn has_screen(&self, short: &str) -> bool {
         self.lock().screens.contains_key(short)
     }
 
-    pub(in crate::commands::ctx::dash) fn publish_screen(&self, short: &str, frame: String) {
+    pub(in crate::commands::ctx) fn publish_screen(&self, short: &str, frame: String) {
         let mut inner = self.lock();
         inner.screen_seq += 1;
         let version = inner.screen_seq;
@@ -240,7 +240,7 @@ impl Bridge {
     /// Feeds `send` the newest frame of `short` for as long as it stays an own pane, renewing the
     /// watch each round, with a `Ping` after `ping_every` of silence. A slow `send` skips frames;
     /// the lock is never held while it runs.
-    pub(in crate::commands::ctx::dash) fn pump_screen(
+    pub(in crate::commands::ctx) fn pump_screen(
         &self,
         short: &str,
         ping_every: Duration,

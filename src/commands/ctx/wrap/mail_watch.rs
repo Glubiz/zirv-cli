@@ -233,7 +233,7 @@ impl MailWatch {
 
     /// An owed submit blocks another advisory from starting, preventing
     /// interleaved text.
-    fn has_pending_submit(&self) -> bool {
+    pub(super) fn has_pending_submit(&self) -> bool {
         self.pending_submit.is_some()
     }
 

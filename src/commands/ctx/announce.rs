@@ -89,6 +89,8 @@ pub enum Event {
     },
     /// Supervision degraded to permanent passthrough, naming what caused it.
     Degraded { cause: String },
+    /// Something the web UI did, or could not do, in this wrap terminal.
+    RemoteControl { detail: String },
     /// The ctx configuration could not be parsed, so the workflow subsystem's
     /// two gates over repository-provided input (`workflow.repo_checks_enabled`
     /// and `workflow.repo_skills_enabled`) both closed. A repository checkout
@@ -451,6 +453,7 @@ impl Event {
                 "pacing: throttling the {window} window at {percent:.1}%, ~{delay_secs}s before the next run"
             ),
             Event::Degraded { cause } => format!("supervision degraded: {cause}"),
+            Event::RemoteControl { detail } => detail.clone(),
             Event::WorkflowGatesClosed { reason } => format!(
                 "ctx config unreadable, so repo-provided workflow checks and skills are disabled: \
                  {reason}"

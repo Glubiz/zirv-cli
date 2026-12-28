@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::super::super::api::transport::{Connection, Endpoint, Listener, server_uid};
+use super::super::super::sessions;
 use super::super::super::state::StateDir;
 use super::super::commands::{CommandSender, Refusal, RefusalKind, Reply};
 use super::super::web::auth::constant_time_eq;
@@ -71,7 +72,20 @@ impl Drop for Held {
     }
 }
 
-pub(in crate::commands::ctx::dash) struct ControlServer {
+/// Registry pids that are a supervised child may only make a peer's ancestry fail.
+pub(in crate::commands::ctx) fn supervised_child_pids(
+    registry: &[(sessions::Record, sessions::Liveness)],
+) -> HashSet<u32> {
+    registry
+        .iter()
+        .filter(|(record, liveness)| {
+            *liveness == sessions::Liveness::Live && record.owner_pid != Some(record.pid)
+        })
+        .map(|(record, _)| record.pid)
+        .collect()
+}
+
+pub(in crate::commands::ctx) struct ControlServer {
     serve: Arc<Serve>,
     /// Kept so the socket file is unlinked when the server drops, after the accept thread ended.
     _listener: Arc<Listener>,
@@ -81,7 +95,7 @@ pub(in crate::commands::ctx::dash) struct ControlServer {
 impl ControlServer {
     /// Binds `c<pid>.sock` and starts accepting. `board` carries what feeds read (the approvals
     /// document); `port` is this dashboard's own effective web port.
-    pub(in crate::commands::ctx::dash) fn start(
+    pub(in crate::commands::ctx) fn start(
         state: &StateDir,
         pid: u32,
         port: u16,
@@ -126,7 +140,7 @@ impl ControlServer {
     }
 
     /// The registry's supervised-child pids, refreshed by the loop after each facts refresh.
-    pub(in crate::commands::ctx::dash) fn set_agent_pids(&self, pids: HashSet<u32>) {
+    pub(in crate::commands::ctx) fn set_agent_pids(&self, pids: HashSet<u32>) {
         if let Ok(mut held) = self.serve.agent_pids.lock() {
             *held = Arc::new(pids);
         }

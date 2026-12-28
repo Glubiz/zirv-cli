@@ -6,6 +6,8 @@
 //! Wrap may submit compact/restart actions only at verified idle, and may
 //! submit one labelled mail advisory at verified idle. Mail bodies never enter
 //! the pty; only the session itself consumes mail with `zirv ctx inbox`.
+//! With `dash.web` on, `remote` also types the operator's own web-UI message,
+//! visibly labelled and only at verified idle.
 //! Nudges stay advisory. Mail errors must not degrade the session.
 
 use std::io::{IsTerminal, Read, Write};
@@ -45,6 +47,7 @@ mod mail_watch;
 mod pty_input;
 mod pump;
 mod relaunch;
+pub(in crate::commands::ctx) mod remote;
 mod supervision;
 
 pub use launch::{WrapArgs, run_with};
@@ -449,6 +452,35 @@ mod tests {
     }
 
     pub(super) const DEBOUNCE: Duration = Duration::from_secs(3);
+
+    /// Web off serves nothing. Web on is the positive control: the same launch either binds its
+    /// socket or, under an agent (where the suite often runs), says why not.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_with_web_off_never_creates_a_control_socket() {
+        for web in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let state = StateDir::from_root(tmp.path().join("state"));
+            let script = fixture("stub-tui.sh").display().to_string();
+            let mut h = spawn_wrap(
+                &[
+                    ("ZIRV_CTX_DASH_WEB", web.to_string()),
+                    ("ZIRV_CTX_STATE_DIR", state.root().display().to_string()),
+                ],
+                &["sh", &script],
+            );
+            let seen = read_until(&mut h.reader, "stub-tui ready", Duration::from_secs(10));
+            assert!(seen.contains("stub-tui ready"), "got {seen:?}");
+            let pid = h.child.process_id().expect("pid");
+            let served = crate::commands::ctx::api::transport::Endpoint::for_control(&state, pid)
+                .path()
+                .exists();
+            let refused = seen.contains("web control unavailable");
+            assert_eq!(served || refused, web, "web={web}: {seen:?}");
+            h.writer.write_all(b"/exit\r").expect("write");
+            let _ = h.child.wait();
+        }
+    }
 
     #[cfg(unix)]
     #[test]

@@ -500,6 +500,12 @@ pub(super) fn challenge(stream: &mut TcpStream, shared: &Shared, request: &Reque
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    use super::super::super::super::config::CtxConfig;
+    #[cfg(unix)]
+    use super::super::super::super::wrap::InjectionState;
+    #[cfg(unix)]
+    use super::super::super::super::wrap::remote::{Gates, RemoteOwner, Tick};
+    #[cfg(unix)]
     use super::super::super::commands::{self, CommandReceiver, Reply, WebCommand};
     use super::super::super::control_sock::checks;
     #[cfg(unix)]
@@ -626,17 +632,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A browser's `GET /api/session/abcd1234/screen`, on its own thread, read to the end.
-    fn browser_screen(port: u16, query: &str) -> std::thread::JoinHandle<String> {
+    /// Sends a browser's `GET /api/session/abcd1234/screen`; the caller reads the stream.
+    fn request_screen(port: u16, query: &str, read_timeout: Duration) -> TcpStream {
         let raw = format!(
             "GET /api/session/abcd1234/screen{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
         );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(read_timeout))
+            .expect("timeout");
+        std::io::Write::write_all(&mut stream, raw.as_bytes()).expect("write");
+        stream
+    }
+
+    #[cfg(unix)]
+    /// [`request_screen`] on its own thread, read to the end.
+    fn browser_screen(port: u16, query: &str) -> std::thread::JoinHandle<String> {
+        let query = query.to_string();
         std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .expect("timeout");
-            std::io::Write::write_all(&mut stream, raw.as_bytes()).expect("write");
+            let mut stream = request_screen(port, &query, Duration::from_secs(10));
             // Bounded overall: a stream that wrongly stays open keeps pinging and never ends.
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut out = Vec::new();
@@ -670,6 +684,158 @@ mod tests {
         wait_until("the owner's watch", || {
             !owner.board.watched(Instant::now()).is_empty()
         });
+    }
+
+    // A `zirv ctx wrap` as the owner: the host treats it exactly as another dashboard.
+
+    #[cfg(unix)]
+    fn wrap_owner(fx: &Fixture) -> RemoteOwner {
+        let mut cfg = CtxConfig::default();
+        cfg.dash.web_port = fx.port;
+        RemoteOwner::start_with(
+            &cfg,
+            &fx.shared.state,
+            std::process::id(),
+            "abcd1234",
+            (20, 4),
+            "claude",
+            Gates {
+                self_check: &|| true,
+                checks: checks(true),
+                signal_bound: true,
+                no_supervise: false,
+            },
+        )
+        .expect("starts")
+        .expect("serves")
+    }
+
+    #[cfg(unix)]
+    fn granted_wrap(fx: &Fixture) -> RemoteOwner {
+        let owner = wrap_owner(fx);
+        let me = std::process::id();
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the wrap's grant", || fx.shared.links.is_trusted(me));
+        list_foreign(fx);
+        owner
+    }
+
+    /// Ticks the wrap as its pump does until the browser has its answer; returns what was typed.
+    #[cfg(unix)]
+    fn tick_until_answered(
+        owner: &mut RemoteOwner,
+        browser: std::thread::JoinHandle<String>,
+    ) -> (String, Vec<u8>) {
+        let typed = Typed::default();
+        let writer: Arc<Mutex<Box<dyn std::io::Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(typed.clone())));
+        let mut supervision = InjectionState::new();
+        wait_until("the browser's reply", || {
+            owner.tick(Tick {
+                writer: &writer,
+                supervision: &mut supervision,
+                turn_signal: true,
+                debounce: Duration::from_millis(500),
+                idle_quiet: Duration::from_secs(10),
+                other_pending: false,
+                other_typed: false,
+                now: Instant::now(),
+            });
+            browser.is_finished()
+        });
+        let bytes = typed.0.lock().expect("lock").clone();
+        (browser.join().expect("browser"), bytes)
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Typed(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(unix)]
+    impl std::io::Write for Typed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_owner_is_granted_class_a_by_the_host() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let _owner = granted_wrap(&fx);
+        assert!(fx.shared.links.is_trusted(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_screen_streams_to_the_host_page() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_wrap(&fx);
+        owner.tap().feed(b"hello");
+        let mut stream = request_screen(fx.port, &format!("?k={KEY}"), Duration::from_millis(100));
+        let mut body = Vec::new();
+        let mut buf = [0u8; 4096];
+        wait_until("the screen on the page", || {
+            if let Ok(n) = std::io::Read::read(&mut stream, &mut buf) {
+                body.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&body);
+            text.contains("event: screen\n") && text.contains("hello")
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_wrap_owner_ends_the_hosts_screen() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = granted_wrap(&fx);
+        let browser = browser_screen(fx.port, &format!("?k={KEY}"));
+        std::thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        drop(owner);
+        let body = browser.join().expect("browser");
+        assert!(
+            body.contains("event: unavailable\n") || body.contains("event: ended\n"),
+            "{body}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forwarded_send_to_a_wrap_is_queued_not_mailed() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let mut owner = granted_wrap(&fx);
+        let (response, typed) = tick_until_answered(&mut owner, browser_send(fx.port, "hi"));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("nudge queued"), "{response}");
+        assert!(typed.is_empty(), "no turn signal yet, so nothing is typed");
+        assert_eq!(fx.control_rx.pending(), None, "the host mailed nothing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forwarded_interrupt_reaches_the_wrap_writer() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let mut owner = granted_wrap(&fx);
+        let port = fx.port;
+        let browser = std::thread::spawn(move || {
+            exchange(
+                port,
+                format!(
+                    "POST /api/session/abcd1234/interrupt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {KEY}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+        });
+        let (response, typed) = tick_until_answered(&mut owner, browser);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(typed, b"\x1b");
     }
 
     #[cfg(unix)]
