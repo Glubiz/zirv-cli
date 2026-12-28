@@ -96,6 +96,14 @@ impl Endpoint {
         }
     }
 
+    /// `<state>/s/c<pid>.sock`: the control socket of the dashboard with this pid. Like every
+    /// endpoint here it is derived from the state dir only.
+    pub fn for_control(state: &StateDir, pid: u32) -> Self {
+        Self {
+            path: state.sockets().join(format!("c{pid}.sock")),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -113,6 +121,8 @@ impl Endpoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Peer {
     pub uid: Option<u32>,
+    /// The peer process, where the platform says so (unix only). Class-A control trusts by pid.
+    pub pid: Option<u32>,
 }
 
 impl Peer {
@@ -149,6 +159,8 @@ pub struct Connection {
     writer: Box<dyn Write + Send>,
     peer: Peer,
     read_deadline: ReadDeadline,
+    /// Sets how long one write may block; `None` where the transport cannot (Windows pipes).
+    write_timeout: Option<Box<dyn Fn(Option<std::time::Duration>) + Send>>,
 }
 
 /// The instant after which reads fail; shared with a reader that enforces it (`imp::DeadlineReader`).
@@ -169,6 +181,15 @@ impl Connection {
             writer,
             peer,
             read_deadline: ReadDeadline::default(),
+            write_timeout: None,
+        }
+    }
+
+    /// Fails each later write that blocks longer than `limit` (a peer that stopped reading);
+    /// `None` lifts it. A no-op where the transport has no such control.
+    pub fn set_write_timeout(&self, limit: Option<std::time::Duration>) {
+        if let Some(set) = &self.write_timeout {
+            set(limit);
         }
     }
 
@@ -187,15 +208,18 @@ impl Connection {
     /// Reads one NDJSON line. `Ok(None)` is a clean end of stream. A line
     /// longer than [`MAX_FRAME_BYTES`] is an error, not a silent truncation.
     pub fn read_line(&mut self) -> CtxResult<Option<String>> {
+        self.read_line_max(MAX_FRAME_BYTES)
+    }
+
+    /// [`Self::read_line`] with a smaller cap, for a peer that is not yet trusted.
+    pub fn read_line_max(&mut self, max: u64) -> CtxResult<Option<String>> {
         let mut line = String::new();
-        let read = (&mut self.reader)
-            .take(MAX_FRAME_BYTES)
-            .read_line(&mut line)?;
+        let read = (&mut self.reader).take(max).read_line(&mut line)?;
         if read == 0 {
             return Ok(None);
         }
-        if read as u64 == MAX_FRAME_BYTES && !line.ends_with('\n') {
-            return Err(format!("frame exceeds {MAX_FRAME_BYTES} bytes").into());
+        if read as u64 == max && !line.ends_with('\n') {
+            return Err(format!("frame exceeds {max} bytes").into());
         }
         Ok(Some(line))
     }
@@ -216,7 +240,7 @@ impl Connection {
     }
 
     /// Sends bytes as-is, so a test can be a peer that never completes its frame.
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub fn write_raw(&mut self, bytes: &[u8]) -> CtxResult<()> {
         self.writer.write_all(bytes)?;
         self.writer.flush()?;
@@ -299,14 +323,19 @@ mod imp {
     fn connection_from(stream: UnixStream) -> CtxResult<Connection> {
         let peer = Peer {
             uid: peer_uid(&stream),
+            pid: crate::commands::ctx::approvals::peer_pid(&stream),
         };
         let deadline = super::ReadDeadline::default();
         let reader = DeadlineReader {
             stream: stream.try_clone()?,
             deadline: std::sync::Arc::clone(&deadline),
         };
+        let timeout_stream = stream.try_clone()?;
         let mut connection = Connection::new(Box::new(reader), Box::new(stream), peer);
         connection.read_deadline = deadline;
+        connection.write_timeout = Some(Box::new(move |limit| {
+            let _ = timeout_stream.set_write_timeout(limit);
+        }));
         Ok(connection)
     }
 
@@ -371,6 +400,25 @@ mod imp {
         pub fn accept(&self) -> CtxResult<Connection> {
             let (stream, _) = self.listener.accept()?;
             connection_from(stream)
+        }
+
+        /// Makes [`Self::try_accept`] return at once when nobody is waiting, so a server can poll its
+        /// stop flag instead of depending on a wake-up connection to a path that may be gone.
+        pub fn set_nonblocking(&self, on: bool) -> CtxResult<()> {
+            Ok(self.listener.set_nonblocking(on)?)
+        }
+
+        /// `accept` for a non-blocking listener: `Ok(None)` when no connection is waiting.
+        pub fn try_accept(&self) -> CtxResult<Option<Connection>> {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    // BSD-derived systems hand the accepted socket the listener's O_NONBLOCK.
+                    stream.set_nonblocking(false)?;
+                    connection_from(stream).map(Some)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(error.into()),
+            }
         }
 
         /// Wakes a thread blocked in [`Self::accept`] so a server can stop.
@@ -629,7 +677,14 @@ mod imp {
             file: file.try_clone()?,
             deadline: std::sync::Arc::clone(&deadline),
         };
-        let mut connection = Connection::new(Box::new(reader), Box::new(file), Peer { uid: None });
+        let mut connection = Connection::new(
+            Box::new(reader),
+            Box::new(file),
+            Peer {
+                uid: None,
+                pid: None,
+            },
+        );
         connection.read_deadline = deadline;
         Ok(connection)
     }
@@ -766,6 +821,15 @@ mod imp {
             connection_from(instance)
         }
 
+        pub fn set_nonblocking(&self, _on: bool) -> CtxResult<()> {
+            Ok(())
+        }
+
+        /// Blocking on Windows: the control socket is never bound there.
+        pub fn try_accept(&self) -> CtxResult<Option<Connection>> {
+            self.accept().map(Some)
+        }
+
         /// Wakes a thread blocked in [`Self::accept`]. Opening and closing
         /// the client end is the only portable way to release a blocking
         /// `ConnectNamedPipe`.
@@ -843,6 +907,14 @@ mod imp {
             Err("the runtime API needs a unix domain socket or a Windows named pipe".into())
         }
 
+        pub fn set_nonblocking(&self, _on: bool) -> CtxResult<()> {
+            Ok(())
+        }
+
+        pub fn try_accept(&self) -> CtxResult<Option<Connection>> {
+            self.accept().map(Some)
+        }
+
         pub fn wake(&self) {}
     }
 
@@ -883,10 +955,34 @@ mod tests {
     /// connect to its own endpoint.
     #[test]
     fn peer_credentials_refuse_another_user_and_tolerate_an_unknown_one() {
-        assert!(Peer { uid: Some(501) }.is_same_user(Some(501)));
-        assert!(!Peer { uid: Some(502) }.is_same_user(Some(501)));
-        assert!(Peer { uid: None }.is_same_user(Some(501)));
-        assert!(Peer { uid: Some(502) }.is_same_user(None));
+        assert!(
+            Peer {
+                uid: Some(501),
+                pid: None
+            }
+            .is_same_user(Some(501))
+        );
+        assert!(
+            !Peer {
+                uid: Some(502),
+                pid: None
+            }
+            .is_same_user(Some(501))
+        );
+        assert!(
+            Peer {
+                uid: None,
+                pid: None
+            }
+            .is_same_user(Some(501))
+        );
+        assert!(
+            Peer {
+                uid: Some(502),
+                pid: None
+            }
+            .is_same_user(None)
+        );
     }
 
     /// A round trip over the REAL transport of whichever platform this is
@@ -969,6 +1065,60 @@ mod tests {
         drop(listener);
         assert_eq!(socket_mode, 0o600, "the socket must be owner-only");
         assert_eq!(dir_mode, 0o700, "its directory must be owner-only");
+    }
+
+    /// Class A trusts a peer by pid, so both ends of a real connection must
+    /// learn the other's pid. In-process, both are this process.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_peer_reports_its_pid_on_both_ends() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let endpoint = Endpoint::at(tmp.path().join("s").join("api.sock"));
+        let listener = Listener::bind(&endpoint).expect("bind");
+        let server = std::thread::spawn(move || {
+            let connection = listener.accept().expect("accept");
+            let peer = connection.peer();
+            drop(connection);
+            drop(listener);
+            peer
+        });
+        let client = connect(&endpoint).expect("connect");
+        let client_sees = client.peer();
+        drop(client);
+        let server_sees = server.join().expect("server thread");
+        assert_eq!(server_sees.pid, Some(std::process::id()));
+        assert_eq!(client_sees.pid, Some(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_read_refuses_an_over_long_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let endpoint = Endpoint::at(tmp.path().join("s").join("api.sock"));
+        let listener = Listener::bind(&endpoint).expect("bind");
+        let server = std::thread::spawn(move || {
+            let mut connection = listener.accept().expect("accept");
+            let short = connection.read_line_max(16).expect("a short line fits");
+            let long = connection.read_line_max(16);
+            drop(listener);
+            (short, long.is_err())
+        });
+        let mut client = connect(&endpoint).expect("connect");
+        client.write_raw(b"ok\n").expect("write");
+        client.write_raw(&[b'x'; 64]).expect("write");
+        client.write_raw(b"\n").expect("write");
+        let (short, long_refused) = server.join().expect("server thread");
+        assert_eq!(short.as_deref(), Some("ok\n"));
+        assert!(long_refused, "a line past the cap is an error");
+    }
+
+    #[test]
+    fn the_control_endpoint_is_named_by_pid_inside_the_state_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().to_path_buf());
+        let endpoint = Endpoint::for_control(&state, 4242);
+        assert_eq!(endpoint.path(), state.sockets().join("c4242.sock"));
+        assert!(endpoint.path().starts_with(state.root()));
     }
 
     /// The peer-credential check runs against a REAL connection from this

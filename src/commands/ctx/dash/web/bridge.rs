@@ -10,7 +10,7 @@ use super::view::OverviewInput;
 /// How long a screen counts as watched after its stream last asked for it.
 const WATCH_TTL: Duration = Duration::from_secs(5);
 
-pub(super) enum Wait<T> {
+pub(in crate::commands::ctx::dash) enum Wait<T> {
     New(u64, T),
     Timeout,
     Stopped,
@@ -31,7 +31,7 @@ struct Inner {
 }
 
 #[derive(Default)]
-pub(super) struct Bridge {
+pub(in crate::commands::ctx::dash) struct Bridge {
     inner: Mutex<Inner>,
     changed: Condvar,
 }
@@ -51,7 +51,7 @@ impl Bridge {
         }
     }
 
-    pub(super) fn stop(&self) {
+    pub(in crate::commands::ctx::dash) fn stop(&self) {
         self.lock().stopped = true;
         self.changed.notify_all();
     }
@@ -67,6 +67,12 @@ impl Bridge {
         inner.input = Some(Arc::new(input));
         inner.input_version += 1;
         drop(inner);
+        self.changed.notify_all();
+    }
+
+    /// Makes the builder rebuild from the same inputs (something it reads elsewhere changed).
+    pub(super) fn poke(&self) {
+        self.lock().input_version += 1;
         self.changed.notify_all();
     }
 
@@ -93,7 +99,7 @@ impl Bridge {
         }
     }
 
-    pub(super) fn set_overview(&self, json: String) {
+    pub(in crate::commands::ctx::dash) fn set_overview(&self, json: String) {
         let mut inner = self.lock();
         if inner.overview.as_deref() == Some(json.as_str()) {
             return;
@@ -104,13 +110,17 @@ impl Bridge {
         self.changed.notify_all();
     }
 
-    pub(super) fn overview(&self) -> Option<(u64, Arc<str>)> {
+    pub(in crate::commands::ctx::dash) fn overview(&self) -> Option<(u64, Arc<str>)> {
         let inner = self.lock();
         Some((inner.overview_version, inner.overview.clone()?))
     }
 
     /// Blocks until the overview is newer than `seen`, the timeout passes or the server stops.
-    pub(super) fn wait_overview(&self, seen: u64, timeout: Duration) -> Wait<Arc<str>> {
+    pub(in crate::commands::ctx::dash) fn wait_overview(
+        &self,
+        seen: u64,
+        timeout: Duration,
+    ) -> Wait<Arc<str>> {
         let deadline = Instant::now() + timeout;
         let mut inner = self.lock();
         loop {
