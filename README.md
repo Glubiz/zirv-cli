@@ -663,13 +663,13 @@ channel, never a seat.
 ##### Web UI
 
 While a dashboard has a live pane, it also serves a local web page on
-`http://127.0.0.1:7676/` (`dash.web_port`): a read-only view of **every session
+`http://127.0.0.1:7676/` (`dash.web_port`): a view of **every session
 on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap`
 and headless sessions from the registry) with state, workflow progress, the
 current activity, the owner and the chat transcript (Claude and Codex, redacted,
 tool calls summarised). Panes of the hosting dashboard also get a live screen;
-foreign sessions never do. The page can also **control** the hosting dashboard
-(see Control below); it never grants more than the keyboard does.
+foreign sessions never do. The page can also **control** the hosting dashboard's
+own sessions (see Control below); it never grants more than the keyboard does.
 
 - **Lifecycle.** The server starts with the first live pane and stops, releasing
   the port, with the last (or when the dashboard exits). The port is the lock: a
@@ -728,14 +728,24 @@ foreign sessions never do. The page can also **control** the hosting dashboard
   {"status":"pending"}`. Refusals answer `{error, message}` with one status per kind:
   not found 404, read-only 403, bad request 400, conflict 409, pane cap 409, policy
   403, unavailable 503. `decision` is `allow_once` or `deny`: there is no way to ask
-  for "always" from the page. An allow-once must carry the `digest` of the exact
-  request text the page showed; if the live request differs, was released to its pane,
-  or its command was clipped at 600 columns, it is a 409 and is answered in the pane.
+  for "always" from the page. An allow-once needs everything the keyboard needs (the
+  request shown whole: not redacted, capped, multi-line or holding invisible Unicode)
+  and a command not clipped at 600 columns, and must carry the `digest` of the exact
+  request text the page showed; otherwise, or if the live request differs or was
+  released to its pane, it is a 409 and is answered in the pane. The digest proves the
+  request did not change after it was shown; it does not stop a holder of the key from
+  forging a request: the key is the boundary.
   A seat opened from the page asks its intake questions (clarify, plan card, model)
   in the page and in the dashboard overlay at once: the first answer wins, a late one
-  is a 409, and Cancel in either cancels the seat. Sessions outside the hosting
-  dashboard get mail (from the target's own repo) and stop only; interrupt and approve
-  are refused as read-only.
+  is a 409, and Cancel in either cancels the seat. Seats with `web = false` cannot be
+  driven from the page, nor can a new seat be opened from one. At most 64 commands wait
+  for the dashboard (more is a 503) and none is held while no seat is open. Sessions
+  outside the hosting dashboard get mail (sent from the repo directory in the target's
+  registry record when it exists, else the active seat's) and stop only; interrupt and
+  approve are refused as read-only. A foreign stop runs off the dashboard loop (it can
+  wait seconds for the process to die, so the page may see 202 first) and only signals a
+  pid that is a zirv process or whose start time matches the record, else 409 "not a
+  zirv session".
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does

@@ -23,6 +23,7 @@
   var intakeEl = null;
   var intakeId = null;
   var intakeDone = null;
+  var intakeReturn = null;
   // What the overview forms hold, so a re-render keeps what was typed.
   var formState = { open: false, repo: "", agent: "", task: "", seat: "", wAgent: "", prompt: "" };
 
@@ -89,17 +90,19 @@
   // Shows what a POST came back with: done, still pending (202), refused, or a bad key.
   function report(el, res, okText) {
     var data = res.data || {};
-    if (res.code === 200) { setStatus(el, "ok", data.message || okText); return true; }
+    if (res.code === 200) { setStatus(el, "ok", data.message || okText); return "done"; }
+    // 202 is not success: the dashboard has not run it yet, so nothing is cleared or closed.
     if (res.code === 202) {
-      setStatus(el, "warn", data.status === "pending" ? "The dashboard has not answered yet. Look at the session before sending again." : (data.message || okText));
-      return true;
+      setStatus(el, "warn", data.status === "pending" ? "Pending: the dashboard has not answered yet. Look at the session before sending again." : (data.message || okText));
+      return "pending";
     }
-    if (res.code === 401) { clearKey(); keyScreen("Enter the key again."); return false; }
+    if (res.code === 401) { clearKey(); keyScreen("Enter the key again."); return "refused"; }
     setStatus(el, "bad", data.message || data.error || ("Refused (" + res.code + ")"));
-    return false;
+    return res.code === 409 ? "conflict" : "refused";
   }
 
-  // Posts, keeping the buttons off while it runs. Resolves true when the dashboard took it.
+  // Posts, keeping the buttons off while it runs. Resolves "done" (200), "pending" (202),
+  // "conflict" (409) or "refused".
   function act(path, payload, statusEl, buttons, okText) {
     buttons.forEach(function (b) { b.disabled = true; });
     setStatus(statusEl, "busy", "Sending");
@@ -107,7 +110,7 @@
       return report(statusEl, res, okText);
     }).catch(function () {
       setStatus(statusEl, "bad", "Could not reach the server. It may have stopped; this page reconnects on its own.");
-      return false;
+      return "refused";
     }).then(function (taken) {
       buttons.forEach(function (b) { b.disabled = false; });
       return taken;
@@ -316,8 +319,8 @@
     seatForm.addEventListener("submit", function (ev) {
       ev.preventDefault();
       if (!repo.value.trim()) { setStatus(seatStatus, "bad", "Type the repo directory first."); return; }
-      act("/api/seats", { repo: repo.value, agent: agent.value, task: task.value }, seatStatus, [seatBtn], "Opening").then(function (taken) {
-        if (taken) { formState.repo = ""; formState.agent = ""; formState.task = ""; repo.value = ""; agent.value = ""; task.value = ""; }
+      act("/api/seats", { repo: repo.value, agent: agent.value, task: task.value }, seatStatus, [seatBtn], "Opening").then(function (state) {
+        if (state === "done") { formState.repo = ""; formState.agent = ""; formState.task = ""; repo.value = ""; agent.value = ""; task.value = ""; }
       });
     });
 
@@ -344,8 +347,8 @@
     workerForm.addEventListener("submit", function (ev) {
       ev.preventDefault();
       if (!prompt.value.trim()) { setStatus(workerStatus, "bad", "Say what the worker should do."); return; }
-      act("/api/seats/" + encodeURIComponent(seat.value) + "/workers", { agent: wAgent.value, prompt: prompt.value }, workerStatus, [workerBtn], "Started").then(function (taken) {
-        if (taken) { formState.prompt = ""; prompt.value = ""; }
+      act("/api/seats/" + encodeURIComponent(seat.value) + "/workers", { agent: wAgent.value, prompt: prompt.value }, workerStatus, [workerBtn], "Started").then(function (state) {
+        if (state === "done") { formState.prompt = ""; prompt.value = ""; }
       });
     });
     det.appendChild(h("div", { class: "form-row" }, seatForm, workerForm));
@@ -354,7 +357,12 @@
 
   // ---- the seat-intake question, asked here and in the dashboard -------------------------
   function closeIntake() {
-    if (intakeEl) { intakeEl.remove(); intakeEl = null; }
+    if (intakeEl) {
+      intakeEl.remove();
+      intakeEl = null;
+      if (intakeReturn && document.body.contains(intakeReturn)) { intakeReturn.focus(); }
+      intakeReturn = null;
+    }
     // The overview may still list a question for a moment after it was answered: never reopen it.
     if (intakeId !== null) { intakeDone = intakeId; }
     intakeId = null;
@@ -370,9 +378,10 @@
     q.lines.forEach(function (line) { body.appendChild(h("p", { text: line })); });
     var buttons = [];
     function answer(payload, okText) {
-      act("/api/intake/" + encodeURIComponent(String(q.id)), { answer: payload }, status, buttons, okText).then(function (taken) {
-        // A 409 means the dashboard (or another tab) answered first: the question is gone either way.
-        if (taken || /already answered/.test(status.textContent)) { closeIntake(); }
+      act("/api/intake/" + encodeURIComponent(String(q.id)), { answer: payload }, status, buttons, okText).then(function (state) {
+        // 200: answered. 409: the dashboard (or another tab) answered first, so it is gone either
+        // way. 202 stays open, marked pending, and a refusal leaves it up to try again.
+        if (state === "done" || state === "conflict") { closeIntake(); }
       });
     }
     var cancel = h("button", { class: "btn", type: "button", text: "Cancel the seat" });
@@ -389,7 +398,7 @@
       form = h("form", { class: "form" }, field("intake-text", "Your answer", text), h("div", { class: "ctl-row" }, send, skip, cancel), status);
       form.addEventListener("submit", function (ev) {
         ev.preventDefault();
-        if (!text.value.trim()) { setStatus(status, "bad", "Type an answer, or skip."); return; }
+        if (!text.value) { setStatus(status, "bad", "Type an answer, or skip."); return; }
         answer({ action: "text", text: text.value }, "Answered");
       });
     } else {
@@ -416,9 +425,21 @@
         answer(payload, "Chosen");
       });
     }
-    intakeEl = h("section", { class: "dialog", role: "dialog", "aria-labelledby": "intake-h", "aria-describedby": "intake-d" },
+    intakeReturn = document.activeElement;
+    intakeEl = h("section", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "intake-h", "aria-describedby": "intake-d" },
       h("h2", { id: "intake-h", text: q.title }), h("div", { id: "intake-d" }, body), form,
       h("p", { class: "muted", text: "The dashboard shows the same question; whichever answer arrives first is used." }));
+    intakeEl.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") { ev.preventDefault(); cancel.click(); return; }
+      if (ev.key !== "Tab") { return; }
+      // Keep focus inside the dialog.
+      var items = Array.prototype.filter.call(intakeEl.querySelectorAll("button, input, select, textarea"), function (el) { return !el.disabled && !el.hidden && !el.closest("[hidden]"); });
+      if (!items.length) { return; }
+      var firstItem = items[0], lastItem = items[items.length - 1];
+      if (ev.shiftKey && document.activeElement === firstItem) { ev.preventDefault(); lastItem.focus(); }
+      else if (!ev.shiftKey && document.activeElement === lastItem) { ev.preventDefault(); firstItem.focus(); }
+      else if (items.indexOf(document.activeElement) < 0) { ev.preventDefault(); firstItem.focus(); }
+    });
     document.body.appendChild(intakeEl);
     if (first) { first.focus(); }
     announce("The dashboard is asking a question about a new seat");
@@ -563,8 +584,8 @@
     function submit() {
       if (!msg.value.trim()) { setStatus(msgStatus, "bad", "Type a message first."); return; }
       if (size() > MAX_MESSAGE) { return; }
-      act(base + "/send", { text: msg.value }, msgStatus, [sendBtn], "Sent").then(function (taken) {
-        if (taken) { msg.value = ""; size(); }
+      act(base + "/send", { text: msg.value }, msgStatus, [sendBtn], "Sent").then(function (state) {
+        if (state === "done") { msg.value = ""; size(); }
       });
     }
     msg.addEventListener("keydown", function (ev) {

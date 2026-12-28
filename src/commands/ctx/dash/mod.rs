@@ -542,6 +542,14 @@ fn run_dashboard_inner(
         if seats.is_empty() {
             // No live pane: the web server stops now, not when the next seat opens.
             web.tick(0, Instant::now());
+            // Nothing to act on: answer what the browser queued now, so no stale Send or Stop
+            // runs once a seat opens. The open intake question can still be answered.
+            commands::drain_without_seats(
+                &control_rx,
+                intake_open.as_ref().filter(|_| intake_reply.is_some()),
+                &mut intake_reply,
+                &mut overlay,
+            );
             // The last seat ended while another is still opening: stay up until it finishes.
             if seats::dashboard_is_done(&seats, &pending_seats) {
                 all_panes_ended = true;

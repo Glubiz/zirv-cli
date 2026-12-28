@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::screen::is_invisible_unicode as is_format_char;
 use super::state::{StateDir, now_secs};
 
 #[cfg(unix)]
@@ -220,10 +221,17 @@ fn is_safe_name(text: &str) -> bool {
 
 /// Strip control characters (terminal escapes included) and cap the width of untrusted text.
 pub fn clean(text: &str, max_cols: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let mut flat = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            flat.push(' ');
+        } else if is_format_char(c) {
+            // Invisible or reordering characters are drawn as their code point, never as themselves.
+            flat.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            flat.push(c);
+        }
+    }
     let squeezed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     if squeezed.chars().count() <= max_cols {
         return squeezed;
@@ -251,7 +259,8 @@ impl Request {
             short: short.to_string(),
             tool: clean(tool, FIELD_COLS),
             fully_shown: preview == clean(preview_source, usize::MAX)
-                && !preview_source.trim().contains('\n'),
+                && !preview_source.trim().contains('\n')
+                && !preview_source.chars().any(is_format_char),
             preview,
             ts: now_secs(),
             dash_pid,
@@ -338,6 +347,12 @@ impl Request {
     /// The full command is on offer: it was not clipped at `COMMAND_COLS`.
     pub fn command_complete(&self) -> bool {
         !(self.command.ends_with('\u{2026}') && self.command.chars().count() >= COMMAND_COLS)
+    }
+
+    /// Whether the browser may allow this request: what the keyboard needs (shown whole, not
+    /// redacted, capped or multi-line) plus a command that was not clipped, which is what the page shows.
+    pub fn web_allowable(&self) -> bool {
+        self.fully_shown && self.command_complete()
     }
 
     pub fn waited_secs(&self) -> u64 {
@@ -1095,7 +1110,7 @@ impl Hub {
         };
         if decision == Decision::Allow {
             let request = &self.items[pos].request;
-            if !request.command_complete() {
+            if !request.web_allowable() {
                 return Resolved::NotFullyShown;
             }
             if request.digest() != digest {
@@ -1683,6 +1698,48 @@ mod tests {
             receivers.push(rx);
         }
         (hub, receivers)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_allow_refuses_a_multi_line_or_redacted_request() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let secret = "export TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD && deploy";
+        let sources = ["ls\nrm -rf ~/x", secret];
+        for source in sources {
+            let req = Request::new("aaaa", "Bash", source, source, 1);
+            assert!(!req.fully_shown, "{source:?} is not shown whole");
+            let digest = req.digest();
+            let mut hub = hub_with(vec![(1, req)], tmp.path());
+            let (tx, rx) = mpsc::channel();
+            hub.items[0].reply = Some(tx);
+            assert_eq!(
+                hub.resolve_conn(1, "aaaa", Decision::Allow, &digest),
+                Resolved::NotFullyShown,
+                "{source:?}"
+            );
+            assert!(rx.try_recv().is_err(), "the hook heard nothing");
+            // Denying it is still fine.
+            assert_eq!(
+                hub.resolve_conn(1, "aaaa", Decision::Deny, ""),
+                Resolved::Sent
+            );
+        }
+    }
+
+    #[test]
+    fn bidi_or_zero_width_characters_block_allow() {
+        for source in ["ls \u{202E}txt.exe", "ls\u{200B}-la", "ls \u{FEFF}a"] {
+            let req = Request::new("aaaa", "Bash", source, source, 1);
+            assert!(!req.fully_shown, "{source:?}");
+            assert!(!req.web_allowable(), "{source:?}");
+            assert!(
+                !req.command.chars().any(is_format_char),
+                "the character is never passed on: {}",
+                req.command
+            );
+        }
+        assert!(Request::new("aaaa", "Bash", "ls -la", "ls -la", 1).web_allowable());
     }
 
     #[cfg(unix)]

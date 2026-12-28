@@ -35,6 +35,9 @@ pub(super) const MAX_MESSAGE_BYTES: usize = 4096;
 /// Most commands applied in one tick, so a flood from the browser cannot starve the event loop.
 const MAX_PER_TICK: usize = 32;
 
+/// Commands that may wait for the loop; past it the browser is told to try again.
+const QUEUE_CAP: usize = 64;
+
 /// What the browser may ask for. Never raw keystrokes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WebCommand {
@@ -144,15 +147,23 @@ pub(super) struct Envelope {
 
 /// The web server's end: cheap to clone, one per connection if it likes.
 #[derive(Clone)]
-pub(super) struct CommandSender(mpsc::Sender<Envelope>);
+pub(super) struct CommandSender(mpsc::SyncSender<Envelope>);
 
 impl CommandSender {
     /// Queue a command; the receiver yields its outcome once the dashboard has run it.
     pub(super) fn submit(&self, command: WebCommand) -> Result<mpsc::Receiver<Outcome>, Refusal> {
         let (reply, outcome) = mpsc::channel();
         self.0
-            .send(Envelope { command, reply })
-            .map_err(|_| Refusal::new(RefusalKind::Unavailable, "the dashboard is not running"))?;
+            .try_send(Envelope { command, reply })
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => Refusal::new(
+                    RefusalKind::Unavailable,
+                    "the dashboard has too many commands waiting; try again in a moment",
+                ),
+                mpsc::TrySendError::Disconnected(_) => {
+                    Refusal::new(RefusalKind::Unavailable, "the dashboard is not running")
+                }
+            })?;
         Ok(outcome)
     }
 }
@@ -177,7 +188,7 @@ impl CommandReceiver {
 }
 
 pub(super) fn channel() -> (CommandSender, CommandReceiver) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
     (CommandSender(tx), CommandReceiver(rx))
 }
 
@@ -208,8 +219,42 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
         let Ok(Envelope { command, reply }) = rx.0.try_recv() else {
             return;
         };
+        // A foreign stop can wait seconds for the process to die: it runs off the loop thread
+        // and answers on its own; every other command is quick and runs here.
+        if let WebCommand::Stop { short } = &command
+            && own_seat(cx.seats, short).is_none()
+        {
+            stop_foreign(short, cx, reply);
+            continue;
+        }
         // A browser that stopped waiting is no reason to skip the command.
         let _ = reply.send(apply(command, cx));
+    }
+}
+
+/// The drain while no seat is open (the last one ended and another is still opening): there is
+/// nothing to act on, so every command is answered at once instead of queueing to run late.
+/// Only the answer to the open intake question still works: both overlay and browser show it.
+pub(super) fn drain_without_seats(
+    rx: &CommandReceiver,
+    intake_open: Option<&OpenIntake>,
+    intake_reply: &mut Option<mpsc::Sender<IntakeAnswer>>,
+    overlay: &mut ui::Overlay,
+) {
+    for _ in 0..MAX_PER_TICK {
+        let Ok(Envelope { command, reply }) = rx.0.try_recv() else {
+            return;
+        };
+        let outcome = match command {
+            WebCommand::IntakeAnswer { id, answer } => {
+                intake_answer(id, answer, intake_open, intake_reply, overlay)
+            }
+            _ => Err(Refusal::new(
+                RefusalKind::Unavailable,
+                "no seat is open right now",
+            )),
+        };
+        let _ = reply.send(outcome);
     }
 }
 
@@ -316,7 +361,9 @@ fn apply(command: WebCommand, cx: &mut Control<'_, '_>) -> Outcome {
             agent,
             prompt,
         } => new_worker(&seat, agent, prompt, cx),
-        WebCommand::IntakeAnswer { id, answer } => intake_answer(id, answer, cx),
+        WebCommand::IntakeAnswer { id, answer } => {
+            intake_answer(id, answer, cx.intake_open, cx.intake_reply, cx.overlay)
+        }
     }
 }
 
@@ -432,23 +479,73 @@ fn stop(short: &str, cx: &mut Control<'_, '_>) -> Outcome {
             )),
         };
     }
+    Err(not_found(short))
+}
+
+/// Stops another process's session. The kill can take seconds (SIGTERM, a grace period, SIGKILL),
+/// so after the checks it runs on its own thread and answers `reply` when it is over.
+fn stop_foreign(short: &str, cx: &mut Control<'_, '_>, reply: mpsc::Sender<Outcome>) {
+    let refuse = |refusal: Refusal| {
+        let _ = reply.send(Err(refusal));
+    };
     let Some(record) = foreign_record(cx.state, short) else {
-        return Err(not_found(short));
+        return refuse(not_found(short));
     };
     // Never the dashboard's own process, whatever the registry says.
     if record.pid == std::process::id() {
-        return Err(Refusal::new(
+        return refuse(Refusal::new(
             RefusalKind::Conflict,
             "that is this dashboard itself; quit it from its own terminal",
         ));
     }
+    // The registry is a file anyone may write: only signal a pid that is zirv itself, or one that
+    // started when the record says it did.
+    if !stop_target_is_zirv_session(&record) {
+        return refuse(Refusal::new(
+            RefusalKind::Conflict,
+            format!("pid {} is not a zirv session", record.pid),
+        ));
+    }
+    // The kill's own environment lookups: only the two keys it reads, copied for the thread.
+    let keep: std::collections::HashMap<String, String> =
+        [super::super::state::STATE_ENV, spawnreq::DASH_REQUESTS_ENV]
+            .into_iter()
+            .filter_map(|key| Some((key.to_string(), (cx.env)(key)?)))
+            .collect();
     let args = KillArgs {
         prefix: short.to_string(),
     };
-    let mut out = Vec::new();
-    sessions::run_kill_with(&args, &mut out, cx.env)
-        .map_err(|e| Refusal::new(RefusalKind::Conflict, e.to_string()))?;
-    Ok(Reply::Done(first_line(&out, "stopped")))
+    let spawned = std::thread::Builder::new()
+        .name("web-foreign-stop".to_string())
+        .spawn({
+            let reply = reply.clone();
+            move || {
+                let mut out = Vec::new();
+                let outcome = sessions::run_kill_with(&args, &mut out, &|k| keep.get(k).cloned())
+                    .map(|_| Reply::Done(first_line(&out, "stopped")))
+                    .map_err(|e| Refusal::new(RefusalKind::Conflict, e.to_string()));
+                let _ = reply.send(outcome);
+            }
+        });
+    if spawned.is_err() {
+        refuse(Refusal::new(
+            RefusalKind::Unavailable,
+            "could not start the stop",
+        ));
+    }
+}
+
+/// Whether the pid in a registry record is a zirv process, or at least the process that registered.
+fn stop_target_is_zirv_session(record: &sessions::Record) -> bool {
+    match super::super::proc_tree::pid_is_zirv(record.pid) {
+        Some(true) | None => true,
+        Some(false) => {
+            let current = sessions::process_start_secs(record.pid);
+            record.start_time.is_some()
+                && current.is_some()
+                && !sessions::start_time_disambiguates_dead(record.start_time, current)
+        }
+    }
 }
 
 fn approve(conn: u64, short: &str, allow: bool, digest: &str, cx: &mut Control<'_, '_>) -> Outcome {
@@ -498,17 +595,23 @@ fn approve(conn: u64, short: &str, allow: bool, digest: &str, cx: &mut Control<'
 
 /// Answer the open intake question from the browser. The overlay and the browser share one reply
 /// channel: the first answer takes it and closes the overlay, every later one is a conflict.
-fn intake_answer(id: u64, answer: WebAnswer, cx: &mut Control<'_, '_>) -> Outcome {
+fn intake_answer(
+    id: u64,
+    answer: WebAnswer,
+    intake_open: Option<&OpenIntake>,
+    intake_reply: &mut Option<mpsc::Sender<IntakeAnswer>>,
+    overlay: &mut ui::Overlay,
+) -> Outcome {
     let late = || {
         Refusal::new(
             RefusalKind::Conflict,
             "that question was already answered or is gone",
         )
     };
-    let Some(open) = cx.intake_open.filter(|open| open.id == id) else {
+    let Some(open) = intake_open.filter(|open| open.id == id) else {
         return Err(late());
     };
-    if cx.intake_reply.is_none() {
+    if intake_reply.is_none() {
         return Err(late());
     }
     let answer = match (answer, &open.question) {
@@ -542,11 +645,11 @@ fn intake_answer(id: u64, answer: WebAnswer, cx: &mut Control<'_, '_>) -> Outcom
             ));
         }
     };
-    if let Some(reply) = cx.intake_reply.take() {
+    if let Some(reply) = intake_reply.take() {
         let _ = reply.send(answer);
     }
-    if matches!(cx.overlay, ui::Overlay::SeatIntake(_)) {
-        *cx.overlay = ui::Overlay::None;
+    if matches!(overlay, ui::Overlay::SeatIntake(_)) {
+        *overlay = ui::Overlay::None;
     }
     Ok(Reply::Done("answered".to_string()))
 }
@@ -608,9 +711,15 @@ fn new_seat(
             "another seat operation is waiting; try again in a moment",
         ));
     }
-    let Some(base) = cx.seats.get(cx.active).map(|seat| seat.repo.clone()) else {
+    let Some(active) = cx.seats.get(cx.active) else {
         return Err(Refusal::new(RefusalKind::Unavailable, "no seat is open"));
     };
+    // The new seat is resolved relative to the active one: if that one opted out of the web UI,
+    // so does everything opened from it here.
+    if !active.cfg.dash.web {
+        return Err(Refusal::new(RefusalKind::NotFound, "no seat is open"));
+    }
+    let base = active.repo.clone();
     let effect = new_seat_submission(
         repo,
         agent.as_deref().unwrap_or_default(),
@@ -646,7 +755,12 @@ fn new_worker(
             "a worker needs a prompt",
         ));
     }
-    let Some(index) = cx.seats.iter().position(|seat| seat.short == seat_key) else {
+    // A seat with the web UI off is not in the overview and cannot be driven from the page.
+    let Some(index) = cx
+        .seats
+        .iter()
+        .position(|seat| seat.short == seat_key && seat.cfg.dash.web)
+    else {
         return Err(Refusal::new(
             RefusalKind::NotFound,
             format!("no open seat {seat_key}"),
@@ -904,6 +1018,20 @@ mod tests {
         pending: &mut Option<SeatOp>,
         intake: &mut IntakeRig,
     ) -> Outcome {
+        // A foreign stop answers from its own thread, after the process is gone.
+        start_with(command, rig, seats, pending, intake)
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("the command was answered")
+    }
+
+    /// Submits and drains once, returning the reply channel without waiting on it.
+    fn start_with(
+        command: WebCommand,
+        rig: &Rig,
+        seats: &mut [DashSeat<'_>],
+        pending: &mut Option<SeatOp>,
+        intake: &mut IntakeRig,
+    ) -> mpsc::Receiver<Outcome> {
         let env = |k: &str| rig.env.get(k).cloned();
         let (tx, rx) = channel();
         let outcome = tx.submit(command).expect("queue");
@@ -924,7 +1052,7 @@ mod tests {
             notices: &mut notices,
         };
         drain(&rx, &mut cx);
-        outcome.try_recv().expect("the command was answered")
+        outcome
     }
 
     fn foreign_session(rig: &Rig, pid: u32) -> (SessionGuard, String) {
@@ -935,6 +1063,7 @@ mod tests {
             Verb::Exec,
         );
         record.pid = pid;
+        record.start_time = sessions::process_start_secs(pid);
         let short = record.short.clone();
         (SessionGuard::register(&rig.state, record), short)
     }
@@ -1328,5 +1457,167 @@ mod tests {
             RefusalKind::Conflict
         );
         assert!(other.reply.is_some(), "the open question is untouched");
+    }
+
+    #[test]
+    fn a_slow_foreign_stop_never_blocks_the_drain() {
+        let rig = rig();
+        // Ignores SIGTERM, so the stop has to wait out its grace period before it kills.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .spawn()
+            .expect("spawn a stubborn process");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (_guard, short) = foreign_session(&rig, child.id());
+        let mut pending = None;
+        let started = Instant::now();
+        let reply = start_with(
+            WebCommand::Stop { short },
+            &rig,
+            &mut [],
+            &mut pending,
+            &mut IntakeRig::none(),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the drain returned in {:?}",
+            started.elapsed()
+        );
+        assert!(
+            reply.try_recv().is_err(),
+            "not answered yet: still stopping"
+        );
+        let outcome = reply
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("answered once it is over");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_foreign_stop_refuses_a_pid_that_is_not_the_registered_process() {
+        let rig = rig();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        // The record claims a start time long before the process ran, and the process is no zirv.
+        let mut record = sessions::Record::new(
+            "eeeeeeee-2222-4333-8444-555555555555",
+            "claude",
+            &rig.repo,
+            Verb::Exec,
+        );
+        record.pid = child.id();
+        record.start_time = Some(1);
+        let short = record.short.clone();
+        let _guard = SessionGuard::register(&rig.state, record);
+        let mut pending = None;
+        let refusal = run(WebCommand::Stop { short }, &rig, &mut [], &mut pending)
+            .expect_err("not a zirv session");
+        assert_eq!(refusal.kind, RefusalKind::Conflict);
+        assert!(
+            refusal.message.contains("not a zirv session"),
+            "{}",
+            refusal.message
+        );
+        assert!(child.try_wait().expect("wait").is_none(), "still running");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_full_command_queue_is_refused() {
+        let (tx, rx) = channel();
+        let command = || WebCommand::Stop {
+            short: "abcd1234".to_string(),
+        };
+        let mut waiting = Vec::new();
+        for _ in 0..QUEUE_CAP {
+            waiting.push(tx.submit(command()).expect("room in the queue"));
+        }
+        let refusal = tx.submit(command()).expect_err("the queue is full");
+        assert_eq!(refusal.kind, RefusalKind::Unavailable);
+        // Draining makes room again.
+        assert!(rx.pending().is_some());
+        assert!(tx.submit(command()).is_ok());
+    }
+
+    #[test]
+    fn commands_while_no_seat_is_open_are_answered_not_queued() {
+        let (tx, rx) = channel();
+        let (mut intake, answers) = IntakeRig::clarify(5);
+        let stale = tx
+            .submit(WebCommand::Send {
+                short: "abcd1234".to_string(),
+                text: "stale".to_string(),
+            })
+            .expect("queued");
+        let stop = tx
+            .submit(WebCommand::Stop {
+                short: "abcd1234".to_string(),
+            })
+            .expect("queued");
+        let intake_answer = tx
+            .submit(WebCommand::IntakeAnswer {
+                id: 5,
+                answer: WebAnswer::Text("the parser".to_string()),
+            })
+            .expect("queued");
+        drain_without_seats(
+            &rx,
+            intake.open.as_ref(),
+            &mut intake.reply,
+            &mut intake.overlay,
+        );
+        for outcome in [stale, stop] {
+            let refusal = outcome
+                .try_recv()
+                .expect("answered at once")
+                .expect_err("refused");
+            assert_eq!(refusal.kind, RefusalKind::Unavailable);
+        }
+        assert!(intake_answer.try_recv().expect("answered").is_ok());
+        assert_eq!(
+            answers.try_recv(),
+            Ok(IntakeAnswer::Answer("the parser".to_string()))
+        );
+        assert!(rx.pending().is_none(), "nothing is left to run late");
+    }
+
+    #[test]
+    fn a_seat_with_the_web_ui_off_cannot_be_driven_from_the_page() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut cfg = CtxConfig::default();
+        cfg.dash.web = false;
+        let mut seats = vec![open_seat(&rig.state, &env, &rig.repo, &cfg)];
+        let key = seats[0].short.clone();
+        let mut pending = None;
+        let worker = run(
+            WebCommand::NewWorker {
+                seat: key,
+                agent: None,
+                prompt: "do it".to_string(),
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert_eq!(worker.expect_err("web off").kind, RefusalKind::NotFound);
+        let seat = run(
+            WebCommand::NewSeat {
+                repo: rig.repo.display().to_string(),
+                agent: None,
+                task: None,
+            },
+            &rig,
+            &mut seats,
+            &mut pending,
+        );
+        assert_eq!(seat.expect_err("web off").kind, RefusalKind::NotFound);
+        assert!(pending.is_none());
+        let _ = seats[0].panes[0].finish_shutdown();
     }
 }

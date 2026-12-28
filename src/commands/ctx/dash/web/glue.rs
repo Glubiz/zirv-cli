@@ -160,7 +160,7 @@ fn visible_approvals<'a>(
             reason: request.reason.clone(),
             outside_sandbox: request.outside_sandbox,
             digest: request.digest(),
-            complete: request.command_complete(),
+            complete: request.web_allowable(),
         })
         .collect()
 }
