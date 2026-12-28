@@ -1735,6 +1735,44 @@ mod tests {
     }
 
     #[test]
+    fn remote_commands_while_no_seat_is_open_are_answered_not_queued() {
+        let (tx, rx) = channel();
+        let (mut intake, _answers) = IntakeRig::clarify(5);
+        let outcomes: Vec<_> = [
+            WebCommand::Send {
+                short: "abcd1234".to_string(),
+                text: "late".to_string(),
+            },
+            WebCommand::Interrupt {
+                short: "abcd1234".to_string(),
+            },
+            WebCommand::Approve {
+                conn: 1,
+                short: "abcd1234".to_string(),
+                allow: true,
+                digest: "stale".to_string(),
+            },
+        ]
+        .into_iter()
+        .map(|command| tx.submit_remote(command).expect("queued"))
+        .collect();
+        drain_without_seats(
+            &rx,
+            intake.open.as_ref(),
+            &mut intake.reply,
+            &mut intake.overlay,
+        );
+        for outcome in outcomes {
+            let refusal = outcome
+                .try_recv()
+                .expect("answered at once")
+                .expect_err("refused");
+            assert_eq!(refusal.kind, RefusalKind::Unavailable);
+        }
+        assert!(rx.pending().is_none(), "nothing stays queued");
+    }
+
+    #[test]
     fn commands_while_no_seat_is_open_are_answered_not_queued() {
         let (tx, rx) = channel();
         let (mut intake, answers) = IntakeRig::clarify(5);

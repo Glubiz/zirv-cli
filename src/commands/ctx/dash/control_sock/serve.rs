@@ -540,6 +540,58 @@ mod tests {
         );
     }
 
+    fn live_connections(rig: &Rig) -> usize {
+        rig.server.serve.connections.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_stalled_or_trickling_peer_is_cut_off_and_frees_its_slot() {
+        let rig = rig(4_100_012, Relay::new("204 No Content"), checks(true));
+        // Half a hello line, then silence.
+        let mut half = dial(&rig);
+        half.set_read_deadline(Some(Duration::from_secs(5)));
+        half.write_raw(br#"{"op":"hel"#).expect("write");
+        // One byte at a time, never a newline: the deadline covers the whole line.
+        let mut trickle = dial(&rig);
+        trickle.set_read_deadline(Some(Duration::from_secs(5)));
+        let started = Instant::now();
+        while started.elapsed() < HELLO_WAIT + Duration::from_millis(600) {
+            if trickle.write_raw(b" ").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(frame(&mut half), None, "closed without a challenge");
+        assert!(rig.relay.posts.try_recv().is_err(), "nothing was POSTed");
+        assert!(
+            started.elapsed() < HELLO_WAIT + Duration::from_secs(2),
+            "cut off near the hello deadline"
+        );
+        let deadline = Instant::now() + WAIT;
+        while live_connections(&rig) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            live_connections(&rig),
+            0,
+            "no thread or slot is left pinned"
+        );
+        // And a faithful peer still gets through afterwards.
+        let mut c = dial(&rig);
+        assert_eq!(handshake(&rig, &mut c), Some(OwnerMsg::Granted));
+    }
+
+    #[test]
+    fn a_granted_peer_that_never_sends_an_op_is_closed() {
+        let rig = rig(4_100_013, Relay::new("204 No Content"), checks(true));
+        let mut c = dial(&rig);
+        assert_eq!(handshake(&rig, &mut c), Some(OwnerMsg::Granted));
+        let started = Instant::now();
+        assert_eq!(frame(&mut c), None, "closed without an op");
+        assert!(started.elapsed() < OP_WAIT + Duration::from_secs(2));
+        assert_eq!(rig.rx.pending(), None);
+    }
+
     #[test]
     fn a_granted_peer_reaches_the_loop_through_the_remote_path() {
         let rig = rig(4_100_006, Relay::new("204 No Content"), checks(true));
