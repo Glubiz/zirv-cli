@@ -368,9 +368,9 @@ fn draw_bar(bar: &mut BarRuntime, text: String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn test_bar(size: (u16, u16)) -> BarRuntime {
+    pub(in super::super) fn test_bar(size: (u16, u16)) -> BarRuntime {
         BarRuntime::new(
             super::super::chrome::Chrome {
                 banner: true,
@@ -613,12 +613,24 @@ mod tests {
 
     /// One pump tick: the flash moves on, then the bar is drawn if due.
     fn pump_tick(bar: &mut BarRuntime, state: &StateDir, input: Instant, now: Instant) -> String {
+        quiet_tick(bar, state, input, now, Duration::ZERO, now)
+    }
+
+    /// [`pump_tick`] with the child's last `output` and the `quiet` the flash waits for.
+    fn quiet_tick(
+        bar: &mut BarRuntime,
+        state: &StateDir,
+        input: Instant,
+        output: Instant,
+        quiet: Duration,
+        now: Instant,
+    ) -> String {
         bar.web_tick(
             Some(7676),
             || Some(KEY.to_string()),
             input,
-            now,
-            Duration::ZERO,
+            output,
+            quiet,
             now,
         );
         redraw_bar_if_due(bar, &InjectionState::new(), state, Path::new("."), now);
@@ -711,14 +723,7 @@ mod tests {
         let back = t0 + Duration::from_secs(60);
         for (after, shown) in [(0, false), (2, false), (3, true)] {
             let now = back + Duration::from_secs(after);
-            bar.web_tick(Some(7676), || Some(KEY.to_string()), t0, t0, quiet, now);
-            redraw_bar_if_due(
-                &mut bar,
-                &InjectionState::new(),
-                &state,
-                Path::new("."),
-                now,
-            );
+            quiet_tick(&mut bar, &state, t0, t0, quiet, now);
             assert_eq!(row.take().contains(KEY), shown, "{after} s after");
         }
     }
@@ -733,15 +738,7 @@ mod tests {
                 t0 + Duration::from_secs(output),
                 t0 + Duration::from_secs(now),
             );
-            bar.web_tick(Some(7676), || Some(KEY.to_string()), t0, output, quiet, now);
-            redraw_bar_if_due(
-                &mut bar,
-                &InjectionState::new(),
-                &state,
-                Path::new("."),
-                now,
-            );
-            bar.last_text.clone().unwrap_or_default()
+            quiet_tick(&mut bar, &state, t0, output, quiet, now)
         };
         assert!(!tick(0, 0).contains(KEY), "the startup redraw");
         assert!(!tick(20, 22).contains(KEY), "mid-turn");

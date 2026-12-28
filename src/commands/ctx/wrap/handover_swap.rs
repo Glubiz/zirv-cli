@@ -545,20 +545,7 @@ mod tests {
                 super::super::sessions::Verb::Wrap,
             ),
         );
-        let mut bar = BarRuntime::new(
-            super::super::chrome::Chrome {
-                banner: false,
-                bar: true,
-                colour: false,
-            },
-            "claude".to_string(),
-            "anthropic".to_string(),
-            "11111111".to_string(),
-            false,
-            Default::default(),
-            (80, 24),
-            900,
-        );
+        let mut bar = super::super::bar::tests::test_bar((80, 24));
         let now = Instant::now();
         bar.web_tick(
             Some(7676),
