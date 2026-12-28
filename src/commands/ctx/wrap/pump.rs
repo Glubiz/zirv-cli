@@ -130,7 +130,7 @@ pub(super) fn pump(
                 let verb = session_guard.record().verb.as_str();
                 session_guard.stamp_in_flight(verb, supervision.last_turn + 1);
             }
-            supervision.on_event(event, Instant::now());
+            super::remote::on_event(remote.as_ref(), supervision, event, Instant::now());
         }
 
         if let Some(server) = server

@@ -814,7 +814,9 @@ Other dashboards below); it never grants more than the keyboard does.
   - while Claude shows, or may be showing, a permission or question dialog, so Enter cannot
     answer it;
   - while you have typed something and not submitted it with Enter, including a draft typed
-    during a turn;
+    during a turn (an Enter that answers a dialog does not count; an Enter that only accepts
+    an `@file` or slash-command completion does, so the half-written line can then be
+    submitted with the web message);
   - after a web interrupt, until you submit a line in that terminal: the agent can put the
     interrupted prompt back in the input box, and no turn-end signal follows an interrupt.
   If something changes between the typed line and its Enter (you type, a dialog opens), Enter

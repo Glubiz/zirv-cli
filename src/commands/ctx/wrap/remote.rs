@@ -37,7 +37,7 @@ use super::super::dash::pane::{
 use super::super::sessions;
 use super::super::state::StateDir;
 use super::super::{INJECTION_SUBMIT_DELAY, proc_tree};
-use super::supervision::{InjectionState, mail_inject_ready};
+use super::supervision::{InjectionState, PumpEvent, mail_inject_ready};
 
 /// Child output chunks the screen may lag behind before it drops one and starts over.
 const TAP_CAPACITY: usize = 256;
@@ -265,6 +265,9 @@ pub(in crate::commands::ctx) struct RemoteOwner {
     /// submit: the box may hold text until the operator submits a line after this.
     held_since: Option<Instant>,
     submitted: bool,
+    /// Whether a dialog was open at the last tick: the hooks may close it before the pump reads
+    /// the Enter that answered it.
+    dialog_open: bool,
     agents_at: Instant,
     stop: Arc<AtomicBool>,
     screen: Option<JoinHandle<()>>,
@@ -331,6 +334,7 @@ impl RemoteOwner {
             handed_over: false,
             held_since: None,
             submitted: false,
+            dialog_open: false,
             agents_at: Instant::now(),
             stop,
             screen: Some(screen),
@@ -417,6 +421,7 @@ impl RemoteOwner {
         for (short, pid) in self.board.take_opened() {
             notices.push(format!("web: screen of {short} opened by pid {pid}"));
         }
+        self.dialog_open = self.dialog_now();
         if std::mem::take(&mut self.handed_over) {
             // The successor has an empty input box and has not finished a turn.
             self.held_at_signal = Some(cx.supervision.signals_seen);
@@ -426,17 +431,22 @@ impl RemoteOwner {
         for _ in 0..MAX_PER_TICK {
             let (short, queue, shared) = (&self.short, &mut self.queue, &self.tap.shared);
             let writer = cx.writer;
-            let (since, now, last_submit) =
-                (&mut self.held_since, cx.now, cx.supervision.last_submit);
+            let dialog_open = self.dialog_open;
+            let (since, now, last_submit, unsent) = (
+                &mut self.held_since,
+                cx.now,
+                cx.supervision.last_submit,
+                cx.supervision.unsent_input,
+            );
             let ran = self.commands.answer_next_with(|command, peer| {
-                let outcome = apply(
-                    command,
-                    short,
-                    queue,
-                    shared,
-                    writer,
-                    held(*since, last_submit),
-                );
+                let delivers = if unsent || held(*since, last_submit) {
+                    "delivers after a line is submitted in its terminal"
+                } else if dialog_open {
+                    "delivers once the prompt in its terminal is answered"
+                } else {
+                    "delivers when idle"
+                };
+                let outcome = apply(command, short, queue, shared, writer, delivers);
                 if outcome.is_ok() {
                     if matches!(command, WebCommand::Interrupt { .. }) {
                         *since = Some(now);
@@ -461,6 +471,13 @@ impl RemoteOwner {
         self.submit_due(&cx, &mut notices);
         self.type_next(cx, &mut notices);
         notices
+    }
+
+    /// Whether a permission or question dialog is open: a key typed now would answer it.
+    fn dialog_now(&self) -> bool {
+        let shared = &self.tap.shared;
+        (shared.codex.load(Ordering::SeqCst) && shared.dialog.load(Ordering::SeqCst))
+            || mail_blocked(&self.state, &self.short).is_some()
     }
 
     /// Whether a typed or queued line must be held right now.
@@ -547,7 +564,7 @@ fn apply(
     queue: &mut VecDeque<String>,
     shared: &TapState,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
-    held: bool,
+    delivers: &str,
 ) -> Outcome {
     let not_found = || refused(RefusalKind::NotFound, "no such session on this owner");
     match command {
@@ -560,12 +577,7 @@ fn apply(
                 return refused(RefusalKind::Conflict, "too many messages are waiting");
             }
             queue.push_back(text);
-            let when = if held {
-                "delivers after a line is submitted in its terminal"
-            } else {
-                "delivers when idle"
-            };
-            Ok(Reply::Done(format!("nudge queued -- {when}")))
+            Ok(Reply::Done(format!("nudge queued -- {delivers}")))
         }
         WebCommand::Interrupt { short } if short == own => {
             if let Some(reason) = shared.codex_blocked() {
@@ -621,6 +633,22 @@ pub(in crate::commands::ctx) fn notify(stdout_lock: &Mutex<()>, detail: &str) {
     Announcer::new(true, console::colors_enabled_stderr()).emit(&Event::RemoteControl {
         detail: detail.to_string(),
     });
+}
+
+/// The pump's event step: an Enter that only answers a dialog submits nothing, so a draft typed
+/// before it is still in the input box.
+pub(in crate::commands::ctx) fn on_event(
+    owner: Option<&RemoteOwner>,
+    supervision: &mut InjectionState,
+    event: PumpEvent,
+    now: Instant,
+) {
+    if event == PumpEvent::Submitted
+        && owner.is_some_and(|owner| owner.dialog_open || owner.dialog_now())
+    {
+        return;
+    }
+    supervision.on_event(event, now);
 }
 
 /// Stops serving before a native successor's dashboard binds the same pid's socket; dropping
@@ -1402,7 +1430,7 @@ mod tests {
                 .into_iter()
                 .flatten()
             {
-                self.supervision.on_event(event, self.now);
+                on_event(Some(&self.owner), &mut self.supervision, event, self.now);
             }
         }
 
@@ -1617,5 +1645,62 @@ mod tests {
         assert!(!notice.is_finished());
         drop(writing);
         notice.join().expect("notice");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_that_answers_a_dialog_keeps_the_draft_hold() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.operator(b"half a li");
+        rig.open_dialog();
+        rig.tick();
+        // The hooks can close the prompt before the pump reads the Enter.
+        rig.close_dialog();
+        rig.operator(b"\r");
+        assert_eq!(
+            rig.supervision.last_submit, None,
+            "the dialog took that Enter"
+        );
+        rig.tick();
+        rig.open_dialog();
+        // And a dialog that opened since the last tick counts too.
+        rig.operator(b"\r");
+        assert_eq!(rig.supervision.last_submit, None, "and this one");
+        rig.close_dialog();
+        rig.turn();
+        rig.send("hi");
+        rig.after(Duration::from_secs(60));
+        assert!(rig.written().is_empty(), "the draft would be submitted");
+        rig.operator(b"\r");
+        rig.turn();
+        rig.after(DEBOUNCE);
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_send_reply_names_the_hold() {
+        let mut rig = Rig::new();
+        rig.turn();
+        let reply = |rig: &mut Rig| {
+            let reply = rig.send("hi");
+            rig.tick();
+            match reply.recv().expect("reply") {
+                Ok(Reply::Done(text)) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        rig.open_dialog();
+        assert_eq!(
+            reply(&mut rig),
+            "nudge queued -- delivers once the prompt in its terminal is answered"
+        );
+        rig.close_dialog();
+        rig.operator(b"draft");
+        assert_eq!(
+            reply(&mut rig),
+            "nudge queued -- delivers after a line is submitted in its terminal"
+        );
     }
 }

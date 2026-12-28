@@ -1,5 +1,6 @@
 //! supervision support for the interactive supervisor.
 
+use super::pty_input::only_terminal_replies;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,10 +84,10 @@ impl InjectionState {
     }
 }
 
-/// What a forwarded read means for supervision; `previous` is the byte forwarded before it. A lone
-/// focus report is not typing. Enter after `\` or Esc only adds a line to the input box.
+/// What a forwarded read means for supervision; `previous` is the byte the operator sent before it.
+/// A lone focus report or terminal reply is not typing. Enter after `\` or Esc only adds a line to the input box.
 pub(super) fn input_events(bytes: &[u8], previous: Option<u8>) -> [Option<PumpEvent>; 2] {
-    if bytes == b"\x1b[I" || bytes == b"\x1b[O" {
+    if bytes == b"\x1b[I" || bytes == b"\x1b[O" || only_terminal_replies(bytes) {
         return [None, None];
     }
     let submitted = bytes == b"\x1b[13u"
@@ -313,6 +314,48 @@ mod tests {
         }
         assert!(!typed(b"\r", Some(b'\\')), "a backslash read earlier");
         assert_eq!(input_events(b"\x1b[Ix", None)[0], Some(PumpEvent::Input(4)));
+    }
+
+    #[test]
+    fn a_terminal_reply_is_not_an_operator_draft() {
+        for reply in [
+            &b"\x1b[24;80R"[..],
+            b"\x1b[1;1R",
+            b"\x1b[?62;22c",
+            b"\x1b[>0;95;0c",
+            b"\x1bP>|xterm(388)\x1b\\",
+            b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07",
+            b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+            b"\x1b[?1u",
+            b"\x1b[?2026;2$y",
+            b"\x1b[?1u\x1b[?62c",
+        ] {
+            let now = Instant::now();
+            let mut state = InjectionState::new();
+            for event in input_events(reply, None).into_iter().flatten() {
+                state.on_event(event, now);
+            }
+            assert!(!state.unsent_input, "{reply:?}");
+            let mut typed = reply.to_vec();
+            typed.push(b'a');
+            for event in input_events(&typed, None).into_iter().flatten() {
+                state.on_event(event, now);
+            }
+            assert!(state.unsent_input, "{typed:?}");
+        }
+        // Keys and unfinished replies stay input: modified F3, Alt+P, Alt+], Esc.
+        for key in [
+            &b"\x1b[1;2R"[..],
+            b"\x1b[1;5R",
+            b"\x1bP",
+            b"\x1b]",
+            b"\x1b",
+            b"\x1b[A",
+            b"\x1b[?62",
+            b"\x1b]11;rgb:1e1e",
+        ] {
+            assert!(input_events(key, None)[0].is_some(), "{key:?}");
+        }
     }
 
     #[test]

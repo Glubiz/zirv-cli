@@ -578,7 +578,10 @@ pub fn run_with(
                     }
                     drop(sink);
                     let events = input_events(&bytes, previous);
-                    previous = bytes.last().copied();
+                    // Terminal replies must not change what precedes the operator's Enter.
+                    if events[0].is_some() {
+                        previous = bytes.last().copied();
+                    }
                     for event in events.into_iter().flatten() {
                         if input_tx.send(event).is_err() {
                             return;
