@@ -1153,4 +1153,171 @@ mod tests {
         rig.after(DEBOUNCE);
         assert!(rig.written().is_empty());
     }
+
+    #[test]
+    fn a_degenerate_or_shrunk_size_with_wide_characters_still_publishes() {
+        let (tap, rx, mut view, board) = view("claude");
+        let now = Instant::now();
+        watch(&board);
+        tap.feed("\u{4e16}\u{4e16}\u{4e16}".as_bytes());
+        run(&mut view, &rx, now);
+        tap.shared.size.store(pack((0, 0)), Ordering::SeqCst);
+        tap.feed("\r\n\u{4e16}x\u{4e16}".as_bytes());
+        watch(&board);
+        run(&mut view, &rx, now + Duration::from_secs(1));
+        let frame = published(&board).expect("a frame");
+        assert_eq!((&frame["rows"], &frame["cols"]), (&2.into(), &2.into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_refuses_commands_that_were_still_waiting() {
+        let mut rig = Rig::new();
+        let send = rig.send("hi");
+        let interrupt = rig.interrupt(SHORT);
+        let (_tap, notice) = rig.owner.handover((60, 12), "claude");
+        assert_eq!(notice, None, "nothing had been accepted yet");
+        for reply in [send, interrupt] {
+            let outcome = reply.recv_timeout(Duration::from_secs(5)).expect("reply");
+            assert_eq!(
+                outcome.expect_err("refused").message,
+                "a handover is in progress"
+            );
+        }
+        rig.turn();
+        rig.after(DEBOUNCE);
+        assert!(rig.written().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_a_handover_only_the_successor_reaches_the_screen_and_its_dialog_blocks() {
+        let mut rig = Rig::new();
+        let old = rig.owner.tap();
+        let (new, _) = rig.owner.handover((60, 12), "codex");
+        old.feed(b"replaced child");
+        new.feed(DIALOG);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            watch(&rig.owner.board);
+            let frame = published(&rig.owner.board).map(|frame| frame.to_string());
+            if let Some(frame) = frame.filter(|frame| frame.contains("Would you like")) {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "no frame of the successor");
+        };
+        assert!(!frame.contains("replaced child"), "{frame}");
+        let reply = rig.interrupt(SHORT);
+        rig.tick();
+        let refusal = reply.recv().expect("reply").expect_err("refused");
+        assert_eq!(refusal.kind, RefusalKind::Conflict);
+        assert!(rig.written().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_screen_that_dropped_output_refuses_send_and_interrupt() {
+        for (codex, refused_both) in [(true, true), (false, false)] {
+            let mut rig = Rig::new();
+            rig.owner.tap.shared.codex.store(codex, Ordering::SeqCst);
+            rig.owner.tap.shared.blind.store(true, Ordering::SeqCst);
+            let send = rig.send("hi");
+            let interrupt = rig.interrupt(SHORT);
+            rig.tick();
+            for reply in [send, interrupt] {
+                let outcome = reply.recv().expect("reply");
+                assert_eq!(outcome.is_err(), refused_both, "codex {codex}: {outcome:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_web_message_waits_while_another_zirv_line_owes_its_submit() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.now += DEBOUNCE;
+        rig.owner.tick(Tick {
+            writer: &rig.writer,
+            supervision: &mut rig.supervision,
+            turn_signal: true,
+            debounce: DEBOUNCE,
+            idle_quiet: Duration::from_secs(10),
+            other_pending: true,
+            other_typed: false,
+            now: rig.now,
+        });
+        assert!(rig.written().is_empty());
+        rig.tick();
+        assert_eq!(rig.written(), [LINE]);
+    }
+
+    /// Refuses the first `0` writes, then records.
+    #[cfg(unix)]
+    struct Flaky(usize, RecordingWriter);
+
+    #[cfg(unix)]
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 > 0 {
+                self.0 -= 1;
+                return Err(std::io::Error::other("pty gone"));
+            }
+            self.1.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_reported_and_leaves_no_half_state() {
+        let mut rig = Rig::new();
+        rig.writer = Arc::new(Mutex::new(Box::new(Flaky(usize::MAX, Default::default()))));
+        rig.turn();
+        let interrupt = rig.interrupt(SHORT);
+        rig.send("hi");
+        let notices = rig.tick();
+        let refusal = interrupt.recv().expect("reply").expect_err("refused");
+        assert_eq!(refusal.message, "could not write to the session");
+        assert!(
+            notices.iter().any(|n| n.contains("was dropped")),
+            "{notices:?}"
+        );
+        assert!(!rig.owner.has_pending_submit());
+        assert!(rig.owner.queue.is_empty());
+        assert_eq!(rig.supervision.cooldown_at_signal, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_submit_is_retried_on_the_next_tick() {
+        let mut rig = Rig::new();
+        rig.turn();
+        rig.send("hi");
+        rig.tick();
+        let recorder = RecordingWriter::default();
+        let chunks = Arc::clone(&recorder.chunks);
+        rig.writer = Arc::new(Mutex::new(Box::new(Flaky(1, recorder))));
+        rig.after(INJECTION_SUBMIT_DELAY);
+        assert!(rig.owner.has_pending_submit());
+        rig.tick();
+        assert!(!rig.owner.has_pending_submit());
+        assert_eq!(chunks.lock().expect("lock").concat(), b"\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_opened_by_another_process_raises_one_notice() {
+        let mut rig = Rig::new();
+        rig.owner.board.announce_watch(SHORT, 77);
+        assert_eq!(
+            rig.tick(),
+            [format!("web: screen of {SHORT} opened by pid 77")]
+        );
+        assert!(rig.tick().is_empty());
+    }
 }
