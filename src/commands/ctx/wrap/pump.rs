@@ -751,6 +751,9 @@ pub(super) fn pump(
                 idle_quiet: Duration::from_millis(cfg.dash.idle_quiet_ms),
                 other_pending: mail_watch.has_pending_submit(),
                 other_typed: zirv_typed,
+                bar_active: bar.active(),
+                repo,
+                env,
                 now: Instant::now(),
             };
             for detail in remote.tick(tick) {
@@ -763,10 +766,25 @@ pub(super) fn pump(
             }
         }
 
+        // Outside the block above: a retired owner takes its key off the row too.
+        bar.web_tick(
+            remote
+                .as_ref()
+                .and_then(super::remote::RemoteOwner::hosting_port),
+            || {
+                remote
+                    .as_ref()
+                    .and_then(super::remote::RemoteOwner::display_key)
+            },
+            supervision.last_input,
+            Instant::now(),
+        );
+
         if let Ok(size) = window_size(STDIN_FD)
             && size != last_size
         {
             last_size = size;
+            bar.erase_key_row();
             // One resize decision governs both bar and pty dimensions,
             // including recovery after degradation.
             let decision = super::chrome::resize_decision(bar.active(), size);

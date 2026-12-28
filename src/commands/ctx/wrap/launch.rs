@@ -628,6 +628,15 @@ pub fn run_with(
         super::term::set_bar_active(region_ok);
     }
 
+    // Only with a bar on a raw terminal can this session show a key, so only then may it host.
+    if let Some(remote) = remote.as_mut() {
+        remote.join_web(
+            cfg.dash.web_port,
+            bar.active() && raw.is_some(),
+            super::proc_tree::passes_self_check,
+        );
+    }
+
     let debounce = Duration::from_millis(cfg.wrap.debounce_ms);
 
     // Own this model so a later swap can use the successor's distiller.
@@ -680,7 +689,9 @@ pub fn run_with(
     child_guard.release();
     // Before the final capture (nothing ticks the pump while it waits), the registry release and a
     // successor dashboard binding this pid's socket.
-    if let Some(detail) = super::remote::stop_before_successor(&mut remote) {
+    if let Some(detail) =
+        super::remote::stop_before_successor(&mut remote, native_successor.is_some())
+    {
         super::remote::notify(&stdout_lock, &detail);
     }
     // Final capture; waits at most `capture_timeout_secs` and never fails the exit.

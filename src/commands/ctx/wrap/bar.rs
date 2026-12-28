@@ -1,5 +1,6 @@
 //! bar support for the interactive supervisor.
 
+use super::super::dash::owner_api::KEY_OVERLAY_TTL;
 use super::*;
 
 /// Bar state degrades once; recovery clears its row and restores child size exactly once.
@@ -22,6 +23,33 @@ pub(super) struct BarRuntime {
     last_codex_scan: u64,
     /// Stored reading age required before a passive codex scan.
     collector_max_age_secs: u64,
+    /// The port this session serves the web UI on, while it does.
+    web_port: Option<u16>,
+    flash: Flash,
+}
+
+/// The web key's time on the bar row: once when hosting starts, and once more at the operator's
+/// next keystroke if nothing was typed meanwhile. Only the operator's input moves it on.
+#[derive(Default)]
+enum Flash {
+    #[default]
+    Off,
+    /// Due as soon as the row can hold the whole line.
+    Pending {
+        again: bool,
+    },
+    Showing {
+        again: bool,
+        since: Instant,
+        input: Instant,
+        /// Holds the key: it goes to the bar row and nowhere else.
+        line: String,
+    },
+    /// Unseen: due again at the next keystroke after `input`.
+    Waiting {
+        input: Instant,
+    },
+    Done,
 }
 
 impl BarRuntime {
@@ -56,7 +84,88 @@ impl BarRuntime {
             // The first scan is due immediately.
             last_codex_scan: 0,
             collector_max_age_secs,
+            web_port: None,
+            flash: Flash::Off,
         }
+    }
+
+    /// Follows hosting and the key's flash. `input` is the operator's last keystroke.
+    pub(super) fn web_tick(
+        &mut self,
+        port: Option<u16>,
+        key: impl FnOnce() -> Option<String>,
+        input: Instant,
+        now: Instant,
+    ) {
+        if port != self.web_port {
+            self.web_port = port;
+            self.flash = match port {
+                Some(_) => Flash::Pending { again: false },
+                None => Flash::Off,
+            };
+            self.redraw_now(now);
+        }
+        let Some(port) = port else {
+            return;
+        };
+        let next = match &self.flash {
+            Flash::Pending { again } if self.active() => key()
+                .map(|key| format!("web key {key}  http://127.0.0.1:{port}/"))
+                // Never truncated: a row that cannot hold it shows nothing yet.
+                .filter(|line| line.len() <= usize::from(self.cols))
+                .map(|line| Flash::Showing {
+                    again: *again,
+                    since: now,
+                    input,
+                    line,
+                }),
+            Flash::Showing {
+                again,
+                since,
+                input: before,
+                line,
+            } => {
+                if now.saturating_duration_since(*since) >= KEY_OVERLAY_TTL {
+                    Some(if !*again && *before == input {
+                        Flash::Waiting { input }
+                    } else {
+                        Flash::Done
+                    })
+                } else {
+                    (line.len() > usize::from(self.cols))
+                        .then_some(Flash::Pending { again: *again })
+                }
+            }
+            Flash::Waiting { input: before } if *before != input => {
+                Some(Flash::Pending { again: true })
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            self.flash = next;
+            self.redraw_now(now);
+        }
+    }
+
+    /// The next redraw ignores the throttle and the unchanged-text check.
+    fn redraw_now(&mut self, now: Instant) {
+        self.last_draw = now.checked_sub(BAR_THROTTLE).unwrap_or(now);
+        self.last_text = None;
+    }
+
+    /// Before a resize moves the bar: blanks the old row while it shows the key, so the key is
+    /// never left behind for the child's output to scroll away.
+    pub(super) fn erase_key_row(&mut self) {
+        if !matches!(self.flash, Flash::Showing { .. }) {
+            return;
+        }
+        if let Ok(_guard) = self.stdout_lock.lock() {
+            let mut stdout = std::io::stdout();
+            let _ = stdout
+                .write_all(super::chrome::bar_redraw_sequence(self.rows, "").as_bytes())
+                .and_then(|()| stdout.flush());
+        }
+        self.redraw_now(Instant::now());
     }
 
     pub(super) fn active(&self) -> bool {
@@ -66,6 +175,9 @@ impl BarRuntime {
 
 /// Disk-backed bar data is read at most once per redraw interval.
 const BAR_THROTTLE: Duration = Duration::from_secs(1);
+
+/// A narrower bar keeps its own segments instead of the web address.
+const WEB_SEGMENT_MIN_COLS: u16 = 60;
 
 /// Passive rollout scans are costlier than redraws and never use HTTP here.
 /// Share the scan floor with `pace::refresh_sources`.
@@ -129,10 +241,16 @@ pub(super) fn redraw_bar_if_due(
     repo: &Path,
     now: Instant,
 ) {
-    if !bar.active() || now.duration_since(bar.last_draw) < BAR_THROTTLE {
+    if !bar.active() || now.saturating_duration_since(bar.last_draw) < BAR_THROTTLE {
         return;
     }
     bar.last_draw = now;
+    // The key's line replaces the bar, and is redrawn each time in case the child cleared it.
+    if let Flash::Showing { line, .. } = &bar.flash {
+        let line = line.clone();
+        draw_bar(bar, line);
+        return;
+    }
 
     // A wrapped codex session lacks a statusline tee; scan rollouts at a
     // bounded rate, with no network call on the redraw path.
@@ -179,11 +297,21 @@ pub(super) fn redraw_bar_if_due(
         unread_mail,
         degraded: supervision.degraded,
     };
-    let text = super::chrome::status_bar(&state, bar.cols, bar.chrome.colour);
+    // While hosting, the address alone, when the row has room for it beside the bar.
+    let web = bar
+        .web_port
+        .filter(|_| bar.cols >= WEB_SEGMENT_MIN_COLS)
+        .map(|port| format!("  web :{port}"))
+        .unwrap_or_default();
+    let cols = bar.cols.saturating_sub(web.len() as u16);
+    let text = super::chrome::status_bar(&state, cols, bar.chrome.colour) + &web;
     if !super::chrome::bar_text_changed(bar.last_text.as_deref(), &text) {
         return;
     }
+    draw_bar(bar, text);
+}
 
+fn draw_bar(bar: &mut BarRuntime, text: String) {
     let sequence = super::chrome::bar_redraw_sequence(bar.rows, &text);
     let wrote = match bar.stdout_lock.lock() {
         Ok(_guard) => {
@@ -411,5 +539,115 @@ mod tests {
         let mut bar = test_bar((100, 30));
         bar.disabled = true;
         assert_eq!(relaunch_size(&bar, (100, 30)), (100, 30));
+    }
+
+    const KEY: &str = "ABCDE-FGHJK-MNPQR";
+
+    fn web_bar(cols: u16) -> (tempfile::TempDir, BarRuntime, StateDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_root(tmp.path().join("state"));
+        (tmp, test_bar((cols, 24)), state)
+    }
+
+    /// One pump tick: the flash moves on, then the bar is drawn if due.
+    fn pump_tick(bar: &mut BarRuntime, state: &StateDir, input: Instant, now: Instant) -> String {
+        bar.web_tick(Some(7676), || Some(KEY.to_string()), input, now);
+        redraw_bar_if_due(bar, &InjectionState::new(), state, Path::new("."), now);
+        bar.last_text.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn the_key_shows_in_the_bar_for_ten_seconds_when_hosting_starts() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let t0 = Instant::now();
+        let shown = pump_tick(&mut bar, &state, t0, t0);
+        assert_eq!(shown, format!("web key {KEY}  http://127.0.0.1:7676/"));
+        let typed = t0 + Duration::from_secs(1);
+        let late = pump_tick(&mut bar, &state, typed, t0 + Duration::from_millis(9_900));
+        assert!(late.contains(KEY), "{late}");
+        let after = pump_tick(&mut bar, &state, typed, t0 + KEY_OVERLAY_TTL);
+        assert!(!after.contains(KEY), "{after}");
+        assert!(after.ends_with("web :7676"), "{after}");
+        let more = typed + Duration::from_secs(1);
+        let again = pump_tick(&mut bar, &state, more, t0 + KEY_OVERLAY_TTL * 3);
+        assert!(
+            !again.contains(KEY),
+            "an operator who typed saw it: {again}"
+        );
+    }
+
+    #[test]
+    fn the_flash_rearms_once_for_the_next_operator_keystroke() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let t0 = Instant::now();
+        pump_tick(&mut bar, &state, t0, t0);
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(!pump_tick(&mut bar, &state, t0, at(10)).contains(KEY));
+        assert!(
+            !pump_tick(&mut bar, &state, t0, at(60)).contains(KEY),
+            "no keystroke"
+        );
+        pump_tick(&mut bar, &state, at(61), at(61));
+        assert!(pump_tick(&mut bar, &state, at(61), at(62)).contains(KEY));
+        assert!(!pump_tick(&mut bar, &state, at(61), at(73)).contains(KEY));
+        pump_tick(&mut bar, &state, at(80), at(80));
+        assert!(
+            !pump_tick(&mut bar, &state, at(81), at(82)).contains(KEY),
+            "only once"
+        );
+        // A new hosting period shows it again.
+        bar.web_tick(None, || None, at(90), at(90));
+        assert!(pump_tick(&mut bar, &state, at(90), at(91)).contains(KEY));
+    }
+
+    #[test]
+    fn a_bar_too_narrow_for_the_whole_key_shows_no_key() {
+        let (_tmp, mut bar, state) = web_bar(40);
+        let t0 = Instant::now();
+        let shown = pump_tick(&mut bar, &state, t0, t0);
+        assert!(!shown.contains("ABCDE"), "{shown}");
+        bar.cols = 80;
+        let widened = pump_tick(&mut bar, &state, t0, t0 + Duration::from_secs(30));
+        assert!(widened.contains(KEY), "it re-arms: {widened}");
+        bar.cols = 40;
+        let narrowed = pump_tick(&mut bar, &state, t0, t0 + Duration::from_secs(31));
+        assert!(!narrowed.contains("ABCDE"), "{narrowed}");
+    }
+
+    #[test]
+    fn a_resize_erases_the_key_row_and_redraws() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let t0 = Instant::now();
+        pump_tick(&mut bar, &state, t0, t0);
+        bar.erase_key_row();
+        assert!(bar.last_text.is_none(), "the next tick draws again");
+    }
+
+    #[test]
+    fn the_bar_shows_only_the_address_while_hosting() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let t0 = Instant::now();
+        redraw_bar_if_due(&mut bar, &InjectionState::new(), &state, Path::new("."), t0);
+        assert!(!bar.last_text.clone().unwrap_or_default().contains("web"));
+        pump_tick(&mut bar, &state, t0, t0);
+        let idle = pump_tick(
+            &mut bar,
+            &state,
+            t0 + Duration::from_secs(1),
+            t0 + KEY_OVERLAY_TTL,
+        );
+        assert!(
+            idle.ends_with("web :7676") && !idle.contains("key"),
+            "{idle}"
+        );
+        bar.web_tick(None, || None, t0, t0 + KEY_OVERLAY_TTL);
+        redraw_bar_if_due(
+            &mut bar,
+            &InjectionState::new(),
+            &state,
+            Path::new("."),
+            t0 + KEY_OVERLAY_TTL * 2,
+        );
+        assert!(!bar.last_text.clone().unwrap_or_default().contains("web"));
     }
 }

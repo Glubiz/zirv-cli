@@ -2,6 +2,7 @@
 //! whose seat allows the web UI, and releases the port the moment the last such pane ends. The
 //! loopback port is the lock between dashboards; a dashboard that fails the ancestry self-check
 //! never binds it and never learns a key.
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{Ipv6Addr, TcpListener};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use super::{StateDir, endpoint_path};
 /// The port a configured `0` falls back to: a random port could never be found by a browser.
 pub(in crate::commands::ctx) const DEFAULT_PORT: u16 = 7676;
 /// How long the `^A U` key overlay stays open without a key press.
-pub(in crate::commands::ctx::dash) const KEY_OVERLAY_TTL: Duration = Duration::from_secs(10);
+pub(in crate::commands::ctx) const KEY_OVERLAY_TTL: Duration = Duration::from_secs(10);
 
 /// Whether a key overlay opened at `opened` has outlived its timeout at `now`.
 pub(in crate::commands::ctx::dash) fn key_overlay_expired(opened: Instant, now: Instant) -> bool {
@@ -26,6 +27,12 @@ pub(in crate::commands::ctx::dash) fn key_overlay_expired(opened: Instant, now: 
 
 /// A follower retries the bind this often, so it takes over about a second after the host stops.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// Who hosts: a dashboard, or a wrap session that serves while no dashboard does.
+pub(in crate::commands::ctx) enum HostKind {
+    Dashboard,
+    Wrap { short: String },
+}
 
 enum Mode {
     Off,
@@ -40,7 +47,10 @@ enum Mode {
     Failed(String),
 }
 
-pub(in crate::commands::ctx::dash) struct WebHost {
+pub(in crate::commands::ctx) struct WebHost {
+    kind: HostKind,
+    /// The wrap session holding the port, as last seen while following.
+    following_wrap: Option<String>,
     port: u16,
     state: StateDir,
     control: CommandSender,
@@ -66,6 +76,19 @@ impl WebHost {
         )
     }
 
+    /// A wrap session's host: the same server, listing the registry instead of seats.
+    pub(in crate::commands::ctx) fn wrap(
+        port: u16,
+        state: StateDir,
+        control: CommandSender,
+        self_check: fn() -> bool,
+        short: String,
+    ) -> Self {
+        let mut host = Self::new(port, state, control, Box::new(self_check));
+        host.kind = HostKind::Wrap { short };
+        host
+    }
+
     fn new(
         port: u16,
         state: StateDir,
@@ -77,6 +100,8 @@ impl WebHost {
         });
         let port = if port == 0 { DEFAULT_PORT } else { port };
         Self {
+            kind: HostKind::Dashboard,
+            following_wrap: None,
             port_notice,
             port,
             state,
@@ -90,7 +115,7 @@ impl WebHost {
 
     /// Starts, keeps or stops the server for `live_web_panes` (live panes whose seat allows the
     /// web UI). Returns a one-line notice when something worth telling the operator changed.
-    pub(in crate::commands::ctx::dash) fn tick(
+    pub(in crate::commands::ctx) fn tick(
         &mut self,
         live_web_panes: usize,
         now: Instant,
@@ -143,29 +168,51 @@ impl WebHost {
         };
         if !passes {
             self.mode = Mode::Tainted;
-            return Some(
-                "web UI: not hosted here (this dashboard runs under an agent, so it shows no key)"
-                    .to_string(),
-            );
+            return Some(format!(
+                "web UI: not hosted here (this {} runs under an agent, so it shows no key)",
+                match self.kind {
+                    HostKind::Dashboard => "dashboard",
+                    HostKind::Wrap { .. } => "session",
+                }
+            ));
+        }
+        // A wrap leaves the port to the dashboard that replaces the wrap host which just stopped.
+        if matches!(self.kind, HostKind::Wrap { .. }) && super::successor_pending(&self.state) {
+            self.mode = Mode::Following;
+            return None;
         }
         let was_following = matches!(self.mode, Mode::Following);
         match bind_loopback(self.port) {
             Ok(listeners) => match self.host(listeners) {
-                Ok(()) => Some(if was_following {
-                    "web UI: took over hosting; reopen the page and enter the key".to_string()
-                } else {
-                    format!(
-                        "web UI: http://127.0.0.1:{} (^A U shows the key)",
-                        self.port
-                    )
-                }),
+                Ok(()) => Some(self.hosting_notice(was_following)),
                 Err(reason) => self.fail(reason),
             },
             Err(Bind::InUse) => {
+                self.following_wrap = super::wrap_host_short(&self.state);
                 self.mode = Mode::Following;
                 None
             }
             Err(Bind::Failed(reason)) => self.fail(reason),
+        }
+    }
+
+    /// Never carries the key.
+    fn hosting_notice(&self, took_over: bool) -> String {
+        let url = format!("http://127.0.0.1:{}", self.port);
+        match (&self.kind, took_over) {
+            (HostKind::Dashboard, true) => {
+                "web UI: took over hosting; reopen the page and enter the key".to_string()
+            }
+            (HostKind::Dashboard, false) => format!("web UI: {url} (^A U shows the key)"),
+            (HostKind::Wrap { .. }, took_over) => format!(
+                "web UI: this session {} {url}/; its key is in the status bar for {} s",
+                if took_over {
+                    "took over hosting"
+                } else {
+                    "now hosts"
+                },
+                KEY_OVERLAY_TTL.as_secs()
+            ),
         }
     }
 
@@ -185,25 +232,72 @@ impl WebHost {
         ));
         let server = Server::start(listeners, Arc::clone(&shared))
             .map_err(|e| format!("cannot start the server: {e}"))?;
+        let own = match &self.kind {
+            HostKind::Dashboard => None,
+            HostKind::Wrap { short } => {
+                shared.bridge.set_own(HashSet::from([short.clone()]));
+                Some(short.clone())
+            }
+        };
         super::glue::spawn_builder(
             Arc::clone(&shared.bridge),
             self.state.clone(),
             Arc::clone(&shared.links),
+            own,
         );
         self.write_endpoint();
         self.mode = Mode::Hosting { server, shared };
         Ok(())
     }
 
-    /// Display-only `{pid, port}`; never the key, never authority.
+    /// Display-only `{pid, port}`, plus who a wrap host is; never the key, never authority.
     fn write_endpoint(&self) {
+        let (pid, port) = (std::process::id(), self.port);
+        self.write_record(&match &self.kind {
+            HostKind::Dashboard => serde_json::json!({ "pid": pid, "port": port }),
+            HostKind::Wrap { short } => {
+                serde_json::json!({ "pid": pid, "port": port, "kind": "wrap", "short": short })
+            }
+        });
+    }
+
+    fn write_record(&self, body: &serde_json::Value) {
         let path = endpoint_path(&self.state);
         let Some(dir) = path.parent() else {
             return;
         };
-        let body = serde_json::json!({ "pid": std::process::id(), "port": self.port }).to_string();
         let _ = std::fs::create_dir_all(dir);
-        let _ = write_private(&path, body.as_bytes());
+        let _ = write_private(&path, body.to_string().as_bytes());
+    }
+
+    /// Releases the port for the dashboard this process is about to become. The record it leaves
+    /// keeps other wraps off the port for a few seconds; a dashboard ignores it.
+    pub(in crate::commands::ctx) fn release_to_successor(&mut self) {
+        if !self.is_hosting() {
+            return;
+        }
+        // Written before the port is free, so no wrap can bind in between.
+        self.write_record(&serde_json::json!({
+            "pid": std::process::id(), "port": self.port, "successor": true,
+        }));
+        self.mode = Mode::Off;
+    }
+
+    pub(in crate::commands::ctx) fn hosting_port(&self) -> Option<u16> {
+        self.is_hosting().then_some(self.port)
+    }
+
+    /// The access key, for the hosting wrap's own status bar and nothing else.
+    pub(in crate::commands::ctx) fn display_key(&self) -> Option<String> {
+        match &self.mode {
+            Mode::Hosting { shared, .. } => Some(shared.auth.display()),
+            _ => None,
+        }
+    }
+
+    /// The bridge the served page reads screens from.
+    pub(in crate::commands::ctx) fn page_board(&self) -> Option<Arc<Bridge>> {
+        self.bridge().cloned()
     }
 
     /// Stops serving and releases the port; removes the endpoint record only if it is ours.
@@ -281,19 +375,30 @@ impl WebHost {
                 "^A U copied the address; the key is never copied.".to_string(),
             ],
             Mode::Following | Mode::Tainted => {
-                let host = match super::live_endpoint(&self.state) {
-                    Some((pid, _)) => format!("hosted by dashboard pid {pid}"),
-                    None => "no live host recorded".to_string(),
+                let wrap = super::wrap_host_short(&self.state);
+                let host = match (super::live_endpoint(&self.state), &wrap) {
+                    (Some((pid, _)), Some(short)) => {
+                        format!("hosted by zirv session {short} (pid {pid})")
+                    }
+                    (Some((pid, _)), None) => format!("hosted by dashboard pid {pid}"),
+                    (None, _) => "no live host recorded".to_string(),
                 };
                 let why = if matches!(self.mode, Mode::Tainted) {
                     "this dashboard runs under an agent and never hosts"
+                } else if wrap.is_some() {
+                    "a zirv session holds the port"
                 } else {
                     "another dashboard holds the port"
+                };
+                let place = if wrap.is_some() {
+                    "status bar, when it starts hosting"
+                } else {
+                    "own dashboard"
                 };
                 vec![
                     format!("address  {url}"),
                     host,
-                    format!("{why}: the key is shown only in the host's own dashboard."),
+                    format!("{why}: the key is shown only in the host's {place}."),
                 ]
             }
             Mode::Failed(reason) => vec![format!("web UI: {reason}")],
@@ -308,7 +413,10 @@ impl WebHost {
     pub(in crate::commands::ctx::dash) fn header_label(&self) -> Option<String> {
         match &self.mode {
             Mode::Hosting { .. } => Some(format!("web :{}", self.port)),
-            Mode::Following => Some(format!("web :{} (hosted by another dashboard)", self.port)),
+            Mode::Following => Some(match &self.following_wrap {
+                Some(short) => format!("web :{} (hosted by session {short})", self.port),
+                None => format!("web :{} (hosted by another dashboard)", self.port),
+            }),
             Mode::Tainted => self
                 .url()
                 .map(|_| format!("web :{} (read-only here)", self.port)),
@@ -316,7 +424,7 @@ impl WebHost {
         }
     }
 
-    pub(in crate::commands::ctx::dash) fn is_hosting(&self) -> bool {
+    pub(in crate::commands::ctx) fn is_hosting(&self) -> bool {
         matches!(self.mode, Mode::Hosting { .. })
     }
 
@@ -758,5 +866,139 @@ mod tests {
                 .clone()
                 .is_some_and(|n| n.contains("0") && n.contains("7676"))
         );
+    }
+
+    fn wrap_host(port: u16, state: &StateDir) -> WebHost {
+        WebHost::wrap(
+            port,
+            state.clone(),
+            crate::commands::ctx::dash::commands::channel().0,
+            || true,
+            "abcd1234".to_string(),
+        )
+    }
+
+    fn has_key(text: &str, key: &str) -> bool {
+        text.contains(key) || text.contains(&key.replace('-', ""))
+    }
+
+    #[test]
+    fn a_wrap_host_marks_only_its_own_session_as_own() {
+        let (_dir, state) = state();
+        let mut web = wrap_host(free_port(), &state);
+        web.tick(1, Instant::now());
+        let board = web.page_board().expect("hosting");
+        assert!(board.is_own("abcd1234"));
+        assert!(!board.is_own("eeee5678"));
+    }
+
+    #[test]
+    fn a_wrap_host_records_kind_and_short_in_the_endpoint_record() {
+        let (_dir, state) = state();
+        let mut web = wrap_host(free_port(), &state);
+        web.tick(1, Instant::now());
+        let text = std::fs::read_to_string(endpoint_path(&state)).expect("record");
+        let record: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(record["kind"], "wrap");
+        assert_eq!(record["short"], "abcd1234");
+        assert!(!has_key(&text, &web.display_key().expect("key")));
+    }
+
+    #[test]
+    fn wrap_host_notices_never_contain_the_key() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let t0 = Instant::now();
+        let mut first = wrap_host(port, &state);
+        let started = first.tick(1, t0).expect("a notice");
+        assert!(started.contains("now hosts"), "{started}");
+        assert!(!has_key(&started, &first.display_key().expect("key")));
+        let mut second = wrap_host(port, &state);
+        assert!(second.tick(1, t0).is_none());
+        drop(first);
+        let took = second.tick(1, t0 + RETRY).expect("a notice");
+        assert!(took.contains("took over"), "{took}");
+        assert!(!has_key(&took, &second.display_key().expect("key")));
+    }
+
+    #[test]
+    fn a_dashboard_following_a_wrap_host_names_the_session_and_shows_no_key() {
+        let (_dir, state) = state();
+        let port = free_port();
+        let mut wrap = wrap_host(port, &state);
+        wrap.tick(1, Instant::now());
+        let key = wrap.display_key().expect("key");
+        let mut dashboard = host(port, &state, true);
+        dashboard.tick(1, Instant::now());
+        let header = dashboard.header_label().expect("label");
+        assert!(header.contains("session abcd1234"), "{header}");
+        let overlay = dashboard.overlay_lines().join("\n");
+        assert!(overlay.contains("zirv session abcd1234"), "{overlay}");
+        assert!(!overlay.contains("dashboard holds"), "{overlay}");
+        assert!(!has_key(&overlay, &key) && !has_key(&header, &key));
+    }
+
+    #[test]
+    fn status_line_names_a_wrap_host() {
+        let (_dir, state) = state();
+        let mut web = wrap_host(free_port(), &state);
+        web.tick(1, Instant::now());
+        let line = super::super::status_line(&state).expect("a line");
+        assert!(line.contains("zirv session abcd1234"), "{line}");
+        assert!(!has_key(&line, &web.display_key().expect("key")));
+        // A hand-written record never puts control characters on a terminal.
+        std::fs::write(
+            endpoint_path(&state),
+            serde_json::json!({
+                "pid": std::process::id(), "port": 1, "kind": "wrap", "short": "\u{1b}[2J",
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let forged = super::super::status_line(&state).expect("a line");
+        assert!(!forged.contains('\u{1b}'), "{forged}");
+    }
+
+    #[cfg(unix)]
+    fn successor_record(state: &StateDir, pid: u32, age: Duration) {
+        let path = endpoint_path(state);
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        std::fs::write(
+            &path,
+            serde_json::json!({ "pid": pid, "port": 1, "successor": true }).to_string(),
+        )
+        .expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now() - age))
+            .expect("mtime");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrap_follower_defers_to_a_fresh_successor_record_at_most_five_seconds() {
+        let (_dir, state) = state();
+        let other = std::os::unix::process::parent_id();
+        let port = free_port();
+        let t0 = Instant::now();
+        let mut web = wrap_host(port, &state);
+        successor_record(&state, other, Duration::ZERO);
+        web.tick(1, t0);
+        assert!(!web.is_hosting(), "the port is left to the successor");
+        assert!(super::super::status_line(&state).is_none());
+        successor_record(&state, other, Duration::from_secs(6));
+        web.tick(1, t0 + RETRY);
+        assert!(web.is_hosting(), "no successor showed up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dashboard_never_defers() {
+        let (_dir, state) = state();
+        successor_record(&state, std::os::unix::process::parent_id(), Duration::ZERO);
+        let mut web = host(free_port(), &state, true);
+        web.tick(1, Instant::now());
+        assert!(web.is_hosting());
     }
 }

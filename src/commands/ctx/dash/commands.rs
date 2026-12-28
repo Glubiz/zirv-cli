@@ -202,13 +202,31 @@ impl CommandReceiver {
         &self,
         answer: impl FnOnce(&WebCommand, Option<u32>) -> Outcome,
     ) -> bool {
-        let Ok(envelope) = self.0.try_recv() else {
+        let Some((command, peer, reply)) = self.take_next() else {
             return false;
         };
-        let _ = envelope
-            .reply
-            .send(answer(&envelope.command, envelope.remote));
+        let _ = reply.send(answer(&command, peer));
         true
+    }
+
+    /// The next queued command, the remote peer's pid (`None` for this process's own page) and
+    /// where its outcome goes, so it may be answered later.
+    pub(in crate::commands::ctx) fn take_next(
+        &self,
+    ) -> Option<(WebCommand, Option<u32>, mpsc::Sender<Outcome>)> {
+        let envelope = self.0.try_recv().ok()?;
+        Some((envelope.command, envelope.remote, envelope.reply))
+    }
+}
+
+#[cfg(all(test, unix))]
+impl CommandSender {
+    /// [`Self::submit`] for a test outside the dashboard.
+    pub(in crate::commands::ctx) fn submit_local(
+        &self,
+        command: WebCommand,
+    ) -> mpsc::Receiver<Outcome> {
+        self.submit(command).expect("queued")
     }
 }
 
@@ -275,7 +293,7 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
         if let WebCommand::Stop { short } = &command
             && own_seat(cx.seats, short).is_none()
         {
-            stop_foreign(short, cx, reply);
+            stop_foreign(short, cx.state, cx.env, reply);
             continue;
         }
         // A browser that stopped waiting is no reason to skip the command.
@@ -506,18 +524,27 @@ fn send(short: &str, text: &str, cx: &mut Control<'_, '_>) -> Outcome {
             )),
         };
     }
-    let Some(record) = foreign_record(cx.state, short) else {
+    let fallback = cx.seats.get(cx.active).map(|seat| seat.repo.as_path());
+    send_foreign(cx.state, short, text, fallback, cx.env)
+}
+
+/// A message for another process's session. `text` is already sanitised.
+pub(in crate::commands::ctx) fn send_foreign(
+    state: &StateDir,
+    short: &str,
+    text: String,
+    fallback_repo: Option<&Path>,
+    env: EnvLookup<'_>,
+) -> Outcome {
+    let Some(record) = foreign_record(state, short) else {
         return Err(not_found(short));
     };
     // Mail plus a wake-up marker, exactly what `zirv ctx nudge` does: never typed into a TTY.
     // It is sent from the target's own repo, so that repo's mail settings and slug apply.
     let repo = if record.repo.is_dir() {
-        record.repo.clone()
+        record.repo.as_path()
     } else {
-        cx.seats
-            .get(cx.active)
-            .map(|seat| seat.repo.clone())
-            .ok_or_else(|| Refusal::new(RefusalKind::Unavailable, "no seat is open"))?
+        fallback_repo.ok_or_else(|| Refusal::new(RefusalKind::Unavailable, "no seat is open"))?
     };
     let args = NudgeArgs {
         prefix: short.to_string(),
@@ -525,7 +552,7 @@ fn send(short: &str, text: &str, cx: &mut Control<'_, '_>) -> Outcome {
         message_file: None,
     };
     let mut out = Vec::new();
-    sessions::run_nudge_with(&args, &mut out, &repo, cx.env, &mut std::io::empty())
+    sessions::run_nudge_with(&args, &mut out, repo, env, &mut std::io::empty())
         .map_err(|e| Refusal::new(RefusalKind::Conflict, e.to_string()))?;
     Ok(Reply::Done(first_line(&out, "queued as mail")))
 }
@@ -539,12 +566,21 @@ fn first_line(output: &[u8], fallback: &str) -> String {
         .to_string()
 }
 
+/// Why `action` cannot reach a session another process owns.
+pub(in crate::commands::ctx) fn refuse_foreign(
+    state: &StateDir,
+    short: &str,
+    action: &str,
+) -> Refusal {
+    match foreign_record(state, short) {
+        Some(record) => read_only(&record, action),
+        None => not_found(short),
+    }
+}
+
 fn interrupt(short: &str, cx: &mut Control<'_, '_>) -> Outcome {
     let Some(index) = own_seat(cx.seats, short) else {
-        return match foreign_record(cx.state, short) {
-            Some(record) => Err(read_only(&record, "an interrupt")),
-            None => Err(not_found(short)),
-        };
+        return Err(refuse_foreign(cx.state, short, "an interrupt"));
     };
     // A held request is a dialog too: Esc would answer it.
     if cx
@@ -599,11 +635,16 @@ fn stop(short: &str, cx: &mut Control<'_, '_>) -> Outcome {
 
 /// Stops another process's session. The kill can take seconds (SIGTERM, a grace period, SIGKILL),
 /// so after the checks it runs on its own thread and answers `reply` when it is over.
-fn stop_foreign(short: &str, cx: &mut Control<'_, '_>, reply: mpsc::Sender<Outcome>) {
+pub(in crate::commands::ctx) fn stop_foreign(
+    short: &str,
+    state: &StateDir,
+    env: EnvLookup<'_>,
+    reply: mpsc::Sender<Outcome>,
+) {
     let refuse = |refusal: Refusal| {
         let _ = reply.send(Err(refusal));
     };
-    let Some(record) = foreign_record(cx.state, short) else {
+    let Some(record) = foreign_record(state, short) else {
         return refuse(not_found(short));
     };
     // Never the dashboard's own process, whatever the registry says.
@@ -625,7 +666,7 @@ fn stop_foreign(short: &str, cx: &mut Control<'_, '_>, reply: mpsc::Sender<Outco
     let keep: std::collections::HashMap<String, String> =
         [super::super::state::STATE_ENV, spawnreq::DASH_REQUESTS_ENV]
             .into_iter()
-            .filter_map(|key| Some((key.to_string(), (cx.env)(key)?)))
+            .filter_map(|key| Some((key.to_string(), env(key)?)))
             .collect();
     let args = KillArgs {
         prefix: short.to_string(),

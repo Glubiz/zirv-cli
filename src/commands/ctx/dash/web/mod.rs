@@ -40,22 +40,63 @@ pub(super) fn endpoint_path(state: &StateDir) -> std::path::PathBuf {
     state.root().join("web").join("endpoint.json")
 }
 
-/// The recorded host `(pid, port)`, only while that pid is alive. Display-only, never authority.
-pub(super) fn live_endpoint(state: &StateDir) -> Option<(u32, u16)> {
+/// A successor record keeps wraps off the port for this long.
+const SUCCESSOR_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The host record, only while its pid is alive. Display-only, never authority.
+fn record(state: &StateDir) -> Option<(u32, serde_json::Value)> {
     let text = std::fs::read_to_string(endpoint_path(state)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
-    let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
-    super::super::sessions::is_alive(pid).then_some((pid, port))
+    super::super::sessions::is_alive(pid).then_some((pid, value))
 }
 
-/// The `web:` line of `zirv ctx status`: where the UI listens and which dashboard hosts it. Never
-/// the key: that exists only in the hosting dashboard's memory and header.
+fn is_successor(value: &serde_json::Value) -> bool {
+    value.get("successor").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// The recorded host `(pid, port)`, only while that pid is alive. Display-only, never authority.
+pub(super) fn live_endpoint(state: &StateDir) -> Option<(u32, u16)> {
+    let (pid, value) = record(state).filter(|(_, value)| !is_successor(value))?;
+    let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
+    Some((pid, port))
+}
+
+/// The short id of the wrap session recorded as host; `None` for a dashboard.
+pub(super) fn wrap_host_short(state: &StateDir) -> Option<String> {
+    let (_, value) = record(state).filter(|(_, value)| !is_successor(value))?;
+    if value.get("kind")?.as_str()? != "wrap" {
+        return None;
+    }
+    // A file anyone may write: only a plain id ever reaches a terminal.
+    let short = value.get("short")?.as_str()?;
+    server::valid_short(short).then(|| short.to_string())
+}
+
+/// Whether another process just left the port to its successor dashboard.
+pub(super) fn successor_pending(state: &StateDir) -> bool {
+    let fresh = std::fs::metadata(endpoint_path(state))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < SUCCESSOR_GRACE);
+    fresh
+        && record(state)
+            .is_some_and(|(pid, value)| pid != std::process::id() && is_successor(&value))
+}
+
+/// The `web:` line of `zirv ctx status`: where the UI listens and who hosts it. Never the key:
+/// that exists only in the host's memory and on its own terminal.
 pub fn status_line(state: &StateDir) -> Option<String> {
     let (pid, port) = live_endpoint(state)?;
-    Some(format!(
-        "http://127.0.0.1:{port} (hosted by dashboard pid {pid}; the access key is shown in that dashboard's header)"
-    ))
+    Some(match wrap_host_short(state) {
+        Some(short) => format!(
+            "http://127.0.0.1:{port} (hosted by zirv session {short}, pid {pid}; the access key is shown in that session's status bar when it starts hosting)"
+        ),
+        None => format!(
+            "http://127.0.0.1:{port} (hosted by dashboard pid {pid}; the access key is shown in that dashboard's header)"
+        ),
+    })
 }
 
 #[cfg(test)]
