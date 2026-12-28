@@ -663,13 +663,13 @@ channel, never a seat.
 ##### Web UI
 
 While a dashboard has a live pane, it also serves a local web page on
-`http://127.0.0.1:7676/` (`dash.web_port`): a read-only view of **every session
+`http://127.0.0.1:7676/` (`dash.web_port`): a view of **every session
 on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap`
 and headless sessions from the registry) with state, workflow progress, the
 current activity, the owner and the chat transcript (Claude and Codex, redacted,
 tool calls summarised). Panes of the hosting dashboard also get a live screen;
-foreign sessions never do. Nothing in the page can send input, approve or stop
-anything: answer in the terminal. Held approvals are listed so you can see them.
+foreign sessions never do. The page can also **control** the hosting dashboard's
+own sessions (see Control below); it never grants more than the keyboard does.
 
 - **Lifecycle.** The server starts with the first live pane and stops, releasing
   the port, with the last (or when the dashboard exits). The port is the lock: a
@@ -709,7 +709,8 @@ anything: answer in the terminal. Held approvals are listed so you can see them.
   does not host, and a machine without IPv6 hosts on v4 only. Every request must carry
   `Host: 127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` (DNS rebinding); a
   request head and body must arrive within 10 seconds; `HEAD` on a stream is 405; `/api/*` needs the key; a non-`GET` request needs
-  a matching `Origin` and is refused with 405 anyway in this version; `OPTIONS` is
+  a matching `Origin` (a missing or `null` one is a 403: that is the CSRF guard) and
+  only the control endpoints below take a `POST`, everything else is 405; `OPTIONS` is
   405 and no CORS header is ever sent. Heads over 16 KiB, bodies over 64 KiB and
   more than 32 connections or 8 streams are refused. Pages are served with
   `Content-Security-Policy: default-src 'self'`, `nosniff`, `no-referrer` and
@@ -718,6 +719,35 @@ anything: answer in the terminal. Held approvals are listed so you can see them.
   `GET /api/session/<short>/chat?before=<offset>`, and the streams
   `GET /api/events` (overview on change) and `GET /api/session/<short>/screen`
   (this dashboard's own panes only).
+- **Control.** All `POST`, `Content-Type: application/json`, key in `Authorization:
+  Bearer`, body at most 16 KiB, `Origin` required. `/api/session/<short>/send`
+  `{text}`, `/interrupt`, `/stop`, `/approve` `{conn, decision, digest}`;
+  `/api/seats` `{repo, agent?, task?}`; `/api/seats/<seat>/workers` `{agent?,
+  prompt}`; `/api/intake/<id>` `{answer}`. Each becomes one command the dashboard
+  loop runs (the same code as the keyboard) and answers within 3 s, else `202
+  {"status":"pending"}`. Refusals answer `{error, message}` with one status per kind:
+  not found 404, read-only 403, bad request 400, conflict 409, pane cap 409, policy
+  403, unavailable 503. `decision` is `allow_once` or `deny`: there is no way to ask
+  for "always" from the page. An allow-once needs everything the keyboard needs (the
+  request shown whole: not redacted, capped, multi-line or holding invisible Unicode)
+  and a command not clipped at 600 columns, and must carry the `digest` of the exact
+  request text the page showed; otherwise, or if the live request differs or was
+  released to its pane, it is a 409 and is answered in the pane. The digest proves the
+  request did not change after it was shown; it does not stop a holder of the key from
+  forging a request: the key is the boundary.
+  A seat opened from the page asks its intake questions (clarify, plan card, model)
+  in the page and in the dashboard overlay at once: the first answer wins, a late one
+  is a 409, and Cancel in either cancels the seat. Seats with `web = false` cannot be
+  driven from the page, nor can a new seat be opened from one. At most 64 commands wait
+  for the dashboard (more is a 503) and none is held while no seat is open. Sessions
+  outside the hosting dashboard get mail (sent from the repo directory in the target's
+  registry record when it exists, else the active seat's) and stop only; interrupt and
+  approve are refused as read-only. A foreign stop runs off the dashboard loop (it can
+  wait seconds for the process to die, so the page may see 202 first) and only signals a
+  pid that is a zirv process or whose start time matches the record, else 409 "not a
+  zirv session"; that check is a stale or recycled-pid guard, not authentication (an agent
+  can forge a record carrying a real start time): the key and the operator's click remain
+  the boundary.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does
@@ -5977,6 +6007,7 @@ keep only your own.
 | `ZIRV_CTX_OBFUSCATE_PROMPT` | operator environment | selects flag or block for typed prompts that hooks cannot rewrite |
 | `ZIRV_CTX_OBFUSCATE_EMAIL_DOMAIN` | operator environment | selects whether an email placeholder retains its domain; a repository may only narrow to `mask` |
 | `prompt.intake_discipline` | operator home or environment; repository may narrow | a repository may only turn the first-prompt discipline note off, never back on for an operator who disabled it |
+| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only |
 | Approvals inbox "always allow" (`^A Y`) | operator, by key on a request the dashboard drew in full | applies only a `permission_suggestions` entry Claude itself sent for that call (an allow-rule addition); a repository, a hook payload field, mail, the CLI and MCP have no way to choose or trigger it, and a request carrying no suggestion refuses it |
 | `[jev]` token-savings gates | operator home or environment only | off by default; each site also needs the named nonempty TypeSafe credential, or a live relay to the supervisor that holds it (scrubbed `exec` and dashboard Worker sessions; the relay forwards only the binary's own compiled questions), before reading cached advice or writing Jev records; repository/model-authored material may only remove optional context or prevent a permitted launch, never grant or waive a required check |
 | Native `/settings` writes | operator, by keyboard in the pane | the same validation and atomic write as `zirv ctx config`; session scope is an in-memory, journaled override of live-reload keys only and never touches a file; project scope refuses every `REPO_FORBIDDEN` key and any value that would not narrow before writing, credential-like keys are never rendered, journaled or accepted |

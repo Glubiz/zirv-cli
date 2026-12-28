@@ -135,6 +135,7 @@ pub(in crate::commands::ctx::dash) fn overview_input(
         seats: seat_rows,
         foreign,
         approvals,
+        intake: None,
     }
 }
 
@@ -154,6 +155,12 @@ fn visible_approvals<'a>(
             tool: request.tool.clone(),
             preview: clip(&request.preview, 200),
             released: request.released,
+            command: request.command.clone(),
+            cwd: request.cwd.clone(),
+            reason: request.reason.clone(),
+            outside_sandbox: request.outside_sandbox,
+            digest: request.digest(),
+            complete: request.web_allowable(),
         })
         .collect()
 }

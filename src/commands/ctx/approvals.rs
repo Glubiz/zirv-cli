@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::screen::is_invisible_unicode as is_format_char;
 use super::state::{StateDir, now_secs};
 
 #[cfg(unix)]
@@ -220,16 +221,37 @@ fn is_safe_name(text: &str) -> bool {
 
 /// Strip control characters (terminal escapes included) and cap the width of untrusted text.
 pub fn clean(text: &str, max_cols: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let mut flat = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            flat.push(' ');
+        } else if is_format_char(c) {
+            // Invisible or reordering characters are drawn as their code point, never as themselves.
+            flat.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            flat.push(c);
+        }
+    }
     let squeezed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     if squeezed.chars().count() <= max_cols {
         return squeezed;
     }
     let kept: String = squeezed.chars().take(max_cols.saturating_sub(1)).collect();
     format!("{kept}\u{2026}")
+}
+
+/// Characters that can make text read differently from what it is: any control character but a
+/// plain space, non-ASCII whitespace (NBSP, line and paragraph separators), format characters and
+/// combining marks. A request holding one is never "fully shown", so Allow stays inert.
+fn hides_or_reshapes(c: char) -> bool {
+    (c.is_control() && c != ' ')
+        || (c.is_whitespace() && c != ' ')
+        || is_format_char(c)
+        || matches!(c as u32,
+            0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05C7 | 0x0610..=0x061A
+            | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED | 0x0E31..=0x0E3A | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF)
 }
 
 /// The preview the operator sees: always redacted with the snapshot scrubber, never the raw input.
@@ -251,7 +273,8 @@ impl Request {
             short: short.to_string(),
             tool: clean(tool, FIELD_COLS),
             fully_shown: preview == clean(preview_source, usize::MAX)
-                && !preview_source.trim().contains('\n'),
+                && !preview_source.trim().contains('\n')
+                && !preview_source.trim().chars().any(hides_or_reshapes),
             preview,
             ts: now_secs(),
             dash_pid,
@@ -304,6 +327,46 @@ impl Request {
         self.dash_pid = dash_pid;
         self.released = false;
         Some(self.cleaned_details())
+    }
+
+    /// A hash of exactly what a browser is shown for this request. An allow-once from the browser
+    /// must echo it back, so it can only be answered for the text the operator actually saw.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let fields = [
+            self.id.as_str(),
+            &self.nonce.to_string(),
+            &self.tool,
+            &self.command,
+            self.cwd.as_deref().unwrap_or_default(),
+            self.reason.as_deref().unwrap_or_default(),
+            if self.outside_sandbox {
+                "outside"
+            } else {
+                "inside"
+            },
+        ];
+        let mut hasher = Sha256::new();
+        for field in fields {
+            hasher.update(field.as_bytes());
+            hasher.update([0u8]);
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// The full command is on offer: it was not clipped at `COMMAND_COLS`.
+    pub fn command_complete(&self) -> bool {
+        !(self.command.ends_with('\u{2026}') && self.command.chars().count() >= COMMAND_COLS)
+    }
+
+    /// Whether the browser may allow this request: what the keyboard needs (shown whole, not
+    /// redacted, capped or multi-line) plus a command that was not clipped, which is what the page shows.
+    pub fn web_allowable(&self) -> bool {
+        self.fully_shown && self.command_complete()
     }
 
     pub fn waited_secs(&self) -> u64 {
@@ -750,10 +813,14 @@ pub enum Resolved {
     NotFullyShown,
     /// The harness offered no "always allow" rule for this request, so there is nothing to apply.
     NoAlways,
+    /// A browser answered for text other than the live request's (it changed, or the digest was wrong).
+    DigestMismatch,
     /// The hold already ended; the pane's own dialog is the only way to answer.
     #[cfg_attr(not(unix), allow(dead_code))]
     InPane,
     Nothing,
+    /// A decision a remote caller may never make (always-allow, release): refused outright.
+    Refused,
 }
 
 /// The dashboard's inbox: its listener plus the requests it is holding.
@@ -1031,6 +1098,57 @@ impl Hub {
             self.selected_conn = next.conn;
         }
         Resolved::Sent
+    }
+}
+
+impl Hub {
+    /// Answer one named request for a remote caller (the browser): allow once or deny only.
+    /// Always-allow and release are refused outright. An allow must carry the digest of the live
+    /// request (what the page showed in full); a deny needs nothing, refusing blind is safe.
+    pub fn resolve_conn(
+        &mut self,
+        conn: u64,
+        short: &str,
+        decision: Decision,
+        digest: &str,
+    ) -> Resolved {
+        if !matches!(decision, Decision::Allow | Decision::Deny) {
+            return Resolved::Refused;
+        }
+        let Some(pos) = self
+            .items
+            .iter()
+            .position(|item| item.conn == conn && item.request.short == short)
+        else {
+            return Resolved::Nothing;
+        };
+        if decision == Decision::Allow {
+            let request = &self.items[pos].request;
+            if !request.web_allowable() {
+                return Resolved::NotFullyShown;
+            }
+            if request.digest() != digest {
+                return Resolved::DigestMismatch;
+            }
+        }
+        #[cfg(unix)]
+        {
+            let Some(reply) = self.items[pos].reply.take() else {
+                return Resolved::InPane;
+            };
+            let _ = reply.send(decision);
+        }
+        #[cfg(not(unix))]
+        return Resolved::InPane;
+        #[cfg(unix)]
+        {
+            let item = self.items.remove(pos);
+            let _ = std::fs::remove_file(record_path(&self.state, &item.request));
+            if let Some(next) = self.items.get(pos.min(self.items.len().saturating_sub(1))) {
+                self.selected_conn = next.conn;
+            }
+            Resolved::Sent
+        }
     }
 }
 
@@ -1568,6 +1686,168 @@ mod tests {
         // The same request with a rule reaches its (here already released) hook.
         hub.mark_drawn(Some((1, true)));
         assert_eq!(hub.resolve_current(Decision::AllowAlways), Resolved::InPane);
+    }
+
+    /// A hub holding one request per `(conn, short, command_complete)` whose hook is still waiting on `rx`.
+    #[cfg(unix)]
+    fn hub_with_waiting_hooks(
+        specs: &[(u64, &str, bool)],
+        dir: &Path,
+    ) -> (Hub, Vec<mpsc::Receiver<Decision>>) {
+        let requests = specs
+            .iter()
+            .map(|(conn, short, complete)| {
+                let mut req = request(short);
+                if !complete {
+                    req.command = format!("{}\u{2026}", "x".repeat(COMMAND_COLS - 1));
+                }
+                (*conn, req)
+            })
+            .collect();
+        let mut hub = hub_with(requests, dir);
+        let mut receivers = Vec::new();
+        for item in &mut hub.items {
+            let (tx, rx) = mpsc::channel();
+            item.reply = Some(tx);
+            receivers.push(rx);
+        }
+        (hub, receivers)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_allow_refuses_a_multi_line_or_redacted_request() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let secret = "export TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD && deploy";
+        let sources = ["ls\nrm -rf ~/x", secret];
+        for source in sources {
+            let req = Request::new("aaaa", "Bash", source, source, 1);
+            assert!(!req.fully_shown, "{source:?} is not shown whole");
+            let digest = req.digest();
+            let mut hub = hub_with(vec![(1, req)], tmp.path());
+            let (tx, rx) = mpsc::channel();
+            hub.items[0].reply = Some(tx);
+            assert_eq!(
+                hub.resolve_conn(1, "aaaa", Decision::Allow, &digest),
+                Resolved::NotFullyShown,
+                "{source:?}"
+            );
+            assert!(rx.try_recv().is_err(), "the hook heard nothing");
+            // Denying it is still fine.
+            assert_eq!(
+                hub.resolve_conn(1, "aaaa", Decision::Deny, ""),
+                Resolved::Sent
+            );
+        }
+    }
+
+    #[test]
+    fn combining_marks_or_odd_whitespace_block_allow() {
+        for source in [
+            "ls e\u{301}tc",
+            "rm\u{a0}-rf x",
+            "ls\u{2028}-la",
+            "ls a\u{FE0F}",
+            "ls\ta",
+        ] {
+            let req = Request::new("aaaa", "Bash", source, source, 1);
+            assert!(!req.fully_shown, "{source:?}");
+            assert!(!req.web_allowable(), "{source:?}");
+        }
+        assert!(Request::new("aaaa", "Bash", "ls -la ~/x", "ls -la ~/x", 1).web_allowable());
+    }
+
+    #[test]
+    fn bidi_or_zero_width_characters_block_allow() {
+        for source in ["ls \u{202E}txt.exe", "ls\u{200B}-la", "ls \u{FEFF}a"] {
+            let req = Request::new("aaaa", "Bash", source, source, 1);
+            assert!(!req.fully_shown, "{source:?}");
+            assert!(!req.web_allowable(), "{source:?}");
+            assert!(
+                !req.command.chars().any(is_format_char),
+                "the character is never passed on: {}",
+                req.command
+            );
+        }
+        assert!(Request::new("aaaa", "Bash", "ls -la", "ls -la", 1).web_allowable());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_allow_needs_the_digest_of_the_live_request() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (mut hub, hooks) =
+            hub_with_waiting_hooks(&[(1, "aaaa", true), (2, "bbbb", false)], tmp.path());
+        let digest = |hub: &Hub, conn: u64| {
+            hub.items()
+                .iter()
+                .find(|item| item.conn == conn)
+                .map(|item| item.request.digest())
+                .expect("item")
+        };
+        let (first, second) = (digest(&hub, 1), digest(&hub, 2));
+        assert_ne!(first, second, "each request has its own digest");
+        // No digest, a wrong digest, or another request's digest never allows.
+        for wrong in ["", "deadbeef", second.as_str()] {
+            assert_eq!(
+                hub.resolve_conn(1, "aaaa", Decision::Allow, wrong),
+                Resolved::DigestMismatch
+            );
+        }
+        assert!(hooks[0].try_recv().is_err(), "nothing was sent for it");
+        // The connection and the session must both match.
+        assert_eq!(
+            hub.resolve_conn(1, "bbbb", Decision::Allow, &first),
+            Resolved::Nothing
+        );
+        // A command clipped at the cap is never allowed from the browser, digest or not.
+        assert_eq!(
+            hub.resolve_conn(2, "bbbb", Decision::Allow, &second),
+            Resolved::NotFullyShown
+        );
+        assert_eq!(hub.count(), 2);
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Allow, &first),
+            Resolved::Sent
+        );
+        assert_eq!(hooks[0].try_recv(), Ok(Decision::Allow));
+        // A deny needs no digest: refusing blind is always safe.
+        assert_eq!(
+            hub.resolve_conn(2, "bbbb", Decision::Deny, ""),
+            Resolved::Sent
+        );
+        assert_eq!(hooks[1].try_recv(), Ok(Decision::Deny));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conn_refuses_allow_always() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (mut hub, hooks) = hub_with_waiting_hooks(&[(1, "aaaa", true)], tmp.path());
+        for decision in [Decision::AllowAlways, Decision::Release] {
+            assert_eq!(hub.resolve_conn(1, "aaaa", decision, ""), Resolved::Refused);
+        }
+        assert!(hooks[0].try_recv().is_err(), "the hook heard nothing");
+        assert_eq!(hub.count(), 1, "the request is still pending");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conn_on_a_released_request_reports_in_pane() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut released = request("aaaa");
+        released.released = true;
+        let digest = released.digest();
+        let mut hub = hub_with(vec![(1, released)], tmp.path());
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Allow, &digest),
+            Resolved::InPane
+        );
+        assert_eq!(
+            hub.resolve_conn(1, "aaaa", Decision::Deny, &digest),
+            Resolved::InPane
+        );
+        assert_eq!(hub.count(), 1);
     }
 
     #[cfg(unix)]

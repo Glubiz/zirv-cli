@@ -13,6 +13,8 @@ pub(in crate::commands::ctx::dash) struct OverviewInput {
     /// Registry sessions that are not panes of this dashboard (other dashboards, wrap, headless).
     pub foreign: Vec<ForeignIn>,
     pub approvals: Vec<ApprovalIn>,
+    /// The seat-intake question the dashboard is asking right now, if any.
+    pub intake: Option<IntakeIn>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +76,30 @@ pub(in crate::commands::ctx::dash) struct ApprovalIn {
     pub tool: String,
     pub preview: String,
     pub released: bool,
+    /// The full redacted command, cwd and reason: what the browser shows before Allow is possible.
+    pub command: String,
+    pub cwd: Option<String>,
+    pub reason: Option<String>,
+    pub outside_sandbox: bool,
+    /// A hash of exactly that text; an allow-once must echo it.
+    pub digest: String,
+    /// False when the command was clipped, so the browser cannot offer Allow.
+    pub complete: bool,
+}
+
+/// A seat-intake question as the browser draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::commands::ctx::dash) struct IntakeIn {
+    pub id: u64,
+    /// `clarify` (free text) or `plan` (pick one of `choices`).
+    pub kind: &'static str,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub choices: Vec<String>,
+    /// The models offered when the chosen plan option is "a different model".
+    pub models: Vec<String>,
+    /// The position in `choices` that asks for a model from `models`, if the plan offers one.
+    pub model_at: Option<usize>,
 }
 
 /// What the web thread knows about a foreign session from the disk; the loop never reads it.
@@ -192,6 +218,12 @@ pub(super) fn build(input: &OverviewInput, enrich: &mut dyn FnMut(&str) -> Enric
                 "tool": a.tool,
                 "preview": a.preview,
                 "released": a.released,
+                "command": a.command,
+                "cwd": a.cwd,
+                "reason": a.reason,
+                "outside_sandbox": a.outside_sandbox,
+                "digest": a.digest,
+                "complete": a.complete,
             })
         })
         .collect();
@@ -202,6 +234,10 @@ pub(super) fn build(input: &OverviewInput, enrich: &mut dyn FnMut(&str) -> Enric
         "foreign": foreign,
         "needs_you": needs_you,
         "approvals": approvals,
+        "intake": input.intake.as_ref().map(|q| json!({
+            "id": q.id, "kind": q.kind, "title": q.title, "lines": q.lines,
+            "choices": q.choices, "models": q.models, "model_at": q.model_at,
+        })),
     })
     .to_string()
 }
@@ -262,7 +298,22 @@ mod tests {
                 tool: "Bash".to_string(),
                 preview: "git push".to_string(),
                 released: false,
+                command: "git push origin main".to_string(),
+                cwd: Some("/work/zirv".to_string()),
+                reason: None,
+                outside_sandbox: false,
+                digest: "abc123".to_string(),
+                complete: true,
             }],
+            intake: Some(IntakeIn {
+                id: 7,
+                kind: "clarify",
+                title: "new seat: one question".to_string(),
+                lines: vec!["Which part should change?".to_string()],
+                choices: Vec::new(),
+                models: Vec::new(),
+                model_at: None,
+            }),
         };
         let mut enrich = |short: &str| Enrichment {
             attention: (short == "cccc3333").then(|| AttentionIn {
@@ -292,6 +343,13 @@ mod tests {
             .collect();
         assert_eq!(needs, vec!["aaaa1111", "cccc3333"]);
         assert_eq!(doc["approvals"][0]["tool"], "Bash");
+        assert_eq!(doc["approvals"][0]["command"], "git push origin main");
+        assert_eq!(doc["approvals"][0]["digest"], "abc123");
+        assert_eq!(
+            doc["intake"]["id"], 7,
+            "the open intake question reaches the browser"
+        );
+        assert_eq!(doc["intake"]["kind"], "clarify");
         assert_eq!(
             input.own_shorts(),
             HashSet::from(["aaaa1111".to_string(), "bbbb2222".to_string()]),

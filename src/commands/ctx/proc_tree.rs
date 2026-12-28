@@ -110,6 +110,12 @@ pub fn exe_is_zirv(path: &str, own: &str) -> bool {
     canon(path) == canon(own)
 }
 
+/// Whether the live process `pid` runs a zirv executable; `None` when its image cannot be read.
+pub fn pid_is_zirv(pid: u32) -> Option<bool> {
+    let own = exe_path(std::process::id()).unwrap_or_default();
+    exe_path(pid).map(|path| exe_is_zirv(&path, &own))
+}
+
 fn name_of(path: &str) -> String {
     let base = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let lower = base.to_ascii_lowercase();

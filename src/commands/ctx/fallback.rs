@@ -167,7 +167,7 @@ impl TaskBounds {
             "seven_day" => cfg.pace.seven_day_budget_tokens,
             _ => 0,
         };
-        (budget > 0).then(|| (tokens as f64 / budget as f64) * 100.0)
+        (budget > 0).then_some((tokens as f64 / budget as f64) * 100.0)
     }
 
     pub(crate) fn required_unknown_headroom_pct(self, cfg: &CtxConfig) -> f64 {

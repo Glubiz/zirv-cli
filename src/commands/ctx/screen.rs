@@ -110,7 +110,7 @@ const INVISIBLE_UNICODE_RANGES: &[(u32, u32)] = &[
     (0xE0020, 0xE007F), // TAG characters
 ];
 
-fn is_invisible_unicode(c: char) -> bool {
+pub(crate) fn is_invisible_unicode(c: char) -> bool {
     let cp = u32::from(c);
     INVISIBLE_UNICODE_RANGES
         .iter()

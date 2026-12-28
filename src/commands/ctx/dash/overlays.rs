@@ -294,6 +294,43 @@ pub enum NewSeatEffect {
     Notice(String),
 }
 
+/// The one validation both the keyboard dialog and the web's new-seat command apply: the repo text
+/// must name an existing directory (`~` expands; a relative path means next to `base`, the active
+/// seat's repo, never the process cwd), and blank agent or task text means "none".
+pub(super) fn new_seat_submission(
+    repo: &str,
+    agent: &str,
+    task: &str,
+    base: &Path,
+) -> Result<NewSeatEffect, String> {
+    let typed = repo.trim();
+    if typed.is_empty() {
+        return Err("new seat: type the repo directory first".to_string());
+    }
+    let home = |rest: &str| {
+        crate::utils::home_dir().map_or_else(|_| PathBuf::from(typed), |h| h.join(rest))
+    };
+    let expanded = match typed.strip_prefix("~/") {
+        Some(rest) => home(rest),
+        None if typed == "~" => home(""),
+        None => PathBuf::from(typed),
+    };
+    let repo = if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    };
+    if !repo.is_dir() {
+        return Err(format!("new seat: {} is not a directory", repo.display()));
+    }
+    let optional = |text: &str| Some(text.trim().to_string()).filter(|t| !t.is_empty());
+    Ok(NewSeatEffect::Submit {
+        repo,
+        agent: optional(agent),
+        task: optional(task),
+    })
+}
+
 /// Pure: one keystroke against the new-seat dialog (`Ctrl+A S`). Tab and the arrows move
 /// between the repo, agent and task fields; `Enter` opens the seat once the repo names an
 /// existing directory (`~` and paths relative to `base`, the active seat's repo, are resolved
@@ -314,38 +351,10 @@ pub fn new_seat_overlay_reduce(
             draft.field = (draft.field + FIELDS - 1) % FIELDS;
             (Some(draft), None)
         }
-        KeyCode::Enter => {
-            let typed = draft.repo.trim();
-            if typed.is_empty() {
-                let note = "new seat: type the repo directory first".to_string();
-                return (Some(draft), Some(NewSeatEffect::Notice(note)));
-            }
-            let home = |rest: &str| {
-                crate::utils::home_dir().map_or_else(|_| PathBuf::from(typed), |h| h.join(rest))
-            };
-            let expanded = match typed.strip_prefix("~/") {
-                Some(rest) => home(rest),
-                None if typed == "~" => home(""),
-                None => PathBuf::from(typed),
-            };
-            // A relative path means "next to what this dashboard is looking at", never the process cwd.
-            let repo = if expanded.is_absolute() {
-                expanded
-            } else {
-                base.join(expanded)
-            };
-            if !repo.is_dir() {
-                let note = format!("new seat: {} is not a directory", repo.display());
-                return (Some(draft), Some(NewSeatEffect::Notice(note)));
-            }
-            let optional = |text: &str| Some(text.trim().to_string()).filter(|t| !t.is_empty());
-            let effect = NewSeatEffect::Submit {
-                repo,
-                agent: optional(&draft.agent),
-                task: optional(&draft.task),
-            };
-            (None, Some(effect))
-        }
+        KeyCode::Enter => match new_seat_submission(&draft.repo, &draft.agent, &draft.task, base) {
+            Ok(effect) => (None, Some(effect)),
+            Err(note) => (Some(draft), Some(NewSeatEffect::Notice(note))),
+        },
         KeyCode::Backspace => {
             new_seat_field(&mut draft).pop();
             (Some(draft), None)

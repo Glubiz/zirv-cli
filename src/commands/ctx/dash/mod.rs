@@ -23,6 +23,7 @@ pub mod ui;
 pub(crate) mod web;
 
 mod approvals_view;
+mod commands;
 mod delivery;
 mod facts_cache;
 mod input;
@@ -328,6 +329,8 @@ fn run_dashboard_inner(
     let mut pending_press: Option<PendingPress> = None;
     // Receive clipboard fallback results without blocking the render loop (#697).
     let (clipboard_tx, clipboard_rx) = mpsc::channel::<ClipboardOutcome>();
+    // The browser's control channel: the web host's server holds the sender.
+    let (control_tx, control_rx) = commands::channel();
     // Hold native Ctrl+C confirmation in dashboard state across pane changes (#490).
     let mut native_ctrl_c: Option<Instant> = None;
     // Refresh hot-poll time only on operator input, not streaming pane output.
@@ -341,7 +344,7 @@ fn run_dashboard_inner(
     };
     let mut facts_cache = FactsCache::new(Instant::now());
     // The local web UI: hosted while a pane lives, dropped (port released) with the dashboard.
-    let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone());
+    let mut web = web::host::WebHost::live(launch_cfg.dash.web_port, state.clone(), control_tx);
     let mut last_web_publish = Instant::now()
         .checked_sub(WEB_PUBLISH_EVERY)
         .unwrap_or_else(Instant::now);
@@ -445,6 +448,9 @@ fn run_dashboard_inner(
     let mut pending_seats: Vec<seats::PendingSeat> = Vec::new();
     // Where the open intake dialog's answer goes: back to the pending seat's waiting thread.
     let mut intake_reply: Option<mpsc::Sender<super::chat::intake::IntakeAnswer>> = None;
+    // The question that reply answers, with an id the browser quotes back; only live while `intake_reply` is.
+    let mut intake_open: Option<commands::OpenIntake> = None;
+    let mut intake_seq: u64 = 0;
     // The pane an approval's `g` named in another seat, selected once that seat's rows exist.
     let mut goto_after_switch: Option<String> = None;
     // Task B: per-pane dedup for the orchestrator mail advisory
@@ -521,6 +527,11 @@ fn run_dashboard_inner(
             overlay =
                 ui::Overlay::SeatIntake(super::chat::intake::IntakeDialog::new(&ask.question));
             intake_reply = Some(ask.reply);
+            intake_seq += 1;
+            intake_open = Some(commands::OpenIntake {
+                id: intake_seq,
+                question: ask.question,
+            });
         }
         // The key overlay closes itself: the key stays on screen only briefly.
         if let ui::Overlay::WebKey(_, opened) = &overlay
@@ -531,6 +542,14 @@ fn run_dashboard_inner(
         if seats.is_empty() {
             // No live pane: the web server stops now, not when the next seat opens.
             web.tick(0, Instant::now());
+            // Nothing to act on: answer what the browser queued now, so no stale Send or Stop
+            // runs once a seat opens. The open intake question can still be answered.
+            commands::drain_without_seats(
+                &control_rx,
+                intake_open.as_ref().filter(|_| intake_reply.is_some()),
+                &mut intake_reply,
+                &mut overlay,
+            );
             // The last seat ended while another is still opening: stay up until it finishes.
             if seats::dashboard_is_done(&seats, &pending_seats) {
                 all_panes_ended = true;
@@ -948,6 +967,23 @@ fn run_dashboard_inner(
                 ),
             }
         }
+        commands::drain(
+            &control_rx,
+            &mut commands::Control {
+                seats: &mut seats,
+                hub: approvals_hub.as_mut(),
+                state,
+                env,
+                pane_size,
+                active,
+                pending_seat_op: &mut pending_seat_op,
+                intake_open: intake_open.as_ref().filter(|_| intake_reply.is_some()),
+                intake_reply: &mut intake_reply,
+                overlay: &mut overlay,
+                errors: &mut errors,
+                notices: &mut notices,
+            },
+        );
         let facts_now = Instant::now();
         // Snapshot prior mail counts before refresh to detect only newly increased counts.
         let mail_before_refresh = facts_cache.disk.mail_by_session.clone();
@@ -993,13 +1029,18 @@ fn run_dashboard_inner(
         if web.is_hosting() && due(last_web_publish, facts_now, WEB_PUBLISH_EVERY) {
             last_web_publish = facts_now;
             web.publish(|| {
-                web::glue::overview_input(
+                let mut input = web::glue::overview_input(
                     &seats,
                     active,
                     &facts_cache,
                     approvals_hub.as_ref(),
                     super::state::now_secs(),
-                )
+                );
+                input.intake = intake_open
+                    .as_ref()
+                    .filter(|_| intake_reply.is_some())
+                    .map(commands::intake_view);
+                input
             });
         }
         let seat = &mut seats[active];
@@ -1454,71 +1495,12 @@ fn run_dashboard_inner(
                                             // repo check, pane cap, agent gate --
                                             // rather than a second, parallel one.
                                             Some(SpawnEffect::Submit { agent, prompt }) => {
-                                                let req = spawnreq::SpawnRequest {
-                                                    kill: None,
-                                                    name: None,
+                                                let req = commands::overlay_spawn_request(
                                                     agent,
                                                     prompt,
-                                                    cwd: repo.to_path_buf(),
-                                                    requested_by: seat.short.clone(),
-                                                    // The overlay asks for an agent and
-                                                    // a prompt, nothing else, so this
-                                                    // spawn takes the operator's own
-                                                    // configured worker default.
-                                                    model: None,
-                                                    // Only a direct action in this live dashboard can assert a human is present for a spawned pane.
-                                                    interactive: true,
-                                                    // The overlay asks for an agent and
-                                                    // a prompt, nothing else: no role,
-                                                    // no group, and no parent session --
-                                                    // this spawn IS the delegation root,
-                                                    // the same as an operator typing
-                                                    // `zirv ctx agent` at a plain
-                                                    // terminal (`parent_role_for` reads
-                                                    // an absent `parent_session` as
-                                                    // `PromptRole::Orchestrator`).
-                                                    role: None,
-                                                    parent_session: None,
-                                                    work_group_id: None,
-                                                    budget_tokens: None,
-                                                    // The Spawn overlay has no
-                                                    // `--force` of its own (see
-                                                    // `fulfill_spawn_request`'s
-                                                    // own gate comment): an
-                                                    // operator who wants to
-                                                    // override the ceiling from
-                                                    // here raises `pace.
-                                                    // spawn_hard_pct`, or runs
-                                                    // `zirv ctx agent --force`
-                                                    // directly instead.
-                                                    force: false,
-                                                    // Overlay spawns use this dashboard's repo as their workdir (#228).
-                                                    workdir: None,
-                                                    // Overlay spawns use ordinary writing mode (#267).
-                                                    mode: super::permit::WorkerMode::Writing,
-                                                    owns_workdir: false,
-                                                    // Overlay spawns declare no result contract (#318).
-                                                    result_schema: None,
-                                                    // Overlay spawns inherit the dashboard root envelope without extra path or network flags (#262).
-                                                    envelope: None,
-                                                    path_scope: Vec::new(),
-                                                    no_network: false,
-                                                    network: false,
-                                                    depth: None,
-                                                    // Overlay spawns carry only the chosen agent and prompt.
-                                                    max_restarts: None,
-                                                    timeout_secs: None,
-                                                    max_tool_calls: None,
-                                                    flags: Vec::new(),
-                                                    // And no seat instructions
-                                                    // of its own (R1-4): this
-                                                    // pane gets exactly the
-                                                    // prompt this dashboard
-                                                    // composes for it.
-                                                    system_prompt: None,
-                                                    // An overlay spawn is a root delegation with no requester seat to fence (#543).
-                                                    parent_seat_generation: None,
-                                                };
+                                                    repo,
+                                                    &seat.short,
+                                                );
                                                 let panes_before_spawn = seat.panes.len();
                                                 // `trusted_interactive: true` --
                                                 // this exact call is the
@@ -4197,7 +4179,11 @@ mod tests {
     #[test]
     fn ctrl_a_u_never_replaces_an_open_dialog() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let web = web::host::WebHost::live(0, StateDir::from_root(tmp.path().to_path_buf()));
+        let web = web::host::WebHost::live(
+            0,
+            StateDir::from_root(tmp.path().to_path_buf()),
+            commands::channel().0,
+        );
         let now = Instant::now();
         let question = crate::commands::ctx::chat::intake::IntakeQuestion::Clarify {
             question: "Which part?".to_string(),

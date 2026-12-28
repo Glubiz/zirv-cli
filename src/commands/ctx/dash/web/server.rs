@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::super::commands::CommandSender;
 use super::auth::{Auth, Check};
 use super::bridge::{Bridge, Wait};
-use super::{StateDir, transcript};
+use super::{StateDir, control, transcript};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
@@ -42,17 +43,26 @@ pub(super) struct Shared {
     pub auth: Auth,
     pub port: u16,
     pub state: StateDir,
+    /// Where browser commands go; the dashboard loop drains the other end each tick.
+    pub control: CommandSender,
     connections: AtomicUsize,
     streams: AtomicUsize,
 }
 
 impl Shared {
-    pub(super) fn new(bridge: Arc<Bridge>, auth: Auth, port: u16, state: StateDir) -> Self {
+    pub(super) fn new(
+        bridge: Arc<Bridge>,
+        auth: Auth,
+        port: u16,
+        state: StateDir,
+        control: CommandSender,
+    ) -> Self {
         Self {
             bridge,
             auth,
             port,
             state,
+            control,
             connections: AtomicUsize::new(0),
             streams: AtomicUsize::new(0),
         }
@@ -149,15 +159,16 @@ fn accept_loop(listeners: &[TcpListener], shared: &Arc<Shared>) {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
+pub(super) struct Request {
+    pub(super) method: String,
+    pub(super) path: String,
     query: String,
     headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key == name)
@@ -279,7 +290,6 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
             return Err(Refusal(413, "body too large"));
         }
     }
-    // This version has no endpoint that reads a body; it is only consumed so the framing is honest.
     if !target.starts_with('/') {
         return Err(Refusal(400, "bad target"));
     }
@@ -289,10 +299,11 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
         path: path.to_string(),
         query: query.to_string(),
         headers,
+        body: body.get(..length).unwrap_or_default().to_vec(),
     })
 }
 
-fn respond(
+pub(super) fn respond(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
@@ -301,14 +312,17 @@ fn respond(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
@@ -327,7 +341,7 @@ fn respond(
     stream.flush()
 }
 
-fn json_error(stream: &mut TcpStream, status: u16, message: &str) {
+pub(super) fn json_error(stream: &mut TcpStream, status: u16, message: &str) {
     let body = json!({ "error": message }).to_string();
     let _ = respond(stream, status, "application/json", body.as_bytes(), &[]);
 }
@@ -353,7 +367,7 @@ fn origin_is_ours(origin: Option<&str>, port: u16) -> bool {
 }
 
 /// A session short id: letters and digits only, so it can never name a path.
-fn valid_short(short: &str) -> bool {
+pub(super) fn valid_short(short: &str) -> bool {
     !short.is_empty() && short.len() <= 32 && short.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -382,6 +396,10 @@ fn handle(stream: &mut TcpStream, shared: &Arc<Shared>) {
     if request.method != "GET" && request.method != "HEAD" {
         if !origin_is_ours(request.header("origin"), shared.port) {
             json_error(stream, 403, "cross-origin request refused");
+            return;
+        }
+        if request.method == "POST" && request.path.starts_with("/api/") {
+            control::post(stream, shared, &request);
             return;
         }
         let _ = respond(
@@ -417,18 +435,20 @@ fn presented_key(request: &Request, allow_query: bool) -> Option<String> {
     bearer.or_else(|| allow_query.then(|| request.query_value("k")).flatten())
 }
 
-fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &str) {
-    let rest = path.strip_prefix("/api/").unwrap_or_default();
-    let parts: Vec<&str> = rest.split('/').collect();
-    let is_stream = matches!(parts.as_slice(), ["events"] | ["session", _, "screen"]);
-    if is_stream && request.method == "HEAD" {
-        let _ = respond(stream, 405, "application/json", b"{}", &[("Allow", "GET")]);
-        return;
-    }
-    let key = presented_key(request, is_stream);
+/// Checks the key, answering 401 or 429 itself when it is missing, wrong or throttled.
+pub(super) fn authorised(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    request: &Request,
+    allow_query: bool,
+) -> bool {
+    let key = presented_key(request, allow_query);
     match shared.auth.check(key.as_deref(), Instant::now()) {
-        Check::Ok => {}
-        Check::Denied => return json_error(stream, 401, "a valid access key is required"),
+        Check::Ok => true,
+        Check::Denied => {
+            json_error(stream, 401, "a valid access key is required");
+            false
+        }
         Check::Throttled => {
             let body = json!({ "error": "too many failed attempts" }).to_string();
             let _ = respond(
@@ -438,8 +458,21 @@ fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &s
                 body.as_bytes(),
                 &[("Retry-After", "60")],
             );
-            return;
+            false
         }
+    }
+}
+
+fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &str) {
+    let rest = path.strip_prefix("/api/").unwrap_or_default();
+    let parts: Vec<&str> = rest.split('/').collect();
+    let is_stream = matches!(parts.as_slice(), ["events"] | ["session", _, "screen"]);
+    if is_stream && request.method == "HEAD" {
+        let _ = respond(stream, 405, "application/json", b"{}", &[("Allow", "GET")]);
+        return;
+    }
+    if !authorised(stream, shared, request, is_stream) {
+        return;
     }
     match parts.as_slice() {
         ["overview"] => match shared.bridge.overview() {
@@ -484,7 +517,7 @@ fn api(stream: &mut TcpStream, shared: &Arc<Shared>, request: &Request, path: &s
 }
 
 /// The overview's entry for one session, whichever list it sits in.
-fn find_session(shared: &Arc<Shared>, short: &str) -> Result<Value, (u16, &'static str)> {
+pub(super) fn find_session(shared: &Shared, short: &str) -> Result<Value, (u16, &'static str)> {
     let Some((_, overview)) = shared.bridge.overview() else {
         return Err((503, "the overview is not ready yet"));
     };
@@ -607,6 +640,8 @@ pub(super) mod tests {
         pub server: Server,
         pub shared: Arc<Shared>,
         pub port: u16,
+        /// What the dashboard loop would drain: browser commands the server queued.
+        pub control_rx: crate::commands::ctx::dash::commands::CommandReceiver,
         _dir: tempfile::TempDir,
     }
 
@@ -614,17 +649,20 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let (control, control_rx) = crate::commands::ctx::dash::commands::channel();
         let shared = Arc::new(Shared::new(
             Arc::new(Bridge::default()),
             Auth::for_test(KEY),
             port,
             StateDir::from_root(dir.path().to_path_buf()),
+            control,
         ));
         let server = Server::start(vec![listener], Arc::clone(&shared)).expect("start");
         Fixture {
             server,
             shared,
             port,
+            control_rx,
             _dir: dir,
         }
     }

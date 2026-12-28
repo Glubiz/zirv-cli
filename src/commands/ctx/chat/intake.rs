@@ -437,7 +437,7 @@ pub(crate) enum PlanChoice {
 }
 
 impl PlanChoice {
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Start => "Start",
             Self::DifferentModel => "Start with a different model",

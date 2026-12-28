@@ -302,6 +302,8 @@ pub(crate) struct SpawnRefusal {
     pub reason: String,
     pub retryable: bool,
     pub budget_exhausted: bool,
+    /// Refused because the dashboard is at `dash.max_panes`; callers branch on this, never on the text.
+    pub pane_cap: bool,
 }
 
 impl SpawnRefusal {
@@ -313,6 +315,7 @@ impl SpawnRefusal {
             reason: reason.into(),
             retryable: false,
             budget_exhausted: false,
+            pane_cap: false,
         }
     }
 
@@ -324,6 +327,14 @@ impl SpawnRefusal {
             reason: reason.into(),
             retryable: true,
             budget_exhausted: false,
+            pane_cap: false,
+        }
+    }
+
+    pub(super) fn pane_cap(reason: impl Into<String>) -> Self {
+        Self {
+            pane_cap: true,
+            ..Self::policy(reason)
         }
     }
 
@@ -332,6 +343,7 @@ impl SpawnRefusal {
             reason: reason.into(),
             retryable: false,
             budget_exhausted: true,
+            pane_cap: false,
         }
     }
 }
@@ -814,7 +826,7 @@ pub(super) fn fulfill_spawn_request(
     // Count live panes directly for the cap because reap removes exited panes.
     let live = panes.len();
     if live >= cfg.dash.max_panes {
-        return Err(SpawnRefusal::policy(format!(
+        return Err(SpawnRefusal::pane_cap(format!(
             "pane limit reached ({live} live panes, dash.max_panes = {})",
             cfg.dash.max_panes
         )));

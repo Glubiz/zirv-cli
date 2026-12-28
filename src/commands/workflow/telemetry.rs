@@ -361,7 +361,7 @@ impl TelemetryEvent {
     pub fn cache_hit_ratio(&self) -> Option<f64> {
         let read = self.cache_read_input_tokens?;
         let total = self.input_tokens?;
-        (total > 0).then(|| read as f64 / total as f64)
+        (total > 0).then_some(read as f64 / total as f64)
     }
 
     /// Reconstruct raw usage classes from combined context and separate cache fields for pricing; missing input yields none.
@@ -597,7 +597,7 @@ fn cache_hit_ratio_from(
     input_tokens: u64,
 ) -> Option<f64> {
     (cache_events > 0 && input_tokens > 0)
-        .then(|| cache_read_input_tokens as f64 / input_tokens as f64)
+        .then_some(cache_read_input_tokens as f64 / input_tokens as f64)
 }
 
 /// Aggregate per workflow from the latest findings snapshot so phase events cannot double-count confirmed findings. (#155)
@@ -1101,14 +1101,14 @@ pub fn aggregate(events: &[TelemetryEvent]) -> StatsReport {
         overall_cache_eligible_input_tokens,
     );
     let review_defect_rate =
-        (review_runs > 0).then(|| findings_meaningful as f64 / review_runs as f64);
+        (review_runs > 0).then_some(findings_meaningful as f64 / review_runs as f64);
     let speed = SpeedStats {
         samples: speed_samples,
         turn_p50_ms_avg: (turn_p50_count > 0).then(|| turn_p50_sum / turn_p50_count as u64),
         turn_max_ms,
         ttft_p50_ms_avg: (ttft_p50_count > 0).then(|| ttft_p50_sum / ttft_p50_count as u64),
         tool_error_rate_avg: (tool_error_rate_count > 0)
-            .then(|| tool_error_rate_sum / tool_error_rate_count as f64),
+            .then_some(tool_error_rate_sum / tool_error_rate_count as f64),
     };
     let slowest_phase = phases
         .iter()

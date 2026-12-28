@@ -211,7 +211,7 @@ pub(super) fn handle_key(hub: Option<&mut Hub>, key: ApprovalKey, state: &StateD
                 Resolved::InPane => {
                     Some("that request is waiting in its pane; ^A g goes there".to_string())
                 }
-                Resolved::Nothing => None,
+                Resolved::Nothing | Resolved::Refused | Resolved::DigestMismatch => None,
             };
             KeyOutcome {
                 notice,
