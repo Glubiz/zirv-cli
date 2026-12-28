@@ -155,7 +155,10 @@ pub(in crate::commands::ctx) struct CommandSender(mpsc::SyncSender<Envelope>);
 
 impl CommandSender {
     /// Queue a command; the receiver yields its outcome once the dashboard has run it.
-    pub(super) fn submit(&self, command: WebCommand) -> Result<mpsc::Receiver<Outcome>, Refusal> {
+    pub(in crate::commands::ctx) fn submit(
+        &self,
+        command: WebCommand,
+    ) -> Result<mpsc::Receiver<Outcome>, Refusal> {
         self.enqueue(command, None)
     }
 
@@ -216,17 +219,6 @@ impl CommandReceiver {
     ) -> Option<(WebCommand, Option<u32>, mpsc::Sender<Outcome>)> {
         let envelope = self.0.try_recv().ok()?;
         Some((envelope.command, envelope.remote, envelope.reply))
-    }
-}
-
-#[cfg(all(test, unix))]
-impl CommandSender {
-    /// [`Self::submit`] for a test outside the dashboard.
-    pub(in crate::commands::ctx) fn submit_local(
-        &self,
-        command: WebCommand,
-    ) -> mpsc::Receiver<Outcome> {
-        self.submit(command).expect("queued")
     }
 }
 
@@ -739,10 +731,7 @@ fn stop_target_is_zirv_session(record: &sessions::Record) -> bool {
 
 fn approve(conn: u64, short: &str, allow: bool, digest: &str, cx: &mut Control<'_, '_>) -> Outcome {
     if own_seat(cx.seats, short).is_none() {
-        return match foreign_record(cx.state, short) {
-            Some(record) => Err(read_only(&record, "an approval")),
-            None => Err(not_found(short)),
-        };
+        return Err(refuse_foreign(cx.state, short, "an approval"));
     }
     let in_pane = || {
         Refusal::new(

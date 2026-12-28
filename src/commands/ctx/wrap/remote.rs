@@ -595,10 +595,10 @@ impl RemoteOwner {
         } else {
             "delivers when idle"
         };
-        let short = self.short.clone();
+        let short = &self.short;
         let outcome = apply(
             &command,
-            &short,
+            short,
             &mut self.queue,
             &self.tap.shared,
             cx.writer,
@@ -1895,7 +1895,7 @@ mod tests {
 
     #[cfg(unix)]
     fn local(rig: &Rig, command: WebCommand) -> mpsc::Receiver<Outcome> {
-        rig.sender.submit_local(command)
+        rig.sender.submit(command).expect("queued")
     }
 
     /// A live session of another process, stopped with the returned child.
