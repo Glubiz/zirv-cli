@@ -39,7 +39,7 @@ struct Metric {
 fn papercut_rate(measures: &SkillMeasures) -> (Option<f64>, usize) {
     let n = measures.activations;
     (
-        (n >= MIN_SAMPLES).then(|| measures.papercuts as f64 * 100.0 / n as f64),
+        (n >= MIN_SAMPLES).then_some(measures.papercuts as f64 * 100.0 / n as f64),
         n,
     )
 }

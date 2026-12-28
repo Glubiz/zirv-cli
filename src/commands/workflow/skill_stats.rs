@@ -94,7 +94,7 @@ impl Rate {
         Self {
             hits,
             n,
-            rate: (n >= MIN_RATE_SAMPLES).then(|| hits as f64 / n as f64),
+            rate: (n >= MIN_RATE_SAMPLES).then_some(hits as f64 / n as f64),
         }
     }
 }
@@ -112,7 +112,7 @@ impl Mean {
         Self {
             total,
             n,
-            mean: (n >= MIN_RATE_SAMPLES).then(|| total as f64 / n as f64),
+            mean: (n >= MIN_RATE_SAMPLES).then_some(total as f64 / n as f64),
         }
     }
 }

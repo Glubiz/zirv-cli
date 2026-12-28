@@ -84,7 +84,7 @@ pub fn compute(rows: &[SeatRow]) -> Vec<ClassStats> {
                 .iter()
                 .filter(|status| **status == VerificationStatus::Passed)
                 .count() as u64;
-            let rate = (decided > 0).then(|| passed as f64 / decided as f64);
+            let rate = (decided > 0).then_some(passed as f64 / decided as f64);
             ClassStats {
                 class: class.to_string(),
                 seats: seats.len() as u64,

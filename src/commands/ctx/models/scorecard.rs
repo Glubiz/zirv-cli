@@ -268,7 +268,7 @@ fn score(stratum: &str, acc: &Acc) -> StratumScore {
         first_attempt_pass: Rate::new(acc.first_attempt.0, acc.first_attempt.1),
         rework: Rate::new(acc.rework.0, acc.rework.1),
         mean_review_rounds: (acc.review_rounds.1 >= MIN_SAMPLES)
-            .then(|| acc.review_rounds.0 as f64 / acc.review_rounds.1 as f64),
+            .then_some(acc.review_rounds.0 as f64 / acc.review_rounds.1 as f64),
         cost_per_task_micros: (acc.cost.1 >= MIN_SAMPLES).then(|| acc.cost.0 / acc.cost.1 as u64),
         median_wall_secs: (acc.walls.len() >= MIN_SAMPLES)
             .then(|| super::super::measure::median(&acc.walls))

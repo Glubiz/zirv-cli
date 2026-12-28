@@ -372,7 +372,7 @@ fn compute_group(group: &str, sessions: &[&SessionRecord]) -> GroupReport {
         }
     };
     let turns_per_user_message = MetricValue::from_option(
-        (total_turns > 0).then(|| total_completed_turns as f64 / total_turns as f64),
+        (total_turns > 0).then_some(total_completed_turns as f64 / total_turns as f64),
         "no user turns",
     );
 

@@ -334,7 +334,7 @@ pub fn derive_speed_metrics(events: &[NormalizedEvent]) -> SpeedMetrics {
         turn_p50_ms: percentile(&turn_latencies, 0.5),
         turn_max_ms: turn_latencies.last().copied(),
         ttft_p50_ms: percentile(&ttft_samples, 0.5),
-        tool_error_rate: (tool_total > 0).then(|| tool_errors as f64 / tool_total as f64),
+        tool_error_rate: (tool_total > 0).then_some(tool_errors as f64 / tool_total as f64),
     }
 }
 
