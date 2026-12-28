@@ -676,6 +676,10 @@
       screenSource.addEventListener("screen", function (ev) { try { drawScreen(pre, JSON.parse(ev.data)); } catch (e) { /* a bad frame is skipped */ } });
       screenSource.addEventListener("ended", function () { pre.textContent = "This pane ended."; screenSource.close(); });
       screenSource.addEventListener("stopped", function () { pre.textContent = "The web server stopped."; screenSource.close(); });
+      var unavailable = "The live screen is not available right now. Open this tab again to retry.";
+      screenSource.addEventListener("unavailable", function () { pre.textContent = unavailable; screenSource.close(); });
+      // A refused open (no retry) closes the source; a dropped connection reconnects by itself.
+      screenSource.onerror = function () { if (screenSource && screenSource.readyState === EventSource.CLOSED) { pre.textContent = unavailable; } };
     }
     chatTab.addEventListener("click", showChat);
     screenTab.addEventListener("click", showScreen);
@@ -691,7 +695,14 @@
     side.appendChild(dl);
 
     var controls = buildControls(row);
-    sessionUpdate = controls.update;
+    sessionUpdate = function () {
+      controls.update();
+      // Another dashboard's screen comes and goes with its grant, like its control.
+      if (screenTab.getAttribute("aria-selected") !== "true") {
+        var current = findSession(short);
+        screenTab.disabled = !(current && current.s.screen);
+      }
+    };
     show(h("a", { href: "#/", text: "\u2190 All sessions" }),
       h("div", {}, h("h1", { text: s.title || s.agent || s.short }), h("p", { class: "muted" }, h("span", { class: "pill " + st, text: pillText(st) }), " ", (s.activity || (s.attention && s.attention.reason) || ""))),
       h("div", { class: "layout" }, h("div", { class: "main-col" }, controls.el, tabs, body), side));

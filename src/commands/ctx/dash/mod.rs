@@ -625,7 +625,11 @@ fn run_dashboard_inner(
             },
         );
         drain_rotation = drain_rotation.wrapping_add(1);
-        let watched = web.watched(Instant::now());
+        let local = web.watched(Instant::now());
+        // Screens other dashboards watch over the control socket.
+        let remote = control_board.watched(Instant::now());
+        commands::note_remote_screens(&control_board, &mut notices);
+        let watched: HashSet<String> = local.iter().chain(&remote).cloned().collect();
         // A screen that is no longer watched (or whose pane ended) keeps no send state, so a
         // re-watch starts with a fresh frame.
         web_screen_sent.retain(|short, _| watched.contains(short));
@@ -650,8 +654,14 @@ fn run_dashboard_inner(
                         web_screen_dirty.remove(short);
                         continue;
                     }
+                    let to_web = local.iter().any(|w| w == short);
+                    let to_remote = remote.iter().any(|w| w == short);
                     let sent = web_screen_sent.get(short).copied();
-                    if sent.is_none() {
+                    // A new watcher on a pane the other side already watches has no frame yet.
+                    if sent.is_none()
+                        || (to_web && !web.has_screen(short))
+                        || (to_remote && !control_board.has_screen(short))
+                    {
                         web_screen_dirty.insert(short.to_string());
                     }
                     if !web_screen_dirty.contains(short)
@@ -659,7 +669,15 @@ fn run_dashboard_inner(
                     {
                         continue;
                     }
-                    web.publish_screen(short, web::screen::frame(pane.screen()));
+                    let frame = web::screen::frame(pane.screen());
+                    if to_web && to_remote {
+                        control_board.publish_screen(short, frame.clone());
+                        web.publish_screen(short, frame);
+                    } else if to_remote {
+                        control_board.publish_screen(short, frame);
+                    } else {
+                        web.publish_screen(short, frame);
+                    }
                     web_screen_dirty.remove(short);
                     web_screen_sent.insert(short.to_string(), frame_now);
                 }
@@ -1078,6 +1096,7 @@ fn run_dashboard_inner(
             }
             if due(last_control_publish, facts_now, WEB_PUBLISH_EVERY) {
                 last_control_publish = facts_now;
+                control_board.set_own(web::glue::web_on_shorts(&seats));
                 control_board
                     .set_overview(web::glue::approvals_json(&seats, approvals_hub.as_ref()));
             }

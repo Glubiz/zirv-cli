@@ -359,7 +359,13 @@ mod imp {
                     Some(left)
                 }
             };
-            self.stream.set_read_timeout(left)?;
+            // macOS answers EINVAL once the peer has closed; the read then cannot block, and
+            // what the peer wrote before closing is still there to take.
+            if let Err(error) = self.stream.set_read_timeout(left)
+                && error.raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(error);
+            }
             std::io::Read::read(&mut self.stream, buf)
         }
     }
@@ -1088,6 +1094,26 @@ mod tests {
         let server_sees = server.join().expect("server thread");
         assert_eq!(server_sees.pid, Some(std::process::id()));
         assert_eq!(client_sees.pid, Some(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_peer_wrote_before_closing_is_read_under_a_deadline() {
+        let dir = tempfile::Builder::new()
+            .prefix("tp")
+            .tempdir_in(std::env::temp_dir())
+            .expect("tmp");
+        let endpoint = Endpoint::at(dir.path().join("t.sock"));
+        let listener = Listener::bind(&endpoint).expect("bind");
+        let mut client = connect(&endpoint).expect("connect");
+        let mut server = listener.accept().expect("accept");
+        server.write_frame(&"last").expect("write");
+        drop(server);
+        client.set_read_deadline(Some(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            client.read_frame::<String>().expect("read"),
+            Some("last".to_string())
+        );
     }
 
     #[cfg(unix)]

@@ -1,5 +1,9 @@
-//! A pane's vt100 screen as colour runs plus the cursor, for the browser's live view.
+//! A pane's vt100 screen as colour runs plus the cursor, for the browser's live view, and the
+//! re-clean of such a frame received from another dashboard.
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use super::super::control_sock::wire::MAX_SCREEN_FRAME;
 
 const BOLD: u8 = 1;
 const DIM: u8 = 2;
@@ -78,9 +82,138 @@ pub(in crate::commands::ctx::dash) fn frame(screen: &vt100::Screen) -> String {
     .to_string()
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frame {
+    rows: u16,
+    cols: u16,
+    cursor: Cursor,
+    lines: Vec<Vec<Run>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    row: u16,
+    col: u16,
+    hidden: bool,
+}
+
+/// `[text, fg, bg, flags]`.
+#[derive(Serialize, Deserialize)]
+struct Run(String, Option<Colour>, Option<Colour>, u8);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Colour {
+    Idx(u8),
+    Rgb(String),
+}
+
+/// The page builds CSS from an `rrggbb` string, so nothing else may pass.
+fn is_clean_colour(colour: &Option<Colour>) -> bool {
+    match colour {
+        Some(Colour::Rgb(hex)) => {
+            hex.len() == 6 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        _ => true,
+    }
+}
+
+/// Another dashboard's frame, checked against the schema [`frame`] writes and serialised again
+/// here, so none of the sender's bytes reach the page's event stream. `None` refuses it.
+pub(in crate::commands::ctx::dash) fn clean_foreign(raw: &str) -> Option<String> {
+    if raw.len() > MAX_SCREEN_FRAME {
+        return None;
+    }
+    let frame: Frame = serde_json::from_str(raw).ok()?;
+    let shaped = frame.lines.len() == usize::from(frame.rows)
+        && frame.cursor.row < frame.rows.max(1)
+        && frame.cursor.col <= frame.cols
+        && frame.lines.iter().all(|runs| {
+            runs.len() <= usize::from(frame.cols)
+                && runs.iter().all(|Run(text, fg, bg, flags)| {
+                    !text.chars().any(char::is_control)
+                        && is_clean_colour(fg)
+                        && is_clean_colour(bg)
+                        && *flags <= (BOLD | DIM | ITALIC | UNDERLINE | INVERSE)
+                })
+        });
+    if !shaped {
+        return None;
+    }
+    serde_json::to_string(&frame).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_run(text: &str, fg: Value, flags: u32) -> String {
+        json!({
+            "rows": 1,
+            "cols": 4,
+            "cursor": {"row": 0, "col": 0, "hidden": false},
+            "lines": [[[text, fg, null, flags]]],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_local_frame_survives_the_foreign_re_clean_unchanged() {
+        let mut parser = vt100::Parser::new(3, 20, 0);
+        parser.process(
+            "\x1b[1;31mred\x1b[0m \x1b[7minv\x1b[0m\r\n\x1b[38;2;1;2;3mrgb\x1b[0m \u{6f22}\u{5b57}"
+                .as_bytes(),
+        );
+        let local = frame(parser.screen());
+        let cleaned = clean_foreign(&local).expect("accepted");
+        let value = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+        assert_eq!(value(&cleaned), value(&local));
+    }
+
+    #[test]
+    fn a_foreign_frame_with_a_bad_shape_colour_flag_or_control_is_refused() {
+        assert!(clean_foreign(&one_run("ok", json!("0a0b0c"), 31)).is_some());
+        let good: Value = serde_json::from_str(&one_run("ok", Value::Null, 0)).expect("json");
+        let with = |pointer: &str, value: Value| {
+            let mut doc = good.clone();
+            *doc.pointer_mut(pointer).expect("field") = value;
+            doc.to_string()
+        };
+        let mut extra = good.clone();
+        extra["extra"] = json!(1);
+        let cases = [
+            extra.to_string(),
+            one_run("ok", json!("red;background:url(x)"), 0),
+            one_run("ok", json!("#fff"), 0),
+            one_run("ok", json!("ABCDEF"), 0),
+            one_run("ok", json!(256), 0),
+            one_run("ok", Value::Null, 99),
+            one_run("a\u{1b}[31m", Value::Null, 0),
+            one_run("a\u{85}", Value::Null, 0),
+            one_run("a\r", Value::Null, 0),
+            one_run(&"a".repeat(MAX_SCREEN_FRAME), Value::Null, 0),
+            with("/rows", json!(2)),
+            with("/cursor/row", json!(1)),
+            with("/cursor/col", json!(5)),
+            with("/cols", json!(0)),
+        ];
+        for case in cases {
+            assert!(clean_foreign(&case).is_none(), "{case:.200}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_frame_cannot_inject_an_sse_event() {
+        let good = one_run("ok", Value::Null, 0);
+        assert!(clean_foreign(&format!("{good}\n\nevent: stopped\ndata: {{}}")).is_none());
+        assert!(clean_foreign(&one_run("a\n\nevent: stopped", Value::Null, 0)).is_none());
+        // Raw newlines that are only JSON whitespace never survive the re-serialisation.
+        let spaced = good.replace(",", ",\r\n\n");
+        let cleaned = clean_foreign(&spaced).expect("accepted");
+        assert!(!cleaned.contains(['\n', '\r']), "{cleaned}");
+    }
 
     #[test]
     fn vt100_screen_serialises_colour_runs_and_cursor() {

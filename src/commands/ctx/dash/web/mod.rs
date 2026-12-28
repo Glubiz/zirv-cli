@@ -1,7 +1,8 @@
 //! The dashboard's local web UI: a loopback HTTP server hosted by the dashboard while it has a
 //! live pane, serving a view of every session on the machine, live screens for this dashboard's
-//! own panes, and control of its own sessions (and of other dashboards' once they grant it, see
-//! `forward`). See `README.md` ("Web UI") for the trust boundaries.
+//! own panes, and control of its own sessions. Other dashboards that grant it add control and a
+//! read-only live screen of their panes (see `forward`). See `README.md` ("Web UI") for the trust
+//! boundaries.
 //!
 //! Release builds use `panic = "abort"`, so nothing in here may panic: no `unwrap`, `expect` or
 //! slice indexing outside tests.
@@ -59,6 +60,19 @@ pub fn status_line(state: &StateDir) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_page_handles_every_screen_stream_event() {
+        let js = include_str!("assets/app.js");
+        for name in ["screen", "ended", "stopped", "unavailable"] {
+            let listener = format!("screenSource.addEventListener(\"{name}\"");
+            assert!(js.contains(&listener), "no listener for {name}");
+        }
+        assert!(
+            js.contains("screenSource.onerror"),
+            "a refused open is shown"
+        );
+    }
+
     #[test]
     fn assets_use_no_inner_html_or_inline_script() {
         let js = include_str!("assets/app.js");

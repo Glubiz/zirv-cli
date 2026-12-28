@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use super::super::super::api::transport::{Connection, Endpoint, Listener, server_uid};
 use super::super::super::state::StateDir;
-use super::super::commands::{CommandSender, Refusal, RefusalKind};
+use super::super::commands::{CommandSender, Refusal, RefusalKind, Reply};
 use super::super::web::auth::constant_time_eq;
-use super::super::web::bridge::{Bridge, Wait};
-use super::super::web::server::Slot;
+use super::super::web::bridge::{Bridge, PumpEnd, Pumped, Wait};
+use super::super::web::server::{Slot, valid_short};
 use super::super::web::view::ApprovalIn;
 use super::wire::{self, ClientMsg, OwnerMsg};
 use super::{Checks, trust};
@@ -29,6 +29,8 @@ use super::{Checks, trust};
 const ACCEPT_POLL: Duration = Duration::from_millis(25);
 const MAX_CONNECTIONS: usize = 16;
 const MAX_HANDSHAKES: usize = 4;
+/// Live screens at once, so watches never take the slots feeds and commands need.
+const MAX_WATCHES: usize = 4;
 const HELLO_WAIT: Duration = Duration::from_secs(2);
 const OP_WAIT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,6 +59,7 @@ struct Serve {
     stop: AtomicBool,
     connections: AtomicUsize,
     handshakes: AtomicUsize,
+    watches: AtomicUsize,
 }
 
 /// Counts one live connection thread, whatever way it ends.
@@ -105,6 +108,7 @@ impl ControlServer {
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             handshakes: AtomicUsize::new(0),
+            watches: AtomicUsize::new(0),
         });
         let accept = {
             let serve = Arc::clone(&serve);
@@ -197,6 +201,7 @@ fn handle(serve: &Serve, mut connection: Connection) {
     };
     match op {
         ClientMsg::Feed => feed(serve, &mut connection),
+        ClientMsg::Watch { short } => watch(serve, &mut connection, &short),
         op => run(serve, &mut connection, op),
     }
 }
@@ -288,6 +293,50 @@ fn run(serve: &Serve, connection: &mut Connection, op: ClientMsg) {
     let _ = connection.write_frame(&reply);
 }
 
+/// Streams one web-on pane's screen until it leaves, the server stops or a write fails.
+fn watch(serve: &Serve, connection: &mut Connection, short: &str) {
+    let refuse = |connection: &mut Connection, kind: RefusalKind, message: &str| {
+        let message = message.to_string();
+        let _ = connection.write_frame(&wire::reply(&Err(Refusal { kind, message })));
+    };
+    let Some(_slot) = Slot::take(&serve.watches, MAX_WATCHES) else {
+        return refuse(
+            connection,
+            RefusalKind::Unavailable,
+            "too many live screens",
+        );
+    };
+    if !valid_short(short) {
+        return refuse(connection, RefusalKind::BadRequest, "not a valid session");
+    }
+    if !serve.board.is_own(short) {
+        return refuse(
+            connection,
+            RefusalKind::NotFound,
+            "no such session on this dashboard",
+        );
+    }
+    let peer_pid = connection.peer().pid.unwrap_or_default();
+    serve.board.announce_watch(short, peer_pid);
+    let accepted = wire::reply(&Ok(Reply::Accepted("watching".to_string())));
+    if connection.write_frame(&accepted).is_err() {
+        return;
+    }
+    let end = serve.board.pump_screen(short, PING_EVERY, |pumped| {
+        let msg = match pumped {
+            Pumped::Frame(frame) if frame.len() <= wire::MAX_SCREEN_FRAME => OwnerMsg::Screen {
+                frame: frame.to_string(),
+            },
+            // An oversized frame is skipped; the ping still tells the host we are here.
+            Pumped::Frame(_) | Pumped::Ping => OwnerMsg::Ping,
+        };
+        connection.write_frame(&msg).is_ok()
+    });
+    if end == PumpEnd::Ended {
+        let _ = connection.write_frame(&OwnerMsg::Ended);
+    }
+}
+
 /// Pushes the held approvals: the current document at once, again on every change, and a ping
 /// while idle so a dead peer is noticed within a write.
 fn feed(serve: &Serve, connection: &mut Connection) {
@@ -326,7 +375,7 @@ mod tests {
     use std::time::Instant;
 
     use super::super::super::super::api::transport;
-    use super::super::super::commands::{self, CommandReceiver, Reply, WebCommand};
+    use super::super::super::commands::{self, CommandReceiver, WebCommand};
     use super::super::checks;
     use super::*;
 
@@ -466,6 +515,176 @@ mod tests {
         ClientMsg::Send {
             short: "abcd1234".to_string(),
             text: "hi".to_string(),
+        }
+    }
+
+    fn watch_op(short: &str) -> ClientMsg {
+        ClientMsg::Watch {
+            short: short.to_string(),
+        }
+    }
+
+    /// A granted connection that has asked to watch `short`, and the owner's answer.
+    fn watching(rig: &Rig, short: &str) -> (Connection, Option<OwnerMsg>) {
+        let mut connection = dial(rig);
+        assert_eq!(handshake(rig, &mut connection), Some(OwnerMsg::Granted));
+        connection.write_frame(&watch_op(short)).expect("watch");
+        let reply = frame(&mut connection);
+        (connection, reply)
+    }
+
+    fn status_of(reply: Option<OwnerMsg>) -> (String, Option<String>) {
+        match reply {
+            Some(OwnerMsg::Reply { status, kind, .. }) => (status, kind),
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
+
+    fn accepted() -> (String, Option<String>) {
+        ("accepted".to_string(), None)
+    }
+
+    fn refused(kind: &str) -> (String, Option<String>) {
+        ("refused".to_string(), Some(kind.to_string()))
+    }
+
+    fn own(rig: &Rig, short: &str) {
+        rig.board.set_own([short.to_string()].into_iter().collect());
+    }
+
+    /// The next message that is not a keep-alive.
+    fn after_pings(connection: &mut Connection) -> Option<OwnerMsg> {
+        loop {
+            match frame(connection) {
+                Some(OwnerMsg::Ping) => {}
+                other => return other,
+            }
+        }
+    }
+
+    fn wait_watched(rig: &Rig) {
+        let deadline = Instant::now() + WAIT;
+        while rig.board.watched(Instant::now()).is_empty() {
+            assert!(Instant::now() < deadline, "never watched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn screen(text: &str) -> Option<OwnerMsg> {
+        Some(OwnerMsg::Screen {
+            frame: text.to_string(),
+        })
+    }
+
+    #[test]
+    fn a_granted_watch_streams_frames_and_ends_when_the_pane_leaves() {
+        let rig = rig(4_100_030, Relay::new("204 No Content"), checks(true));
+        own(&rig, "abcd1234");
+        let (mut c, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), accepted());
+        wait_watched(&rig);
+        rig.board.publish_screen("abcd1234", "one".to_string());
+        assert_eq!(after_pings(&mut c), screen("one"));
+        assert_eq!(frame(&mut c), Some(OwnerMsg::Ping), "pings while idle");
+        rig.board.set_own(HashSet::new());
+        assert_eq!(after_pings(&mut c), Some(OwnerMsg::Ended));
+        assert_eq!(frame(&mut c), None, "then closed");
+    }
+
+    #[test]
+    fn a_remote_watch_raises_exactly_one_notice() {
+        let rig = rig(4_100_031, Relay::new("204 No Content"), checks(true));
+        own(&rig, "abcd1234");
+        let mut notices = Vec::new();
+        commands::note_remote_screens(&rig.board, &mut notices);
+        assert!(notices.is_empty(), "nothing before a watch");
+        let (mut c, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), accepted());
+        for text in ["one", "two", "three"] {
+            wait_watched(&rig);
+            rig.board.publish_screen("abcd1234", text.to_string());
+            assert_eq!(after_pings(&mut c), screen(text));
+            commands::note_remote_screens(&rig.board, &mut notices);
+        }
+        let texts: Vec<&str> = notices.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [format!(
+                "web: screen of abcd1234 opened by dashboard pid {}",
+                std::process::id()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_watch_for_a_pane_that_is_not_web_on_is_refused() {
+        let rig = rig(4_100_032, Relay::new("204 No Content"), checks(true));
+        for (short, kind) in [("abcd1234", "not_found"), ("../x", "bad_request")] {
+            let (mut c, reply) = watching(&rig, short);
+            assert_eq!(status_of(reply), refused(kind), "{short}");
+            assert_eq!(frame(&mut c), None, "closed");
+        }
+        assert!(rig.board.watched(Instant::now()).is_empty());
+        assert!(rig.board.take_opened().is_empty(), "nothing to announce");
+        assert_eq!(rig.rx.pending(), None);
+    }
+
+    #[test]
+    fn watches_are_capped_and_ops_still_get_through() {
+        let rig = rig(4_100_033, Relay::new("204 No Content"), checks(true));
+        own(&rig, "abcd1234");
+        let held: Vec<Connection> = (0..MAX_WATCHES)
+            .map(|_| {
+                let (connection, reply) = watching(&rig, "abcd1234");
+                assert_eq!(status_of(reply), accepted());
+                connection
+            })
+            .collect();
+        let (_over, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), refused("unavailable"));
+        let mut c = dial(&rig);
+        assert_eq!(handshake(&rig, &mut c), Some(OwnerMsg::Granted));
+        c.write_frame(&send_op()).expect("op");
+        let deadline = Instant::now() + WAIT;
+        while !rig.rx.answer_next(|_| Ok(Reply::Done("typed".to_string()))) {
+            assert!(Instant::now() < deadline, "the send never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn an_oversized_frame_is_skipped_not_sent() {
+        let rig = rig(4_100_034, Relay::new("204 No Content"), checks(true));
+        own(&rig, "abcd1234");
+        let (mut c, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), accepted());
+        wait_watched(&rig);
+        rig.board
+            .publish_screen("abcd1234", "x".repeat(wire::MAX_SCREEN_FRAME + 1));
+        assert_eq!(frame(&mut c), Some(OwnerMsg::Ping), "a ping stands in");
+        rig.board.publish_screen("abcd1234", "small".to_string());
+        assert_eq!(after_pings(&mut c), screen("small"));
+    }
+
+    #[test]
+    fn a_watcher_that_stops_reading_is_cut_off_and_frees_its_slot() {
+        let rig = rig(4_100_035, Relay::new("204 No Content"), checks(true));
+        own(&rig, "abcd1234");
+        let (_unread, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), accepted());
+        wait_watched(&rig);
+        let big = "x".repeat(200 * 1024);
+        let held = || rig.server.serve.watches.load(Ordering::SeqCst);
+        assert_eq!(held(), 1);
+        // A write that got partway reports success once, so the cut can take two timeouts.
+        let deadline = Instant::now() + WRITE_TIMEOUT * 2 + Duration::from_secs(2);
+        while held() != 0 {
+            assert!(Instant::now() < deadline, "the slot was never freed");
+            let started = Instant::now();
+            rig.board.publish_screen("abcd1234", big.clone());
+            assert!(started.elapsed() < Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -769,6 +988,9 @@ mod tests {
         assert_eq!(handshake(&rig, &mut c), Some(OwnerMsg::Granted));
         c.write_frame(&ClientMsg::Feed).expect("feed");
         assert!(matches!(frame(&mut c), Some(OwnerMsg::Approvals { .. })));
+        own(&rig, "abcd1234");
+        let (mut screen, reply) = watching(&rig, "abcd1234");
+        assert_eq!(status_of(reply), accepted());
         let path = Endpoint::for_control(&rig.state, rig.pid)
             .path()
             .to_path_buf();
@@ -776,6 +998,7 @@ mod tests {
         let Rig { server, .. } = rig;
         drop(server);
         assert!(!path.exists(), "the socket file is gone");
+        assert_eq!(after_pings(&mut screen), None, "the watch closes too");
         // The feed thread ended: its connection closes.
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {

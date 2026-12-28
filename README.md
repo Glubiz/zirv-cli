@@ -667,8 +667,9 @@ While a dashboard has a live pane, it also serves a local web page on
 on the machine** (this dashboard's seats and panes, plus other dashboards, `wrap`
 and headless sessions from the registry) with state, workflow progress, the
 current activity, the owner and the chat transcript (Claude and Codex, redacted,
-tool calls summarised). Panes of the hosting dashboard also get a live screen;
-foreign sessions never do (yet). The page can also **control** the hosting dashboard's
+tool calls summarised). Panes of the hosting dashboard also get a live screen, and so
+do panes of another dashboard that granted class A (read-only, below); other
+sessions never do. The page can also **control** the hosting dashboard's
 own sessions, and another dashboard's once that dashboard grants it (see Control and
 Other dashboards below); it never grants more than the keyboard does.
 
@@ -719,7 +720,7 @@ Other dashboards below); it never grants more than the keyboard does.
 - **Endpoints.** `GET /api/overview`, `GET /api/session/<short>`,
   `GET /api/session/<short>/chat?before=<offset>`, and the streams
   `GET /api/events` (overview on change) and `GET /api/session/<short>/screen`
-  (this dashboard's own panes only).
+  (this dashboard's own panes, and class-A panes of other dashboards).
 - **Control.** All `POST`, `Content-Type: application/json`, key in `Authorization:
   Bearer`, body at most 16 KiB, `Origin` required. `/api/session/<short>/send`
   `{text}`, `/interrupt`, `/stop`, `/approve` `{conn, decision, digest}`;
@@ -774,17 +775,24 @@ Other dashboards below); it never grants more than the keyboard does.
   `owner_pid`, the same executable path, clean ancestry), because agents can write the
   state dir and squat a socket
   name. The owner's dashboard shows a one-line notice for every remote send, interrupt or
-  approval it carries out. A remote Allow once is only as strong as the ancestry check
+  approval it carries out, and one when another dashboard starts watching a pane's
+  screen. A remote Allow once is only as strong as the ancestry check
   plus the web-port lock. A command from another dashboard is
   confined to this dashboard's own web-on panes: a foreign short or a `web = false` seat
   is a 404 and never reaches mail or stop. One op per connection (`send`, `interrupt`,
   `approve` with `allow_once` or `deny` and the digest; `feed` is the long-lived approvals
-  stream), lines capped at 16 KiB, at most 16 connections and 4 handshakes at a time; the
+  stream, `watch` one pane's live screen), lines from a peer capped at 16 KiB, at most
+  16 connections and 4 handshakes at a time; the
   host dials at most 4 at once. An owner that refuses or cannot be reached leaves its
   sessions on mail and stop (503 for a link that looked granted and failed, never a
   silent mail). Approvals from an owner are shown only for that owner's listed sessions
-  and only if their text survives a re-clean unchanged. Windows has no control socket
-  yet: mail and stop only. Residuals: a double-forked or reparented agent passes the
+  and only if their text survives a re-clean unchanged. A watched screen is read-only:
+  the host never forwards the owner's bytes, it parses each frame (at most 256 KiB),
+  checks shape, colours, flags and that no control character is in the text, and writes
+  it out again. An owner serves at most 4 watches, a host shows at most 4 screens of
+  other dashboards, and a stream ends within a few seconds of a revoked link, the pane
+  leaving or web being turned off. Windows has no control socket
+  yet: no screens of other dashboards, mail and stop only. Residuals: a double-forked or reparented agent passes the
   ancestry check; a forged `owner_pid` pointing at a reparented process running under
   zirv's executable path could receive typed text if it also wins the web port; and an agent can
   deny class A by forging a registry record but never gain class A over another
@@ -6048,8 +6056,8 @@ keep only your own.
 | `ZIRV_CTX_OBFUSCATE_PROMPT` | operator environment | selects flag or block for typed prompts that hooks cannot rewrite |
 | `ZIRV_CTX_OBFUSCATE_EMAIL_DOMAIN` | operator environment | selects whether an email placeholder retains its domain; a repository may only narrow to `mask` |
 | `prompt.intake_discipline` | operator home or environment; repository may narrow | a repository may only turn the first-prompt discipline note off, never back on for an operator who disabled it |
-| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only, plus send, interrupt, allow once and deny when their dashboard grants class A (below) |
-| Dashboard control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once and deny for the owner's own web-on panes only; never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
+| Web UI control (`POST /api/session/*`, `/api/seats*`, `/api/intake/*`) | operator, holding the in-memory access key, from a page whose `Origin` is the dashboard itself | the hosting dashboard's own sessions only: send, interrupt, stop, allow once or deny a request shown in full (digest-checked), open a seat or worker through the same spawn policy as the keyboard; "always allow" is keyboard-only (`^A Y`) and unrepresentable on the wire; sessions of other dashboards get mail and stop only, plus send, interrupt, allow once, deny and a read-only live screen (`watch`) when their dashboard grants class A (below) |
+| Dashboard control socket (`<state>/s/c<pid>.sock`) | the hosting dashboard of the same user, after the owner's nonce challenge, ancestry and exe checks | typed send, interrupt, allow once, deny and a read-only live screen for the owner's own web-on panes only; never stop, mail, new seats, raw keys or always-allow; the host refuses an owner socket whose peer pid is not its registry owner |
 | Web UI challenge (`POST /api/control/challenge`) | any local process without an `Origin` header; no key | stores a one-shot 32-hex nonce for 5 s (at most 32); never echoes it; any `Origin` is a 403 |
 | Approvals inbox "always allow" (`^A Y`) | operator, by key on a request the dashboard drew in full | applies only a `permission_suggestions` entry Claude itself sent for that call (an allow-rule addition); a repository, a hook payload field, mail, the CLI and MCP have no way to choose or trigger it, and a request carrying no suggestion refuses it |
 | `[jev]` token-savings gates | operator home or environment only | off by default; each site also needs the named nonempty TypeSafe credential, or a live relay to the supervisor that holds it (scrubbed `exec` and dashboard Worker sessions; the relay forwards only the binary's own compiled questions), before reading cached advice or writing Jev records; repository/model-authored material may only remove optional context or prevent a permitted launch, never grant or waive a required check |

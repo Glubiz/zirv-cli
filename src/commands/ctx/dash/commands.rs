@@ -26,6 +26,7 @@ use super::reap::insert_fixup;
 use super::seats::{DashSeat, SeatOp};
 use super::selection_clipboard::{Notice, push_notice};
 use super::spawn_policy::{SpawnRefusal, fulfill_spawn_request};
+use super::web::bridge::Bridge;
 use super::web::view::IntakeIn;
 use super::{spawnreq, ui};
 
@@ -277,6 +278,14 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
             push_notice(cx.notices, Instant::now(), note);
         }
         let _ = reply.send(outcome);
+    }
+}
+
+/// One notice for each live screen another dashboard has started watching since the last tick.
+pub(super) fn note_remote_screens(board: &Bridge, notices: &mut Vec<Notice>) {
+    for (short, pid) in board.take_opened() {
+        let note = format!("web: screen of {short} opened by dashboard pid {pid}");
+        push_notice(notices, Instant::now(), note);
     }
 }
 
@@ -1359,6 +1368,32 @@ mod tests {
         assert!(seats[0].nudge_queues.iter().all(|q| q.is_empty()));
         assert!(!capture.exists());
         let _ = seats[0].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn the_owner_screen_set_holds_only_web_on_panes() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut off = CtxConfig::default();
+        off.dash.web = false;
+        let mut seats = vec![
+            open_seat(&rig.state, &env, &rig.repo, &CtxConfig::default()),
+            open_seat_as(
+                &rig.state,
+                &env,
+                &rig.repo,
+                &off,
+                "ffffffff-2222-4333-8444-555555555555",
+            ),
+        ];
+        let on = seats[0].panes[0].short().to_string();
+        assert_eq!(
+            crate::commands::ctx::dash::web::glue::web_on_shorts(&seats),
+            [on].into_iter().collect()
+        );
+        for seat in &mut seats {
+            let _ = seat.panes[0].finish_shutdown();
+        }
     }
 
     #[test]

@@ -209,7 +209,8 @@ pub(super) fn build(input: &OverviewInput, enrich: &mut dyn FnMut(&str) -> Enric
                 // `a`: this dashboard may type into, interrupt and answer for it; `rs`: read-only
                 // plus mail and stop.
                 "control": if session.control { "a" } else { "rs" },
-                "screen": false,
+                // Only a class-A owner serves its screen.
+                "screen": session.control,
             })
         })
         .collect();
@@ -302,6 +303,11 @@ mod tests {
             serde_json::from_str(&build(&input, &mut |_| Enrichment::default())).expect("json");
         assert_eq!(doc["foreign"][0]["control"], "a");
         assert_eq!(doc["foreign"][1]["control"], "rs");
+        assert_eq!(doc["foreign"][0]["screen"], true);
+        assert_eq!(
+            doc["foreign"][1]["screen"], false,
+            "read-only rows have none"
+        );
     }
 
     #[test]

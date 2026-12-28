@@ -10,6 +10,10 @@ use super::super::web::view::ApprovalIn;
 /// Longest line the owner reads from a peer (parity with the web server's control body cap).
 pub(in crate::commands::ctx::dash) const MAX_CLIENT_LINE: u64 = 16 * 1024;
 
+/// Largest screen frame an owner sends and a host accepts; even escaped it stays well under
+/// the line cap of `read_frame`.
+pub(in crate::commands::ctx::dash) const MAX_SCREEN_FRAME: usize = 256 * 1024;
+
 /// Protocol version carried in `hello`.
 pub(in crate::commands::ctx::dash) const VERSION: u32 = 1;
 
@@ -30,6 +34,10 @@ pub(in crate::commands::ctx::dash) enum ClientMsg {
         nonce: String,
     },
     Feed,
+    /// Stream one pane's live screen, read-only.
+    Watch {
+        short: String,
+    },
     Send {
         short: String,
         text: String,
@@ -60,6 +68,12 @@ pub(in crate::commands::ctx::dash) enum OwnerMsg {
         items: Vec<ApprovalIn>,
     },
     Ping,
+    /// A watched pane's screen, as `web::screen::frame` produced it.
+    Screen {
+        frame: String,
+    },
+    /// The watched pane is no longer served.
+    Ended,
     Reply {
         /// `done`, `accepted`, `pending` or `refused`.
         status: String,
@@ -114,9 +128,10 @@ pub(in crate::commands::ctx::dash) fn command(op: ClientMsg) -> Result<WebComman
         ClientMsg::Send { .. } | ClientMsg::Interrupt { .. } | ClientMsg::Approve { .. } => {
             Err(bad("not a valid session"))
         }
-        ClientMsg::Hello { .. } | ClientMsg::Echo { .. } | ClientMsg::Feed => {
-            Err(bad("not a command"))
-        }
+        ClientMsg::Hello { .. }
+        | ClientMsg::Echo { .. }
+        | ClientMsg::Feed
+        | ClientMsg::Watch { .. } => Err(bad("not a command")),
     }
 }
 
@@ -225,6 +240,50 @@ mod tests {
 
     fn line(json: &str) -> Option<WebCommand> {
         command(parse_client(json)?).ok()
+    }
+
+    #[test]
+    fn a_watch_op_parses_but_is_never_a_command() {
+        let parsed = parse_client(r#"{"op":"watch","short":"abcd1234"}"#);
+        assert_eq!(
+            parsed,
+            Some(ClientMsg::Watch {
+                short: "abcd1234".to_string()
+            })
+        );
+        assert!(parse_client(r#"{"op":"watch","short":"abcd1234","x":1}"#).is_none());
+        assert!(line(r#"{"op":"watch","short":"abcd1234"}"#).is_none());
+        let short = || "abcd1234".to_string();
+        for command in [
+            WebCommand::Send {
+                short: short(),
+                text: "hi".to_string(),
+            },
+            WebCommand::Interrupt { short: short() },
+            WebCommand::Stop { short: short() },
+            WebCommand::Approve {
+                conn: 1,
+                short: short(),
+                allow: true,
+                digest: String::new(),
+            },
+        ] {
+            assert!(!matches!(op(&command), Some(ClientMsg::Watch { .. })));
+        }
+    }
+
+    #[test]
+    fn screen_and_ended_round_trip_and_are_not_replies() {
+        for msg in [
+            OwnerMsg::Screen {
+                frame: "{\"rows\":0}".to_string(),
+            },
+            OwnerMsg::Ended,
+        ] {
+            let text = serde_json::to_string(&msg).expect("json");
+            assert_eq!(serde_json::from_str::<OwnerMsg>(&text).expect("parse"), msg);
+            assert_eq!(outcome(msg), None);
+        }
     }
 
     #[test]

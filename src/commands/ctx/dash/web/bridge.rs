@@ -10,6 +10,25 @@ use super::view::OverviewInput;
 /// How long a screen counts as watched after its stream last asked for it.
 const WATCH_TTL: Duration = Duration::from_secs(5);
 
+/// Remote watch starts held for the loop to announce; a flood past this is dropped.
+const MAX_OPENED: usize = 8;
+
+/// What [`Bridge::pump_screen`] hands its writer.
+pub(in crate::commands::ctx::dash) enum Pumped<'a> {
+    Frame(&'a str),
+    Ping,
+}
+
+/// Why [`Bridge::pump_screen`] returned.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::commands::ctx::dash) enum PumpEnd {
+    /// The pane left the own set.
+    Ended,
+    Stopped,
+    /// The writer failed.
+    Closed,
+}
+
 pub(in crate::commands::ctx::dash) enum Wait<T> {
     New(u64, T),
     Timeout,
@@ -28,6 +47,8 @@ struct Inner {
     screens: HashMap<String, (u64, Arc<str>)>,
     /// Monotonic across every screen, so a frame published after a drop never reuses a version a stream has seen.
     screen_seq: u64,
+    /// `(short, peer pid)` of control-socket watches the loop has not announced yet.
+    opened: Vec<(String, u32)>,
 }
 
 #[derive(Default)]
@@ -140,8 +161,26 @@ impl Bridge {
         }
     }
 
+    /// The own set of a bridge that has no overview inputs (the control socket's).
+    pub(in crate::commands::ctx::dash) fn set_own(&self, own: HashSet<String>) {
+        self.lock().own = own;
+        self.changed.notify_all();
+    }
+
+    /// Records that the dashboard with `pid` started watching `short`.
+    pub(in crate::commands::ctx::dash) fn announce_watch(&self, short: &str, pid: u32) {
+        let mut inner = self.lock();
+        if inner.opened.len() < MAX_OPENED {
+            inner.opened.push((short.to_string(), pid));
+        }
+    }
+
+    pub(in crate::commands::ctx::dash) fn take_opened(&self) -> Vec<(String, u32)> {
+        std::mem::take(&mut self.lock().opened)
+    }
+
     /// Whether `short` is a pane of the hosting dashboard: only those have a live screen.
-    pub(super) fn is_own(&self, short: &str) -> bool {
+    pub(in crate::commands::ctx::dash) fn is_own(&self, short: &str) -> bool {
         self.lock().own.contains(short)
     }
 
@@ -150,7 +189,7 @@ impl Bridge {
         self.lock().watched.insert(short.to_string(), now);
     }
 
-    pub(super) fn watched(&self, now: Instant) -> Vec<String> {
+    pub(in crate::commands::ctx::dash) fn watched(&self, now: Instant) -> Vec<String> {
         let mut inner = self.lock();
         inner
             .watched
@@ -163,7 +202,11 @@ impl Bridge {
         inner.watched.keys().cloned().collect()
     }
 
-    pub(super) fn publish_screen(&self, short: &str, frame: String) {
+    pub(in crate::commands::ctx::dash) fn has_screen(&self, short: &str) -> bool {
+        self.lock().screens.contains_key(short)
+    }
+
+    pub(in crate::commands::ctx::dash) fn publish_screen(&self, short: &str, frame: String) {
         let mut inner = self.lock();
         inner.screen_seq += 1;
         let version = inner.screen_seq;
@@ -191,6 +234,42 @@ impl Bridge {
                 return Wait::Timeout;
             }
             inner = self.wait(inner, left);
+        }
+    }
+
+    /// Feeds `send` the newest frame of `short` for as long as it stays an own pane, renewing the
+    /// watch each round, with a `Ping` after `ping_every` of silence. A slow `send` skips frames;
+    /// the lock is never held while it runs.
+    pub(in crate::commands::ctx::dash) fn pump_screen(
+        &self,
+        short: &str,
+        ping_every: Duration,
+        mut send: impl FnMut(Pumped<'_>) -> bool,
+    ) -> PumpEnd {
+        let step = ping_every.min(Duration::from_secs(1));
+        let mut seen = 0;
+        let mut last_sent = Instant::now();
+        loop {
+            self.watch(short, Instant::now());
+            if !self.is_own(short) {
+                return PumpEnd::Ended;
+            }
+            let sent = match self.wait_screen(short, seen, step) {
+                Wait::New(version, frame) => {
+                    seen = version;
+                    last_sent = Instant::now();
+                    send(Pumped::Frame(&frame))
+                }
+                Wait::Timeout if last_sent.elapsed() >= ping_every => {
+                    last_sent = Instant::now();
+                    send(Pumped::Ping)
+                }
+                Wait::Timeout => true,
+                Wait::Stopped => return PumpEnd::Stopped,
+            };
+            if !sent {
+                return PumpEnd::Closed;
+            }
         }
     }
 }
@@ -239,6 +318,73 @@ mod tests {
                 .watched(t0 + WATCH_TTL + Duration::from_secs(1))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pump_hands_over_only_the_newest_frame_and_ends_when_the_pane_leaves() {
+        let bridge = Arc::new(Bridge::default());
+        bridge.set_own(["aaaa1111".to_string()].into_iter().collect());
+        bridge.watch("aaaa1111", Instant::now());
+        for frame in ["f1", "f2", "f3"] {
+            bridge.publish_screen("aaaa1111", frame.to_string());
+        }
+        let mut frames = Vec::new();
+        let mut leaver = None;
+        let end = bridge.pump_screen("aaaa1111", Duration::from_secs(5), |pumped| {
+            if let Pumped::Frame(frame) = pumped {
+                frames.push(frame.to_string());
+                let bridge = Arc::clone(&bridge);
+                leaver = Some(std::thread::spawn(move || bridge.set_own(HashSet::new())));
+            }
+            true
+        });
+        assert_eq!(end, PumpEnd::Ended);
+        assert_eq!(frames, ["f3"]);
+        leaver.expect("spawned").join().expect("join");
+    }
+
+    #[test]
+    fn pump_ends_on_stop_and_when_the_writer_fails() {
+        let bridge = Bridge::default();
+        bridge.set_own(["aaaa1111".to_string()].into_iter().collect());
+        let end = bridge.pump_screen("aaaa1111", Duration::from_millis(20), |pumped| {
+            !matches!(pumped, Pumped::Ping)
+        });
+        assert_eq!(end, PumpEnd::Closed);
+        bridge.stop();
+        let end = bridge.pump_screen("aaaa1111", Duration::from_millis(20), |_| false);
+        assert_eq!(end, PumpEnd::Stopped);
+    }
+
+    #[test]
+    fn publishing_never_waits_for_a_reader_and_keeps_one_frame_per_screen() {
+        let bridge = Arc::new(Bridge::default());
+        bridge.set_own(["aaaa1111".to_string()].into_iter().collect());
+        bridge.publish_screen("aaaa1111", "first".to_string());
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // A writer stuck in `send` for as long as the publishes take.
+        let reader = {
+            let bridge = Arc::clone(&bridge);
+            std::thread::spawn(move || {
+                bridge.pump_screen("aaaa1111", Duration::from_secs(5), |_| {
+                    let _ = entered_tx.send(());
+                    let _ = held.recv_timeout(Duration::from_secs(5));
+                    false
+                })
+            })
+        };
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reading");
+        let started = Instant::now();
+        for n in 0..10_000 {
+            bridge.publish_screen("aaaa1111", n.to_string());
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(bridge.lock().screens.len(), 1);
+        release.send(()).expect("release");
+        assert_eq!(reader.join().expect("join"), PumpEnd::Closed);
     }
 
     #[test]

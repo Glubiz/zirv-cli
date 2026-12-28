@@ -241,6 +241,10 @@ impl WebHost {
         self.bridge().map(|b| b.watched(now)).unwrap_or_default()
     }
 
+    pub(in crate::commands::ctx::dash) fn has_screen(&self, short: &str) -> bool {
+        self.bridge().is_some_and(|b| b.has_screen(short))
+    }
+
     pub(in crate::commands::ctx::dash) fn publish_screen(&self, short: &str, frame: String) {
         if let Some(bridge) = self.bridge() {
             bridge.publish_screen(short, frame);
