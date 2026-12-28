@@ -463,7 +463,7 @@ impl RemoteOwner {
         notices
     }
 
-    /// Why a typed or queued line must not be submitted or typed right now.
+    /// Whether a typed or queued line must be held right now.
     fn blocked(&self, supervision: &InjectionState) -> bool {
         held(self.held_since, supervision.last_submit)
             || self.tap.shared.codex_blocked().is_some()

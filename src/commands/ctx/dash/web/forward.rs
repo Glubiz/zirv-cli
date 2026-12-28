@@ -632,17 +632,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A browser's `GET /api/session/abcd1234/screen`, on its own thread, read to the end.
-    fn browser_screen(port: u16, query: &str) -> std::thread::JoinHandle<String> {
+    /// Sends a browser's `GET /api/session/abcd1234/screen`; the caller reads the stream.
+    fn request_screen(port: u16, query: &str, read_timeout: Duration) -> TcpStream {
         let raw = format!(
             "GET /api/session/abcd1234/screen{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
         );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(read_timeout))
+            .expect("timeout");
+        std::io::Write::write_all(&mut stream, raw.as_bytes()).expect("write");
+        stream
+    }
+
+    #[cfg(unix)]
+    /// [`request_screen`] on its own thread, read to the end.
+    fn browser_screen(port: u16, query: &str) -> std::thread::JoinHandle<String> {
+        let query = query.to_string();
         std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .expect("timeout");
-            std::io::Write::write_all(&mut stream, raw.as_bytes()).expect("write");
+            let mut stream = request_screen(port, &query, Duration::from_secs(10));
             // Bounded overall: a stream that wrongly stays open keeps pinging and never ends.
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut out = Vec::new();
@@ -769,15 +777,7 @@ mod tests {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
         let owner = granted_wrap(&fx);
         owner.tap().feed(b"hello");
-        let mut stream = TcpStream::connect(("127.0.0.1", fx.port)).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .expect("timeout");
-        let request = format!(
-            "GET /api/session/abcd1234/screen?k={KEY} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-            fx.port
-        );
-        std::io::Write::write_all(&mut stream, request.as_bytes()).expect("write");
+        let mut stream = request_screen(fx.port, &format!("?k={KEY}"), Duration::from_millis(100));
         let mut body = Vec::new();
         let mut buf = [0u8; 4096];
         wait_until("the screen on the page", || {
