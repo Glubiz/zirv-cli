@@ -13,6 +13,12 @@ pub(in crate::commands::ctx::dash) const MAX_CLIENT_LINE: u64 = 16 * 1024;
 /// Protocol version carried in `hello`.
 pub(in crate::commands::ctx::dash) const VERSION: u32 = 1;
 
+/// Refusal reasons that say nothing about trust: the host retries these soon.
+pub(in crate::commands::ctx::dash) const BUSY: &str = "busy";
+pub(in crate::commands::ctx::dash) const WRITE_FAILED: &str = "write failed";
+pub(in crate::commands::ctx::dash) const NO_CHALLENGE_POST: &str =
+    "the web port did not take the challenge";
+
 /// What the dialler sends: the handshake (`hello`, `echo`), then exactly one op.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -64,6 +70,9 @@ pub(in crate::commands::ctx::dash) enum OwnerMsg {
 
 /// Parses one client line; anything else (unknown op or field, bad JSON) is `None`.
 pub(in crate::commands::ctx::dash) fn parse_client(line: &str) -> Option<ClientMsg> {
+    if line.len() as u64 > MAX_CLIENT_LINE {
+        return None;
+    }
     serde_json::from_str(line.trim()).ok()
 }
 
@@ -333,9 +342,11 @@ mod tests {
             r#"{"op":null}"#,
             r#"{"op":"send"}"#,
             "\u{0}\u{1}",
+            r#"{"op":"reboot"}"#,
+            r#"{"op":"send","short":"abcd1234","text":"hi","extra":1}"#,
             &huge,
         ] {
-            let _ = parse_client(input).map(command);
+            assert_eq!(line(input), None, "{input:.60}");
         }
     }
 }

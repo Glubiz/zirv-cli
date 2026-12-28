@@ -26,6 +26,7 @@ use super::super::web::view::ApprovalIn;
 use super::wire::{self, ClientMsg, OwnerMsg};
 use super::{Checks, trust};
 
+const ACCEPT_POLL: Duration = Duration::from_millis(25);
 const MAX_CONNECTIONS: usize = 16;
 const MAX_HANDSHAKES: usize = 4;
 const HELLO_WAIT: Duration = Duration::from_secs(2);
@@ -69,7 +70,8 @@ impl Drop for Held {
 
 pub(in crate::commands::ctx::dash) struct ControlServer {
     serve: Arc<Serve>,
-    listener: Arc<Listener>,
+    /// Kept so the socket file is unlinked when the server drops, after the accept thread ended.
+    _listener: Arc<Listener>,
     accept: Option<JoinHandle<()>>,
 }
 
@@ -87,10 +89,12 @@ impl ControlServer {
         if !cfg!(unix) {
             return Err("control sockets are not available on this platform yet".to_string());
         }
-        let listener = Arc::new(
-            Listener::bind(&Endpoint::for_control(state, pid))
-                .map_err(|error| error.to_string())?,
-        );
+        let listener = Listener::bind(&Endpoint::for_control(state, pid))
+            .map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let listener = Arc::new(listener);
         let serve = Arc::new(Serve {
             port,
             sender,
@@ -112,7 +116,7 @@ impl ControlServer {
         };
         Ok(Self {
             serve,
-            listener,
+            _listener: listener,
             accept: Some(accept),
         })
     }
@@ -129,22 +133,25 @@ impl Drop for ControlServer {
     fn drop(&mut self) {
         self.serve.stop.store(true, Ordering::SeqCst);
         self.serve.board.stop();
-        self.listener.wake();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
     }
 }
 
+/// Polls rather than blocks, so stopping needs neither a wake-up connection to a path that may
+/// have been unlinked or squatted, nor an unbounded join.
 fn accept_loop(listener: &Listener, serve: &Arc<Serve>) {
     loop {
-        let accepted = listener.accept();
         if serve.stop.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(connection) = accepted else {
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
+        let connection = match listener.try_accept() {
+            Ok(Some(connection)) => connection,
+            Ok(None) | Err(_) => {
+                std::thread::sleep(ACCEPT_POLL);
+                continue;
+            }
         };
         if serve.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             serve.connections.fetch_sub(1, Ordering::SeqCst);
@@ -154,9 +161,8 @@ fn accept_loop(listener: &Listener, serve: &Arc<Serve>) {
         let spawned = std::thread::Builder::new()
             .name("zirv-control-conn".to_string())
             .spawn(move || handle(&held.0, connection));
-        if spawned.is_err() {
-            serve.connections.fetch_sub(1, Ordering::SeqCst);
-        }
+        // A failed spawn drops the closure and its `Held`, which gives the slot back.
+        drop(spawned);
     }
 }
 
@@ -177,7 +183,7 @@ fn handle(serve: &Serve, mut connection: Connection) {
     };
     let granted = match Slot::take(&serve.handshakes, MAX_HANDSHAKES) {
         Some(_slot) => grant(serve, &mut connection),
-        None => Err("busy"),
+        None => Err(wire::BUSY),
     };
     if let Err(reason) = granted {
         let _ = connection.write_frame(&OwnerMsg::Refused {
@@ -209,9 +215,9 @@ fn grant(serve: &Serve, connection: &mut Connection) -> Result<(), &'static str>
     connection.set_read_deadline(Some(ECHO_BUDGET));
     connection
         .write_frame(&OwnerMsg::Challenge { id: id.clone() })
-        .map_err(|_| "write failed")?;
+        .map_err(|_| wire::WRITE_FAILED)?;
     if !post_challenge(serve.port, &id, &nonce) {
-        return Err("the web port did not take the challenge");
+        return Err(wire::NO_CHALLENGE_POST);
     }
     let echo_ok = matches!(
         read_msg(connection),
@@ -228,12 +234,12 @@ fn grant(serve: &Serve, connection: &mut Connection) -> Result<(), &'static str>
         peer_pid: Some(pid),
         echo_ok,
         ancestry_clean: (serve.checks.ancestry)(pid, &agents),
-        peer_is_zirv: (serve.checks.is_zirv)(pid) == Some(true),
+        peer_same_exe: (serve.checks.same_exe)(pid) == Some(true),
         same_start: (serve.checks.start)(pid) == Some(start0),
     })?;
     connection
         .write_frame(&OwnerMsg::Granted)
-        .map_err(|_| "write failed")
+        .map_err(|_| wire::WRITE_FAILED)
 }
 
 fn random_hex() -> Option<String> {
@@ -265,18 +271,20 @@ fn post_challenge(port: u16, id: &str, nonce: &str) -> bool {
 
 /// One send, interrupt or approve: queued for the loop as a remote command, then one reply.
 fn run(serve: &Serve, connection: &mut Connection, op: ClientMsg) {
-    let reply = match wire::command(op).and_then(|command| serve.sender.submit_remote(command)) {
-        Err(refusal) => wire::reply(&Err(refusal)),
-        Ok(outcome) => match outcome.recv_timeout(REPLY_WAIT) {
-            Ok(outcome) => wire::reply(&outcome),
-            // The command stays queued and may still run.
-            Err(RecvTimeoutError::Timeout) => wire::pending(),
-            Err(RecvTimeoutError::Disconnected) => wire::reply(&Err(Refusal {
-                kind: RefusalKind::Unavailable,
-                message: "the dashboard stopped before answering".to_string(),
-            })),
-        },
-    };
+    let peer_pid = connection.peer().pid.unwrap_or_default();
+    let reply =
+        match wire::command(op).and_then(|command| serve.sender.submit_remote(command, peer_pid)) {
+            Err(refusal) => wire::reply(&Err(refusal)),
+            Ok(outcome) => match outcome.recv_timeout(REPLY_WAIT) {
+                Ok(outcome) => wire::reply(&outcome),
+                // The command stays queued and may still run.
+                Err(RecvTimeoutError::Timeout) => wire::pending(),
+                Err(RecvTimeoutError::Disconnected) => wire::reply(&Err(Refusal {
+                    kind: RefusalKind::Unavailable,
+                    message: "the dashboard stopped before answering".to_string(),
+                })),
+            },
+        };
     let _ = connection.write_frame(&reply);
 }
 
@@ -647,7 +655,7 @@ mod tests {
         // Wiring only: the injected check decides, fed the registry's agent pids.
         let injected = Checks {
             ancestry: Arc::new(|pid, refused| !refused.contains(&pid)),
-            is_zirv: Arc::new(|_| Some(true)),
+            same_exe: Arc::new(|_| Some(true)),
             start: Arc::new(|_| Some(1)),
         };
         let rig = rig(4_100_007, Relay::new("204 No Content"), injected);
@@ -669,7 +677,7 @@ mod tests {
             Some(OwnerMsg::Refused { .. })
         ));
         let not_zirv = Checks {
-            is_zirv: Arc::new(|_| Some(false)),
+            same_exe: Arc::new(|_| Some(false)),
             ..checks(true)
         };
         let other = self::rig(4_100_009, Relay::new("204 No Content"), not_zirv);
@@ -724,6 +732,34 @@ mod tests {
             }
         }
         assert!(pinged, "pings while idle");
+    }
+
+    #[test]
+    fn removing_the_socket_file_never_hangs_shutdown() {
+        for squat in [false, true] {
+            let rig = rig(
+                4_100_020 + u32::from(squat),
+                Relay::new("204 No Content"),
+                checks(true),
+            );
+            let path = Endpoint::for_control(&rig.state, rig.pid)
+                .path()
+                .to_path_buf();
+            std::fs::remove_file(&path).expect("unlink the socket");
+            // Another same-user process may even take the name.
+            let _squatter =
+                squat.then(|| std::os::unix::net::UnixListener::bind(&path).expect("squat"));
+            let Rig { server, .. } = rig;
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(server);
+                let _ = done.send(());
+            });
+            assert!(
+                finished.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "shutdown must return promptly (squatted: {squat})"
+            );
+        }
     }
 
     #[test]

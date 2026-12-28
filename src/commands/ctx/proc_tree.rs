@@ -134,6 +134,38 @@ pub fn pid_is_zirv(pid: u32) -> Option<bool> {
     exe_path(pid).map(|path| exe_is_zirv(&path, &own))
 }
 
+/// Whether the live process `pid` runs the very executable this process runs (canonical path),
+/// for the control socket where a binary merely NAMED zirv is not enough. `None` when either
+/// image cannot be read; a Linux image whose file was replaced or deleted never matches.
+pub fn pid_is_this_exe(pid: u32) -> Option<bool> {
+    let own = exe_path_raw(std::process::id())?;
+    let theirs = exe_path_raw(pid)?;
+    Some(same_exe(&own, &theirs))
+}
+
+/// Equal canonical paths, and neither a Linux `(deleted)` link: an unreadable path is not equal.
+fn same_exe(a: &str, b: &str) -> bool {
+    if a.ends_with(" (deleted)") || b.ends_with(" (deleted)") {
+        return false;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// `exe_path`, but a Linux link keeps its ` (deleted)` suffix so the caller can refuse it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn exe_path_raw(pid: u32) -> Option<String> {
+    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(link.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn exe_path_raw(pid: u32) -> Option<String> {
+    exe_path(pid)
+}
+
 fn name_of(path: &str) -> String {
     let base = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let lower = base.to_ascii_lowercase();
@@ -411,6 +443,36 @@ mod tests {
         assert!(passes(&t, 30));
         let cycle = rows(&[(1, 2, 5, false), (2, 1, 5, false)]);
         assert!(passes(&cycle, 1), "terminates");
+    }
+
+    #[test]
+    fn a_renamed_binary_named_zirv_is_refused() {
+        let dir = std::env::temp_dir().join(format!("zirv-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let real = dir.join("real");
+        let copy = dir.join("zirv");
+        std::fs::write(&real, b"binary").expect("write");
+        std::fs::write(&copy, b"binary").expect("write");
+        let (real_s, copy_s) = (real.display().to_string(), copy.display().to_string());
+        // The name rule would accept the copy; the exact check does not.
+        assert!(exe_is_zirv(&copy_s, &real_s));
+        assert!(!same_exe(&real_s, &copy_s));
+        assert!(same_exe(&real_s, &real_s));
+        // A symlink to the same file is the same executable.
+        let link = dir.join("link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            assert!(same_exe(&real_s, &link.display().to_string()));
+        }
+        let _ = &link;
+        // Unreadable, or a replaced Linux image, fails closed.
+        assert!(!same_exe(
+            &real_s,
+            &dir.join("missing").display().to_string()
+        ));
+        assert!(!same_exe(&format!("{real_s} (deleted)"), &real_s));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use super::super::approvals::{Decision, Hub, Resolved};
+use super::super::approvals::{self, Decision, Hub, Resolved};
 use super::super::chat::intake::{IntakeAnswer, IntakeQuestion, PlanChoice, model_display_name};
 use super::super::config::EnvLookup;
 use super::super::sessions::{self, KillArgs, NudgeArgs};
@@ -24,7 +24,7 @@ use super::pane::InterruptError;
 use super::pane_rollover::{ErrorLog, push_error};
 use super::reap::insert_fixup;
 use super::seats::{DashSeat, SeatOp};
-use super::selection_clipboard::Notice;
+use super::selection_clipboard::{Notice, push_notice};
 use super::spawn_policy::{SpawnRefusal, fulfill_spawn_request};
 use super::web::view::IntakeIn;
 use super::{spawnreq, ui};
@@ -143,9 +143,9 @@ pub(super) type Outcome = Result<Reply, Refusal>;
 pub(super) struct Envelope {
     command: WebCommand,
     reply: mpsc::Sender<Outcome>,
-    /// Came over the control socket from another dashboard: confined to this dashboard's own
-    /// web-on panes (see `drain`).
-    remote: bool,
+    /// Came over the control socket from the dashboard with this pid: confined to this
+    /// dashboard's own web-on panes (see `drain`), and announced to the operator.
+    remote: Option<u32>,
 }
 
 /// The web server's end: cheap to clone, one per connection if it likes.
@@ -155,21 +155,22 @@ pub(super) struct CommandSender(mpsc::SyncSender<Envelope>);
 impl CommandSender {
     /// Queue a command; the receiver yields its outcome once the dashboard has run it.
     pub(super) fn submit(&self, command: WebCommand) -> Result<mpsc::Receiver<Outcome>, Refusal> {
-        self.enqueue(command, false)
+        self.enqueue(command, None)
     }
 
     /// [`Self::submit`] for a command from another dashboard's control socket.
     pub(super) fn submit_remote(
         &self,
         command: WebCommand,
+        peer_pid: u32,
     ) -> Result<mpsc::Receiver<Outcome>, Refusal> {
-        self.enqueue(command, true)
+        self.enqueue(command, Some(peer_pid))
     }
 
     fn enqueue(
         &self,
         command: WebCommand,
-        remote: bool,
+        remote: Option<u32>,
     ) -> Result<mpsc::Receiver<Outcome>, Refusal> {
         let (reply, outcome) = mpsc::channel();
         self.0
@@ -247,7 +248,8 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
         else {
             return;
         };
-        if remote && !remote_may_touch(&command, cx) {
+        let note = remote.map(|pid| remote_note(&command, pid, cx));
+        if remote.is_some() && !remote_may_touch(&command, cx) {
             let _ = reply.send(Err(Refusal::new(
                 RefusalKind::NotFound,
                 "no such session on this dashboard",
@@ -263,7 +265,37 @@ pub(super) fn drain(rx: &CommandReceiver, cx: &mut Control<'_, '_>) {
             continue;
         }
         // A browser that stopped waiting is no reason to skip the command.
-        let _ = reply.send(apply(command, cx));
+        let outcome = apply(command, cx);
+        // Every remote command that was carried out is shown to the operator.
+        if let (Some(note), Ok(_)) = (note, &outcome) {
+            push_notice(cx.notices, Instant::now(), note);
+        }
+        let _ = reply.send(outcome);
+    }
+}
+
+/// The one-line notice for a command another dashboard (`pid`) is about to run here.
+fn remote_note(command: &WebCommand, pid: u32, cx: &Control<'_, '_>) -> String {
+    match command {
+        WebCommand::Send { short, .. } => format!("web: sent to {short} from dashboard pid {pid}"),
+        WebCommand::Interrupt { short } => {
+            format!("web: interrupted {short} from dashboard pid {pid}")
+        }
+        WebCommand::Approve {
+            conn, short, allow, ..
+        } => {
+            let tool = cx
+                .hub
+                .as_ref()
+                .and_then(|hub| hub.items().iter().find(|item| item.conn == *conn))
+                .map_or_else(
+                    || "a request".to_string(),
+                    |item| approvals::clean(&item.request.tool, 40),
+                );
+            let verb = if *allow { "allowed" } else { "denied" };
+            format!("web: {verb} {tool} on {short} from dashboard pid {pid}")
+        }
+        _ => format!("web: a command from dashboard pid {pid}"),
     }
 }
 
@@ -310,7 +342,7 @@ pub(super) fn drain_without_seats(
 
 /// Control characters never reach a pane: line breaks and tabs become spaces (a typed newline would
 /// submit early), every other control character is dropped.
-fn sanitise_message(text: &str) -> Result<String, Refusal> {
+pub(super) fn sanitise_message(text: &str) -> Result<String, Refusal> {
     let clean: String = text
         .chars()
         .filter_map(|c| match c {
@@ -1137,16 +1169,44 @@ mod tests {
         pending: &mut Option<SeatOp>,
         intake: &mut IntakeRig,
     ) -> mpsc::Receiver<Outcome> {
-        let env = |k: &str| rig.env.get(k).cloned();
         let (tx, rx) = channel();
-        let outcome = if remote {
-            tx.submit_remote(command)
-        } else {
-            tx.submit(command)
+        let peer = remote.then_some(REMOTE_PID);
+        start_on(
+            &tx,
+            &rx,
+            peer,
+            command,
+            rig,
+            seats,
+            pending,
+            intake,
+            &mut Vec::new(),
+        )
+    }
+
+    const REMOTE_PID: u32 = 4242;
+
+    /// Submits on `tx` (as a remote command from that pid, if any) and drains `rx` once; the
+    /// notices the drain raised land in `notices`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_on(
+        tx: &CommandSender,
+        rx: &CommandReceiver,
+        remote: Option<u32>,
+        command: WebCommand,
+        rig: &Rig,
+        seats: &mut [DashSeat<'_>],
+        pending: &mut Option<SeatOp>,
+        intake: &mut IntakeRig,
+        notices: &mut Vec<Notice>,
+    ) -> mpsc::Receiver<Outcome> {
+        let env = |k: &str| rig.env.get(k).cloned();
+        let outcome = match remote {
+            Some(pid) => tx.submit_remote(command, pid),
+            None => tx.submit(command),
         }
         .expect("queue");
         let mut errors = ErrorLog::default();
-        let mut notices = Vec::new();
         let mut cx = Control {
             seats,
             hub: None,
@@ -1159,9 +1219,9 @@ mod tests {
             intake_reply: &mut intake.reply,
             overlay: &mut intake.overlay,
             errors: &mut errors,
-            notices: &mut notices,
+            notices,
         };
-        drain(&rx, &mut cx);
+        drain(rx, &mut cx);
         outcome
     }
 
@@ -1356,6 +1416,69 @@ mod tests {
         assert_eq!(seats[0].nudge_queues.iter().flatten().count(), 1);
         let _ = seats[0].panes[0].finish_shutdown();
         let _ = seats[1].panes[0].finish_shutdown();
+    }
+
+    #[test]
+    fn a_remote_command_that_runs_raises_exactly_one_notice() {
+        let rig = rig();
+        let env = |k: &str| rig.env.get(k).cloned();
+        let mut seats = vec![open_seat(
+            &rig.state,
+            &env,
+            &rig.repo,
+            &CtxConfig::default(),
+        )];
+        let short = seats[0].panes[0].short().to_string();
+        let (tx, rx) = channel();
+        let mut pending = None;
+        let mut notices = Vec::new();
+        let mut go = |peer, command, notices: &mut Vec<Notice>| {
+            start_on(
+                &tx,
+                &rx,
+                peer,
+                command,
+                &rig,
+                &mut seats,
+                &mut pending,
+                &mut IntakeRig::none(),
+                notices,
+            )
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("answered")
+        };
+        let send = WebCommand::Send {
+            short: short.clone(),
+            text: "hello".to_string(),
+        };
+        assert!(go(Some(REMOTE_PID), send.clone(), &mut notices).is_ok());
+        let ours: Vec<&str> = notices
+            .iter()
+            .map(|n| n.text.as_str())
+            .filter(|t| t.starts_with("web: sent to"))
+            .collect();
+        assert_eq!(
+            ours,
+            [format!(
+                "web: sent to {short} from dashboard pid {REMOTE_PID}"
+            )]
+        );
+        // A refused remote command and a local one raise none of their own.
+        let before = notices.len();
+        let foreign = WebCommand::Send {
+            short: "zzzz9999".to_string(),
+            text: "x".to_string(),
+        };
+        assert!(go(Some(REMOTE_PID), foreign, &mut notices).is_err());
+        assert_eq!(notices.len(), before);
+        assert!(go(None, send, &mut notices).is_ok());
+        assert!(
+            !notices
+                .iter()
+                .skip(before)
+                .any(|n| n.text.starts_with("web:"))
+        );
+        let _ = seats[0].panes[0].finish_shutdown();
     }
 
     #[test]
@@ -1754,7 +1877,7 @@ mod tests {
             },
         ]
         .into_iter()
-        .map(|command| tx.submit_remote(command).expect("queued"))
+        .map(|command| tx.submit_remote(command, REMOTE_PID).expect("queued"))
         .collect();
         drain_without_seats(
             &rx,

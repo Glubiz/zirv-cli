@@ -346,31 +346,11 @@ fn run_dashboard_inner(
     let mut facts_cache = FactsCache::new(Instant::now());
     // The local web UI: hosted while a pane lives, dropped (port released) with the dashboard.
     // This dashboard's own control socket (class A for the hosting dashboard), with its own board
-    // for the approvals feed. Never served by a tainted dashboard, and never fatal.
+    // for the approvals feed. Started below once a seat has web on; never fatal.
     let control_board = Arc::new(web::bridge::Bridge::default());
-    let control_server =
-        if launch_cfg.dash.web && cfg!(unix) && super::proc_tree::passes_self_check() {
-            let port = match launch_cfg.dash.web_port {
-                0 => web::host::DEFAULT_PORT,
-                port => port,
-            };
-            match control_sock::serve::ControlServer::start(
-                state,
-                std::process::id(),
-                port,
-                control_tx.clone(),
-                Arc::clone(&control_board),
-                control_sock::Checks::live(),
-            ) {
-                Ok(server) => Some(server),
-                Err(e) => {
-                    push_error(&mut errors, format!("control socket: {e}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+    let mut control_server = None;
+    let mut control_tried = !cfg!(unix);
+    let control_commands = control_tx.clone();
     let mut last_control_publish = Instant::now()
         .checked_sub(WEB_PUBLISH_EVERY)
         .unwrap_or_else(Instant::now);
@@ -1056,8 +1036,33 @@ fn run_dashboard_inner(
                 .collect();
             facts_refresher.publish_group_ids(group_ids.into_iter().map(str::to_string).collect());
         }
+        // At most one attempt, the first time any open seat has web on. A tainted dashboard never serves.
+        let mut control_started = false;
+        if !control_tried && seats.iter().any(|seat| seat.cfg.dash.web) {
+            control_tried = true;
+            if super::proc_tree::passes_self_check() {
+                let port = match launch_cfg.dash.web_port {
+                    0 => web::host::DEFAULT_PORT,
+                    port => port,
+                };
+                match control_sock::serve::ControlServer::start(
+                    state,
+                    std::process::id(),
+                    port,
+                    control_commands.clone(),
+                    Arc::clone(&control_board),
+                    control_sock::Checks::live(),
+                ) {
+                    Ok(server) => {
+                        control_server = Some(server);
+                        control_started = true;
+                    }
+                    Err(e) => push_error(&mut errors, format!("control socket: {e}")),
+                }
+            }
+        }
         if let Some(server) = &control_server {
-            if facts_refreshed {
+            if facts_refreshed || control_started {
                 // Registry pids that are a supervised child may only make a peer's ancestry fail.
                 server.set_agent_pids(
                     facts_cache

@@ -559,12 +559,16 @@
   function buildControls(row) {
     // "own" here means this page may type into it: this dashboard's pane, or another dashboard's
     // that granted this host class-A control (control === "a"); stop and mail work either way.
-    var s = row.s, short = s.short, own = row.own || s.control === "a";
+    // The grant comes and goes, so applyOwn() re-reads it on every overview.
+    var s = row.s, short = s.short, own = null;
     var base = "/api/session/" + encodeURIComponent(short);
     var wrap = h("section", { class: "controls", "aria-label": "Control this session" });
     var approvals = h("div", { class: "approvals" });
     var shown = "";
     function update() {
+      var current = findSession(short);
+      var now = !!current && (current.own || current.s.control === "a");
+      if (now !== own) { own = now; applyOwn(); }
       var mine = ((overview && overview.approvals) || []).filter(function (a) { return a.short === short; });
       var sig = mine.map(function (a) { return [a.conn, a.digest, a.released, a.complete].join(":"); }).join("|") + (own ? "o" : "f");
       if (sig === shown) { return; }
@@ -574,11 +578,12 @@
     }
     var msg = h("textarea", { id: "msg", rows: "3", "aria-describedby": "msg-help msg-count" });
     var count = h("span", { id: "msg-count", class: "muted", text: "0 / " + MAX_MESSAGE + " bytes" });
-    var help = h("span", { id: "msg-help", class: "muted", text: own ? "Enter sends, Shift+Enter adds a line (line breaks go as spaces)." : "Enter sends. This session is not in this dashboard, so the message is left as mail for it and never typed in." });
-    var sendBtn = h("button", { class: "btn pri", type: "submit", text: own ? "Send" : "Send as mail" });
+    var help = h("span", { id: "msg-help", class: "muted" });
+    var sendBtn = h("button", { class: "btn pri", type: "submit" });
+    var label = h("label", { for: "msg" });
     var msgStatus = h("p", { class: "status", role: "status", "aria-live": "polite" });
     var form = h("form", { class: "compose" },
-      h("label", { for: "msg", text: own ? "Message to this session" : "Mail to this session" }), msg,
+      label, msg,
       h("div", { class: "ctl-row" }, sendBtn, count), help, msgStatus);
     function size() {
       var n = byteLength(msg.value);
@@ -605,11 +610,15 @@
     var stop = h("button", { class: "btn danger", type: "button", text: "Stop" });
     var confirmRow = h("div", { class: "ctl-row", hidden: true });
     var reason = h("p", { class: "ro" });
-    if (!own) {
-      interrupt.disabled = true;
-      reason.textContent = "Read-only except stop and mail: this session belongs to another process (pid " + (s.owner_pid || s.pid || "?") + ").";
+    function applyOwn() {
+      help.textContent = own ? "Enter sends, Shift+Enter adds a line (line breaks go as spaces)." : "Enter sends. This session is not in this dashboard, so the message is left as mail for it and never typed in.";
+      sendBtn.textContent = own ? "Send" : "Send as mail";
+      label.textContent = own ? "Message to this session" : "Mail to this session";
+      interrupt.disabled = !own;
+      reason.textContent = own ? "" : "Read-only except stop and mail: this session belongs to another process (pid " + (s.owner_pid || s.pid || "?") + ").";
     }
-    interrupt.addEventListener("click", function () { act(base + "/interrupt", {}, actStatus, [interrupt, stop], "Interrupted"); });
+    // act() re-enables every button it was given, so Interrupt is put back afterwards.
+    interrupt.addEventListener("click", function () { act(base + "/interrupt", {}, actStatus, [interrupt, stop], "Interrupted").then(applyOwn); });
     var yes = h("button", { class: "btn danger", type: "button", text: "Stop this session" });
     var no = h("button", { class: "btn", type: "button", text: "Keep it running" });
     confirmRow.appendChild(h("span", { text: "Stop this session? Its work in progress is lost." }));
@@ -619,7 +628,7 @@
     no.addEventListener("click", function () { confirmRow.hidden = true; stop.setAttribute("aria-expanded", "false"); stop.focus(); });
     yes.addEventListener("click", function () {
       confirmRow.hidden = true;
-      act(base + "/stop", {}, actStatus, [interrupt, stop, yes], "Stop requested");
+      act(base + "/stop", {}, actStatus, [interrupt, stop, yes], "Stop requested").then(applyOwn);
     });
     stop.setAttribute("aria-expanded", "false");
     wrap.appendChild(approvals);

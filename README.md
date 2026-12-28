@@ -750,8 +750,8 @@ Other dashboards below); it never grants more than the keyboard does.
   zirv session"; that check is a stale or recycled-pid guard, not authentication (an agent
   can forge a record carrying a real start time): the key and the operator's click remain
   the boundary.
-- **Other dashboards (class A).** Each dashboard with `dash.web` on (unix, passing its own
-  self-check) serves `<state>/s/c<pid>.sock` (0600, in the 0700 state dir) and grants the
+- **Other dashboards (class A).** Each dashboard with `dash.web` on for any open seat (unix,
+  passing its own self-check) serves `<state>/s/c<pid>.sock` (0600, in the 0700 state dir) and grants the
   hosting dashboard typed send, interrupt, allow once and deny for its own web-on panes,
   and shows its held approvals in the page. Stop and mail are unchanged and never go over
   this socket. The owner grants only if all of these hold: the peer has the same uid; the
@@ -760,11 +760,17 @@ Other dashboards below); it never grants more than the keyboard does.
   `POST /api/control/challenge`, which answers 204, never echoes, and refuses any request
   carrying an `Origin` so no page can reach it; the peer must echo the nonce within 2
   s); the peer's process ancestry has no agent edge and no pid the registry lists as a
-  supervised child (a registry record can only refuse here, never grant); the peer is a
-  zirv executable (by name); and its pid and start stamp are the same before and after.
-  The host verifies the OWNER the same way before it writes a byte (the socket's peer pid
-  is the registry's `owner_pid`, a zirv executable, clean ancestry), because agents can
-  write the state dir and squat a socket name. A command from another dashboard is
+  supervised child (a registry record can only refuse here, never grant); the peer runs
+  the very same zirv binary (canonical executable path, not just a file named `zirv`; an
+  unreadable or replaced image refuses), so a dev build next to the installed one never
+  matches and falls back to mail and stop, as does an old dashboard after an in-place
+  upgrade on Linux (its exe shows as deleted) or when the install path changes (on macOS a
+  binary replaced at the same path still matches); and its pid and start stamp are the same
+  before and after. The host verifies the OWNER the same way before it writes a byte (the socket's peer pid is the registry's `owner_pid`, the
+  same binary, clean ancestry), because agents can write the state dir and squat a socket
+  name. The owner's dashboard shows a one-line notice for every remote send, interrupt or
+  approval it carries out. A remote Allow once is only as strong as the ancestry check
+  plus the web-port lock. A command from another dashboard is
   confined to this dashboard's own web-on panes: a foreign short or a `web = false` seat
   is a 404 and never reaches mail or stop. One op per connection (`send`, `interrupt`,
   `approve` with `allow_once` or `deny` and the digest; `feed` is the long-lived approvals
@@ -774,8 +780,10 @@ Other dashboards below); it never grants more than the keyboard does.
   silent mail). Approvals from an owner are shown only for that owner's listed sessions
   and only if their text survives a re-clean unchanged. Windows has no control socket
   yet: mail and stop only. Residuals: a double-forked or reparented agent passes the
-  ancestry check, the exe check is by name, and an agent can deny class A by forging a
-  registry record but never gain it.
+  ancestry check; a forged `owner_pid` pointing at a reparented process that runs the real
+  zirv binary could receive typed text if it also wins the web port; and an agent can
+  deny class A by forging a registry record but never gain class A over another
+  dashboard's real panes.
 
 `[dash] web = false` (or `ZIRV_CTX_DASH_WEB=false`) turns it off; a repository may
 set `web = false` for its own seat, never `true`, and a seat that turned it off does

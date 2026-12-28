@@ -11,7 +11,7 @@ pub(in crate::commands::ctx::dash) struct Facts {
     pub echo_ok: bool,
     /// The peer's process ancestry has no agent edge and no registry child pid.
     pub ancestry_clean: bool,
-    pub peer_is_zirv: bool,
+    pub peer_same_exe: bool,
     /// The peer's start stamp is the same before and after the checks (no recycled pid).
     pub same_start: bool,
 }
@@ -31,8 +31,8 @@ pub(in crate::commands::ctx::dash) fn decide(facts: &Facts) -> Result<(), &'stat
     if !facts.ancestry_clean {
         return Err("the peer runs under an agent");
     }
-    if !facts.peer_is_zirv {
-        return Err("the peer is not zirv");
+    if !facts.peer_same_exe {
+        return Err("the peer is not this dashboard's own zirv binary");
     }
     if !facts.same_start {
         return Err("the peer process changed");
@@ -51,7 +51,7 @@ mod tests {
             peer_pid: Some(77),
             echo_ok: true,
             ancestry_clean: true,
-            peer_is_zirv: true,
+            peer_same_exe: true,
             same_start: true,
         }
     }
@@ -85,7 +85,7 @@ mod tests {
             ..all_true()
         });
         refused(Facts {
-            peer_is_zirv: false,
+            peer_same_exe: false,
             ..all_true()
         });
         refused(Facts {

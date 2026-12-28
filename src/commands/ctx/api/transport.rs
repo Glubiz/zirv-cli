@@ -402,6 +402,25 @@ mod imp {
             connection_from(stream)
         }
 
+        /// Makes [`Self::try_accept`] return at once when nobody is waiting, so a server can poll its
+        /// stop flag instead of depending on a wake-up connection to a path that may be gone.
+        pub fn set_nonblocking(&self, on: bool) -> CtxResult<()> {
+            Ok(self.listener.set_nonblocking(on)?)
+        }
+
+        /// `accept` for a non-blocking listener: `Ok(None)` when no connection is waiting.
+        pub fn try_accept(&self) -> CtxResult<Option<Connection>> {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    // BSD-derived systems hand the accepted socket the listener's O_NONBLOCK.
+                    stream.set_nonblocking(false)?;
+                    connection_from(stream).map(Some)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+
         /// Wakes a thread blocked in [`Self::accept`] so a server can stop.
         /// Connecting to our own socket is the portable way to do that; the
         /// accept loop notices its own shutdown flag and returns.
@@ -802,6 +821,15 @@ mod imp {
             connection_from(instance)
         }
 
+        pub fn set_nonblocking(&self, _on: bool) -> CtxResult<()> {
+            Ok(())
+        }
+
+        /// Blocking on Windows: the control socket is never bound there.
+        pub fn try_accept(&self) -> CtxResult<Option<Connection>> {
+            self.accept().map(Some)
+        }
+
         /// Wakes a thread blocked in [`Self::accept`]. Opening and closing
         /// the client end is the only portable way to release a blocking
         /// `ConnectNamedPipe`.
@@ -877,6 +905,14 @@ mod imp {
 
         pub fn accept(&self) -> CtxResult<Connection> {
             Err("the runtime API needs a unix domain socket or a Windows named pipe".into())
+        }
+
+        pub fn set_nonblocking(&self, _on: bool) -> CtxResult<()> {
+            Ok(())
+        }
+
+        pub fn try_accept(&self) -> CtxResult<Option<Connection>> {
+            self.accept().map(Some)
         }
 
         pub fn wake(&self) {}

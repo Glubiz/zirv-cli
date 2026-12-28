@@ -46,7 +46,8 @@ pub(super) type AncestryCheck = Arc<dyn Fn(u32, &HashSet<u32>) -> bool + Send + 
 pub(super) struct Checks {
     /// Whether `pid`'s ancestry is clean, given the registry pids that may only refuse.
     pub ancestry: AncestryCheck,
-    pub is_zirv: Arc<dyn Fn(u32) -> Option<bool> + Send + Sync>,
+    /// Whether `pid` runs THIS process's own executable (canonical path, not just a name).
+    pub same_exe: Arc<dyn Fn(u32) -> Option<bool> + Send + Sync>,
     /// The start stamp, to notice a recycled pid between two reads.
     pub start: Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>,
 }
@@ -57,7 +58,7 @@ impl Checks {
             ancestry: Arc::new(|pid, refused| {
                 proc_tree::peer_ancestry_clean(pid, &|p| refused.contains(&p))
             }),
-            is_zirv: Arc::new(proc_tree::pid_is_zirv),
+            same_exe: Arc::new(proc_tree::pid_is_this_exe),
             start: Arc::new(proc_tree::proc_start),
         }
     }
@@ -68,7 +69,7 @@ impl Checks {
 pub(super) fn checks(ancestry: bool) -> Checks {
     Checks {
         ancestry: Arc::new(move |_, _| ancestry),
-        is_zirv: Arc::new(|_| Some(true)),
+        same_exe: Arc::new(|_| Some(true)),
         start: Arc::new(|_| Some(1)),
     }
 }

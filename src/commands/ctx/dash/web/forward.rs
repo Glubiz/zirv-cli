@@ -100,6 +100,14 @@ impl DialError {
         }
     }
 
+    /// What the owner said when it would not serve: transient reasons are not a trust refusal.
+    fn from_owner(reason: &str) -> Self {
+        if [wire::BUSY, wire::WRITE_FAILED, wire::NO_CHALLENGE_POST].contains(&reason) {
+            return Self::failed(reason);
+        }
+        Self::refused(reason)
+    }
+
     fn failed(reason: impl ToString) -> Self {
         Self {
             reason: reason.to_string(),
@@ -308,8 +316,10 @@ impl Links {
         if peer.pid != Some(owner) || peer.uid.is_none() || peer.uid != server_uid() {
             return Err(DialError::refused("the socket is not served by its owner"));
         }
-        if (self.checks.is_zirv)(owner) != Some(true) {
-            return Err(DialError::refused("the owner is not zirv"));
+        if (self.checks.same_exe)(owner) != Some(true) {
+            return Err(DialError::refused(
+                "the owner is not this dashboard's own zirv binary",
+            ));
         }
         if !(self.checks.ancestry)(owner, &HashSet::new()) {
             return Err(DialError::refused("the owner runs under an agent"));
@@ -322,8 +332,12 @@ impl Links {
         connection
             .write_frame(&ClientMsg::Hello { v: wire::VERSION })
             .map_err(io)?;
-        let Some(OwnerMsg::Challenge { id }) = connection.read_frame().map_err(io)? else {
-            return Err(DialError::refused("no challenge"));
+        let id = match connection.read_frame().map_err(io)? {
+            Some(OwnerMsg::Challenge { id }) => id,
+            Some(OwnerMsg::Refused { reason }) => return Err(DialError::from_owner(&reason)),
+            // A full owner just closes.
+            None => return Err(DialError::failed("the owner closed the connection")),
+            Some(_) => return Err(DialError::refused("no challenge")),
         };
         let deadline = Instant::now() + STEP_WAIT;
         let nonce = loop {
@@ -341,8 +355,9 @@ impl Links {
         connection.set_read_deadline(Some(STEP_WAIT));
         match connection.read_frame().map_err(io)? {
             Some(OwnerMsg::Granted) => {}
-            Some(OwnerMsg::Refused { reason }) => return Err(DialError::refused(&reason)),
-            _ => return Err(DialError::refused("no grant")),
+            Some(OwnerMsg::Refused { reason }) => return Err(DialError::from_owner(&reason)),
+            None => return Err(DialError::failed("the owner closed the connection")),
+            Some(_) => return Err(DialError::refused("no grant")),
         }
         if (self.checks.start)(owner) != Some(start0) {
             return Err(DialError::refused("the owner process changed"));
@@ -411,18 +426,24 @@ pub(super) fn challenge(stream: &mut TcpStream, shared: &Shared, request: &Reque
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::super::super::commands::{self, CommandReceiver, Reply, WebCommand};
     use super::super::super::control_sock::checks;
+    #[cfg(unix)]
     use super::super::super::control_sock::serve::ControlServer;
-    use super::super::server::tests::{Fixture, KEY, exchange, fixture, fixture_with};
+    #[cfg(unix)]
+    use super::super::server::tests::{Fixture, KEY, fixture_with};
+    use super::super::server::tests::{exchange, fixture};
     use super::*;
 
+    #[cfg(unix)]
     /// This process stands in for the owner dashboard (the in-process socket reports its pid).
     struct Owner {
         rx: CommandReceiver,
         _server: ControlServer,
     }
 
+    #[cfg(unix)]
     /// Declared after the fixture in a test, so it drops first: its socket lives in the fixture's dir.
     fn owner(fx: &Fixture, checks: Checks) -> Owner {
         let (sender, rx) = commands::channel();
@@ -443,6 +464,7 @@ mod tests {
 
     const FOREIGN_HOST: u32 = 4_200_000;
 
+    #[cfg(unix)]
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done() {
@@ -451,6 +473,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn list_foreign(fx: &Fixture) {
         fx.shared.bridge.set_overview(format!(
             r#"{{"seats":[],"foreign":[{{"short":"abcd1234","owner_pid":{}}}]}}"#,
@@ -458,10 +481,11 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     /// A browser's `POST /api/session/abcd1234/send`, on its own thread.
-    fn browser_send(port: u16) -> std::thread::JoinHandle<String> {
+    fn browser_send(port: u16, text: &str) -> std::thread::JoinHandle<String> {
+        let body = format!(r#"{{"text":"{text}"}}"#);
         std::thread::spawn(move || {
-            let body = r#"{"text":"hi"}"#;
             exchange(
                 port,
                 format!(
@@ -473,6 +497,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn answer_one(rx: &CommandReceiver) -> Option<WebCommand> {
         let mut seen = None;
         wait_until("a queued command", || {
@@ -484,6 +509,7 @@ mod tests {
         seen
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_host_refuses_an_owner_socket_served_by_another_pid() {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
@@ -506,6 +532,7 @@ mod tests {
         assert_eq!(line, None, "not a byte was written to the squatter");
     }
 
+    #[cfg(unix)]
     #[test]
     fn end_to_end_a_trusted_host_types_into_an_owner_pane() {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
@@ -514,7 +541,7 @@ mod tests {
         fx.shared.links.sync(&[me].into_iter().collect());
         wait_until("the owner's grant", || fx.shared.links.is_trusted(me));
         list_foreign(&fx);
-        let browser = browser_send(fx.port);
+        let browser = browser_send(fx.port, "hi");
         let seen = answer_one(&owner.rx);
         assert_eq!(
             seen,
@@ -532,6 +559,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_message_from_a_non_a_peer_is_mail_not_typed_host_half() {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
@@ -544,7 +572,7 @@ mod tests {
         });
         assert!(!fx.shared.links.is_trusted(me));
         list_foreign(&fx);
-        let browser = browser_send(fx.port);
+        let browser = browser_send(fx.port, "hi");
         // PR3's path: the host's own loop gets it (it mails a foreign session), nothing is dialled.
         let seen = answer_one(&fx.control_rx);
         assert!(matches!(seen, Some(WebCommand::Send { .. })));
@@ -614,6 +642,7 @@ mod tests {
         assert!(links.approvals_for(7, &listed).is_empty(), "not granted");
     }
 
+    #[cfg(unix)]
     #[test]
     fn feeds_stop_with_the_host_and_back_off_after_a_refusal() {
         let fx = fixture_with(checks(true), FOREIGN_HOST);
@@ -642,6 +671,60 @@ mod tests {
         wait_until("the feed to stop", || {
             fx2.shared.links.feeds.load(Ordering::SeqCst) == 0
         });
+    }
+
+    /// How long the link backs off after an owner answers `hello` with `reason`.
+    #[cfg(unix)]
+    fn backoff_after_refusal(reason: &str) -> Duration {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let me = std::process::id();
+        let listener =
+            transport::Listener::bind(&Endpoint::for_control(&fx.shared.state, me)).expect("bind");
+        let reason = reason.to_string();
+        let owner = std::thread::spawn(move || {
+            let mut connection = listener.accept().expect("accept");
+            connection.set_read_deadline(Some(Duration::from_secs(3)));
+            let _ = connection.read_line();
+            let _ = connection.write_frame(&OwnerMsg::Refused { reason });
+            listener
+        });
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the feed to end", || {
+            fx.shared.links.feeds.load(Ordering::SeqCst) == 0
+        });
+        let _listener = owner.join().expect("owner");
+        let links = fx.shared.links.links.lock().expect("lock");
+        let Some(Link::Backoff(until)) = links.get(&me) else {
+            panic!("expected a backoff");
+        };
+        until.saturating_duration_since(Instant::now())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_owner_is_retried_soon() {
+        for transient in [wire::BUSY, wire::WRITE_FAILED, wire::NO_CHALLENGE_POST] {
+            assert!(
+                backoff_after_refusal(transient) <= FAILED_BACKOFF,
+                "{transient}"
+            );
+        }
+        assert!(backoff_after_refusal("the peer runs under an agent") > FAILED_BACKOFF);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_over_cap_message_is_a_400_and_never_forwarded() {
+        let fx = fixture_with(checks(true), FOREIGN_HOST);
+        let owner = owner(&fx, checks(true));
+        let me = std::process::id();
+        fx.shared.links.sync(&[me].into_iter().collect());
+        wait_until("the owner's grant", || fx.shared.links.is_trusted(me));
+        list_foreign(&fx);
+        let text = "x".repeat(commands::MAX_MESSAGE_BYTES + 1);
+        let response = browser_send(fx.port, &text).join().expect("browser");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert_eq!(owner.rx.pending(), None, "nothing was forwarded");
     }
 
     #[test]

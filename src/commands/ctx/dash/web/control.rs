@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::super::commands::{Refusal, RefusalKind, Reply, WebAnswer, WebCommand};
+use super::super::commands::{
+    Refusal, RefusalKind, Reply, WebAnswer, WebCommand, sanitise_message,
+};
 use super::super::control_sock::wire::{self, Answer};
 use super::server::{Request, Shared, authorised, find_session, json_error, respond, valid_short};
 
@@ -240,7 +242,7 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
             Err(_) => return json_error(stream, 400, "the body is not valid JSON"),
         }
     };
-    let command = match command(route, &body) {
+    let mut command = match command(route, &body) {
         Ok(command) => command,
         Err(refusal) => return refuse(stream, &refusal),
     };
@@ -249,8 +251,17 @@ pub(super) fn post(stream: &mut TcpStream, shared: &Shared, request: &Request) {
     if let Some(owner) = row
         .as_ref()
         .and_then(|row| class_a_owner(shared, row, &command))
-        && let Some(op) = wire::op(&command)
     {
+        // The local path's own cleaning and cap, so an over-long message is its 400 here too.
+        if let WebCommand::Send { text, .. } = &mut command {
+            match sanitise_message(text) {
+                Ok(clean) => *text = clean,
+                Err(refusal) => return refuse(stream, &refusal),
+            }
+        }
+        let Some(op) = wire::op(&command) else {
+            return json_error(stream, 500, "not forwardable");
+        };
         let answer = shared.links.forward(owner, &op).unwrap_or_else(|message| {
             Answer::Final(Err(Refusal {
                 kind: RefusalKind::Unavailable,
