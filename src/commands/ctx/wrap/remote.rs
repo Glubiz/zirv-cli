@@ -2227,4 +2227,97 @@ mod tests {
         );
         assert!(!everything.contains(&key) && !everything.contains(&key.replace('-', "")));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_shows_no_key_and_mints_its_own_when_it_takes_over() {
+        let (rig, port) = hosting();
+        let first = rig.owner.display_key().expect("key");
+        let mut follower = Rig::new();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        assert_eq!(follower.owner.display_key(), None);
+        drop(rig);
+        follower.after(Duration::from_secs(2));
+        let second = follower.owner.display_key().expect("key");
+        assert_ne!(first, second);
+    }
+
+    #[cfg(unix)]
+    fn tick_without_bar(rig: &mut Rig) {
+        rig.now += Duration::from_secs(2);
+        rig.owner.tick(Tick {
+            writer: &rig.writer,
+            supervision: &mut rig.supervision,
+            turn_signal: true,
+            debounce: DEBOUNCE,
+            idle_quiet: Duration::from_secs(10),
+            other_pending: false,
+            other_typed: false,
+            bar_active: false,
+            repo: Path::new("."),
+            env: &|_| None,
+            now: rig.now,
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_that_lost_its_bar_never_takes_over_but_a_host_keeps_serving() {
+        let (mut rig, port) = hosting();
+        let mut follower = Rig::new();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        tick_without_bar(&mut rig);
+        assert_eq!(rig.owner.hosting_port(), Some(port));
+        drop(rig);
+        tick_without_bar(&mut follower);
+        assert_eq!(follower.owner.hosting_port(), None);
+        assert!(port_free(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_leaving_for_a_successor_keeps_the_hosts_record() {
+        let (rig, port) = hosting();
+        let path = rig.owner.state.root().join("web/endpoint.json");
+        let before = std::fs::read_to_string(&path).expect("record");
+        let mut follower = Rig::new();
+        follower.owner.state = rig.owner.state.clone();
+        follower.owner.join_web(port, true, || true);
+        follower.tick();
+        assert_eq!(follower.owner.hosting_port(), None);
+        let mut held = Some(follower.owner);
+        let _ = stop_before_successor(&mut held, true);
+        assert_eq!(std::fs::read_to_string(&path).expect("record"), before);
+        assert_eq!(rig.owner.hosting_port(), Some(port));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_is_written_to_no_file_under_the_state_dir() {
+        fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("dir").flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => files(&entry.path(), found),
+                    Ok(kind) if kind.is_file() => found.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        let (mut rig, _port) = hosting();
+        let key = rig.owner.display_key().expect("key");
+        rig.turn();
+        rig.after(DEBOUNCE);
+        let mut found = Vec::new();
+        files(rig.owner.state.root(), &mut found);
+        assert!(found.iter().any(|path| path.ends_with("web/endpoint.json")));
+        for path in found {
+            let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read")).into_owned();
+            assert!(
+                !text.contains(&key) && !text.contains(&key.replace('-', "")),
+                "{path:?}"
+            );
+        }
+    }
 }

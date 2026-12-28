@@ -650,4 +650,22 @@ mod tests {
         );
         assert!(!bar.last_text.clone().unwrap_or_default().contains("web"));
     }
+
+    #[test]
+    fn a_host_retired_mid_flash_takes_the_key_off_the_row() {
+        let (_tmp, mut bar, state) = web_bar(80);
+        let t0 = Instant::now();
+        assert!(pump_tick(&mut bar, &state, t0, t0).contains(KEY));
+        let soon = t0 + Duration::from_millis(100);
+        bar.web_tick(None, || None, t0, soon);
+        redraw_bar_if_due(
+            &mut bar,
+            &InjectionState::new(),
+            &state,
+            Path::new("."),
+            soon,
+        );
+        let shown = bar.last_text.clone().expect("redrawn inside the throttle");
+        assert!(!shown.contains(KEY), "{shown}");
+    }
 }
